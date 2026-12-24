@@ -1,0 +1,13 @@
+.build/
+dist/
+.DS_Store
+*.swp
+*.swo
+.swiftpm/
+*.xcuserstate
+*.jsonl
+*config.json
+*.log
+finance-private/
+.env
+.env.*

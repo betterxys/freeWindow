@@ -11,3 +11,18 @@ Thumbs.db
 FreeWindow/.build/
 FreeWindow/build/
 .build/
+
+# FreeWindowNext build artifacts, local runtime data & secrets
+.build/
+dist/
+.DS_Store
+*.swp
+*.swo
+.swiftpm/
+*.xcuserstate
+*.jsonl
+*config.json
+*.log
+finance-private/
+.env
+.env.*

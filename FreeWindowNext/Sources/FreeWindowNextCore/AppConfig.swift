@@ -1,0 +1,85 @@
+import Foundation
+
+public struct AppConfig: Codable, Equatable {
+    public var openAIBaseURL: String
+    public var openAIModel: String
+    /// Optional fallback key stored in ~/.freewindow/config.json (0600) if user prefers file over Keychain.
+    public var openAIApiKey: String?
+    public var workMinutes: Int
+    public var shortBreakMinutes: Int
+    public var longBreakMinutes: Int
+    public var cameraPostureEnabled: Bool
+    public var thrashAlertEnabled: Bool
+    public var launchAtLogin: Bool
+    public var currentTaskTag: String
+    public var postureBaseline: PostureBaseline?
+    public var petOriginX: Double?
+    public var petOriginY: Double?
+
+    public init(
+        openAIBaseURL: String = "https://api.openai.com/v1",
+        openAIModel: String = "gpt-4o-mini",
+        openAIApiKey: String? = nil,
+        workMinutes: Int = 45,
+        shortBreakMinutes: Int = 5,
+        longBreakMinutes: Int = 15,
+        cameraPostureEnabled: Bool = false,
+        thrashAlertEnabled: Bool = false,
+        launchAtLogin: Bool = false,
+        currentTaskTag: String = "常规专注",
+        postureBaseline: PostureBaseline? = nil,
+        petOriginX: Double? = nil,
+        petOriginY: Double? = nil
+    ) {
+        self.openAIBaseURL = openAIBaseURL
+        self.openAIModel = openAIModel
+        self.openAIApiKey = openAIApiKey
+        self.workMinutes = workMinutes
+        self.shortBreakMinutes = shortBreakMinutes
+        self.longBreakMinutes = longBreakMinutes
+        self.cameraPostureEnabled = cameraPostureEnabled
+        self.thrashAlertEnabled = thrashAlertEnabled
+        self.launchAtLogin = launchAtLogin
+        self.currentTaskTag = currentTaskTag
+        self.postureBaseline = postureBaseline
+        self.petOriginX = petOriginX
+        self.petOriginY = petOriginY
+    }
+
+    public func toPomodoroSettings() -> AutoPomodoroSettings {
+        AutoPomodoroSettings(
+            workSeconds: TimeInterval(max(1, workMinutes) * 60),
+            shortBreakSeconds: TimeInterval(max(1, shortBreakMinutes) * 60),
+            longBreakSeconds: TimeInterval(max(1, longBreakMinutes) * 60)
+        )
+    }
+}
+
+public enum AppConfigStore {
+    public static var defaultDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".freewindow", isDirectory: true)
+    }
+
+    public static var defaultConfigURL: URL {
+        defaultDirectory.appendingPathComponent("next-config.json")
+    }
+
+    public static func load(from url: URL = defaultConfigURL) -> AppConfig {
+        guard let data = try? Data(contentsOf: url),
+              let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) else {
+            return AppConfig()
+        }
+        return cfg
+    }
+
+    public static func save(_ config: AppConfig, to url: URL = defaultConfigURL) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
