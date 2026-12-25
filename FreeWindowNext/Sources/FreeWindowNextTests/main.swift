@@ -14,17 +14,21 @@ func check(_ name: String, _ cond: @autoclosure () -> Bool) {
     }
 }
 
-print("=== FreeWindowNextCore Self-Tests (B1-B6) ===")
+print("=== FreeWindowNextCore Self-Tests (B1-B6 + P0/P1 Regressions) ===")
 
-// --- B1: Geometry, Dual-Display, Single-Display Hotplug, Non-Resizable Clamp ---
+// --- B1: Geometry, Dual-Display, Negative Coords, Single-Display Hotplug, Non-Resizable Clamp, PetHUD Safe Origin ---
 let dLeft = DisplayInfo(id: "1", name: "MacBook", visibleFrame: WMRect(x: 0, y: 25, w: 1512, h: 957), isMain: true)
 let dRight = DisplayInfo(id: "2", name: "External 4K", visibleFrame: WMRect(x: 1512, y: 0, w: 2560, h: 1440), isMain: false)
-let sorted = WindowGeometry.sortLeftToRight([dRight, dLeft])
-check("B1 sort displays left-to-right", sorted.first?.id == "1" && sorted.last?.id == "2")
+let dNegLeft = DisplayInfo(id: "3", name: "Left Display", visibleFrame: WMRect(x: -1920, y: -120, w: 1920, h: 1080), isMain: false)
+let sorted = WindowGeometry.sortLeftToRight([dRight, dLeft, dNegLeft])
+check("B1 sort displays left-to-right including negative coords", sorted.map(\.id) == ["3", "1", "2"])
 
 let winOnLeft = WMRect(x: 100, y: 100, w: 800, h: 600)
 let moved = WindowGeometry.computeTarget(action: .moveNextDisplay, windowFrame: winOnLeft, displays: [dLeft, dRight], isResizable: true)
 check("B1 moveNextDisplay lands inside right display bounds", moved != nil && moved!.x >= dRight.visibleFrame.x && moved!.maxX <= dRight.visibleFrame.maxX)
+
+let movedNeg = WindowGeometry.computeTarget(action: .movePrevDisplay, windowFrame: winOnLeft, displays: [dLeft, dNegLeft], isResizable: true)
+check("B1 movePrevDisplay to negative-coord display stays clamped", movedNeg != nil && movedNeg!.x >= dNegLeft.visibleFrame.x && movedNeg!.maxX <= dNegLeft.visibleFrame.maxX)
 
 let singleMove = WindowGeometry.computeTarget(action: .moveNextDisplay, windowFrame: winOnLeft, displays: [dLeft], isResizable: true)
 check("B1 single-display moveNextDisplay is graceful nil no-op", singleMove == nil)
@@ -35,7 +39,48 @@ check("B1 non-resizable maximize preserves size and clamps in screen", nonResiza
 let flung = WindowGeometry.clamp(WMRect(x: 99999, y: -500, w: 800, h: 600), to: dLeft.visibleFrame)
 check("B1 clamp prevents off-screen fling after hotplug", flung.x >= dLeft.visibleFrame.x && flung.maxX <= dLeft.visibleFrame.maxX && flung.y >= dLeft.visibleFrame.y)
 
-// --- B2 & B3: AutoPomodoroEngine Hard Thresholds, Meeting 3-Signal, 15s Warning, Snooze, Escape, Sleep/Wake ---
+let offscreenPet = WindowGeometry.safePanelOrigin(
+    origin: (x: 2400, y: 200),
+    panelSize: (w: 245, h: 145),
+    visibleFrames: [dLeft.visibleFrame],
+    primaryFrame: dLeft.visibleFrame
+)
+check("P1-4 safePanelOrigin falls back to primary screen when external display disconnected",
+      offscreenPet.x >= dLeft.visibleFrame.x && offscreenPet.x + 245 <= dLeft.visibleFrame.maxX && offscreenPet.y >= dLeft.visibleFrame.y)
+
+let validPet = WindowGeometry.safePanelOrigin(
+    origin: (x: 200, y: 100),
+    panelSize: (w: 245, h: 145),
+    visibleFrames: [dLeft.visibleFrame],
+    primaryFrame: dLeft.visibleFrame
+)
+check("P1-4 safePanelOrigin preserves valid on-screen origin", validPet.x == 200 && validPet.y == 100)
+
+let qs0 = WindowGeometry.quickSwitcherLayout(itemCount: 0)
+let qs1 = WindowGeometry.quickSwitcherLayout(itemCount: 1)
+let qs6 = WindowGeometry.quickSwitcherLayout(itemCount: 6)
+let qs20 = WindowGeometry.quickSwitcherLayout(itemCount: 20)
+check("QuickSwitcher layout never collapses for 0/1/6/20 items",
+      qs0.panelHeight >= 100
+      && qs1.listHeight >= 50 && qs1.panelHeight >= 120
+      && qs6.listHeight == 300 && qs6.panelHeight == 368
+      && qs20.listHeight == 340 && qs20.panelHeight == 408)
+
+let petCompact = WindowGeometry.petHUDLayout(expanded: false)
+let petExpanded = WindowGeometry.petHUDLayout(expanded: true)
+check("PetHUD layout preserves clock capsule width & expanded bubble room",
+      petCompact.width >= 220 && petCompact.height >= 72
+      && petExpanded.width >= petCompact.width && petExpanded.height >= 150)
+
+check("PetHUD pie sweep degrees handles 1.0/0.75/0.5/0.0 and clamps out-of-range",
+      abs(WindowGeometry.pieCountdownSweepDegrees(remainingFraction: 1.0) - 360.0) < 0.001
+      && abs(WindowGeometry.pieCountdownSweepDegrees(remainingFraction: 0.75) - 270.0) < 0.001
+      && abs(WindowGeometry.pieCountdownSweepDegrees(remainingFraction: 0.5) - 180.0) < 0.001
+      && abs(WindowGeometry.pieCountdownSweepDegrees(remainingFraction: 0.0) - 0.0) < 0.001
+      && abs(WindowGeometry.pieCountdownSweepDegrees(remainingFraction: -0.3) - 0.0) < 0.001
+      && abs(WindowGeometry.pieCountdownSweepDegrees(remainingFraction: 1.5) - 360.0) < 0.001)
+
+// --- B2 & B3 & P1-1: AutoPomodoroEngine Hard Thresholds, Meeting Preservation, Idle Rollback, Sleep/Wake, Midnight ---
 let settings = AutoPomodoroSettings(
     workSeconds: 45 * 60,
     shortBreakSeconds: 5 * 60,
@@ -62,8 +107,7 @@ func advance(_ seconds: Int, step: Int = 10, signals: PresenceSnapshot) -> [Auto
     return all
 }
 
-
-// Keyboard/mouse ALWAYS primary even if camera enabled & face NOT detected (side-facing external display!)
+// Keyboard/mouse ALWAYS primary even if camera enabled & face NOT detected
 let activeSideFace = PresenceSnapshot(idleSeconds: 5, cameraEnabled: true, cameraFacePresent: false)
 _ = eng.tick(nowWallTime: t, signals: activeSideFace)
 _ = advance(600, signals: activeSideFace)
@@ -75,31 +119,50 @@ t += 60
 _ = eng.tick(nowWallTime: t, signals: idleWithFace)
 check("B2 camera positively supplements presence when watching screen idle", eng.phase == .working && Int(eng.workElapsed) == 660)
 
-// > 60s idle with no face -> pausedAway
+// > 60s idle with no camera -> pausedAway, rolls back 60s idle tail & credits 65s toward 300s reset
 let away = PresenceSnapshot(idleSeconds: 65, cameraEnabled: false, cameraFacePresent: false)
 t += 1
 let evAway = eng.tick(nowWallTime: t, signals: away)
-check("B2 >60s idle transitions to pausedAway", eng.phase == .pausedAway && evAway.contains(.pausedAway))
+check("B2/P1-1 >60s idle transitions to pausedAway and rolls back idle tail",
+      eng.phase == .pausedAway && evAway.contains(.pausedAway) && Int(eng.workElapsed) == 600 && Int(eng.pausedDuration) == 65)
 
-// Continuous pause >= 5 min -> auto reset 45m cycle
-let evReset = advance(300, signals: away)
-check("B2 >=5m continuous pause resets 45m workElapsed to 0", eng.workElapsed == 0 && evReset.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }))
+// 235 more seconds away (65 + 235 = 300s total continuous idle) -> auto reset (NOT 360s!)
+let evReset = advance(235, step: 5, signals: away)
+check("P1-1 true 300s total continuous idle resets 45m workElapsed to 0",
+      eng.workElapsed == 0 && Int(eng.lastResetWorkElapsed) == 600 && evReset.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }))
 
 // Resume working
 t += 1
 let evRes = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
 check("B2 returns to working when user active again", eng.phase == .working && evRes.contains(.resumedWorking))
 
-// Meeting detection (mic/screenShare/frontmostMeeting) -> pausedMeeting
+// P1-1 CRITICAL: Meeting >= 5 min (e.g. 50 min meeting) MUST NOT reset workElapsed!
+_ = advance(1200, signals: PresenceSnapshot(idleSeconds: 1)) // 20 min work
+let elapsedBeforeMeeting = Int(eng.workElapsed)
 let meetingSnap = PresenceSnapshot(idleSeconds: 1, audioInputInUse: true)
 t += 1
 let evMeet = eng.tick(nowWallTime: t, signals: meetingSnap)
 check("B2 live mic signal pauses for meeting", eng.phase == .pausedMeeting && evMeet.contains(.pausedForMeeting))
-
-// Back to working, advance to 44m50s (10s remaining -> 15s pre-break warning!)
+_ = advance(3000, step: 60, signals: meetingSnap) // 50 minutes in meeting
 t += 1
-_ = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
-let evWarn = advance(2690, signals: PresenceSnapshot(idleSeconds: 1))
+let evAfterMeet = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
+check("P1-1 meeting >=5m preserves workElapsed (never treated as natural break)",
+      eng.phase == .working && Int(eng.workElapsed) == elapsedBeforeMeeting + 1 && !evAfterMeet.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }))
+
+// P1-1 CRITICAL: Manual DND >= 5 min MUST NOT reset workElapsed!
+let elapsedBeforeDND = Int(eng.workElapsed)
+let dndSnap = PresenceSnapshot(idleSeconds: 1, manualDND: true)
+t += 1
+let evDND = eng.tick(nowWallTime: t, signals: dndSnap)
+check("P1-1 manualDND enters pausedDND", eng.phase == .pausedDND && evDND.contains(.pausedDND))
+_ = advance(600, step: 60, signals: dndSnap)
+t += 1
+let evAfterDND = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
+check("P1-1 manualDND >=5m preserves workElapsed",
+      eng.phase == .working && Int(eng.workElapsed) == elapsedBeforeDND + 1 && !evAfterDND.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }))
+
+// Advance from 1202s to 2690s (10s remaining -> 15s pre-break warning!)
+let evWarn = advance(1488, signals: PresenceSnapshot(idleSeconds: 1))
 check("B3 enters 15s preBreakWarning before 45m break", eng.phase == .preBreakWarning && evWarn.contains(where: { if case .enteredPreBreakWarning = $0 { return true }; return false }))
 
 // 1-click snooze 15m
@@ -114,35 +177,85 @@ check("B3 starts forced break at work target", eng.phase == .breaking && evBreak
 let evEsc = eng.escapeBreak()
 check("B3 escapeBreak exits break cleanly and resets cycle", eng.phase == .working && eng.workElapsed == 0 && evEsc.contains(where: { if case .escapedBreak = $0 { return true }; return false }))
 
-// Mac sleep/wake jump >= 5m resets cleanly without negative countdown
+// Mac sleep/wake jump >= 5m with work > 0 resets cleanly
 t += 100
 _ = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
 t += 3600 // 1 hour sleep
 let evWake = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
-check("B2 sleep/wake wall-clock jump resets cleanly with non-negative remaining", eng.workElapsed == 0 && eng.displayRemainingSeconds == 2700 && evWake.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }))
+check("B2 sleep/wake wall-clock jump resets cleanly with non-negative remaining",
+      eng.workElapsed == 0 && eng.displayRemainingSeconds == 2700 && evWake.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }))
 
-// --- B4: PostureEvaluator debounce (30-60s) & 10m cooldown ---
+// P1-1: Sleep/wake jump when workElapsed == 0 does NOT emit spurious reset, and DOES emit phase transition
+t += 1
+_ = eng.tick(nowWallTime: t, signals: away) // enter pausedAway with workElapsed == 0
+t += 3600
+let evWakeZero = eng.tick(nowWallTime: t, signals: PresenceSnapshot(idleSeconds: 1))
+check("P1-1 sleep/wake with workElapsed==0 omits spurious reset and emits resumedWorking edge",
+      !evWakeZero.contains(where: { if case .autoResetAfterNaturalBreak = $0 { return true }; return false }) && evWakeZero.contains(.resumedWorking))
+
+// P1-1: updateSettings syncs currentWorkTarget immediately
+var customSettings = settings
+customSettings.workSeconds = 25 * 60
+eng.updateSettings(customSettings)
+check("P1-1 updateSettings updates currentWorkTarget immediately", Int(eng.currentWorkTarget) == 1500 && eng.displayRemainingSeconds == 1500)
+
+// P1-1: 4th cycle triggers long break & midnight resets completedCycles
+let cycleEng = AutoPomodoroEngine(settings: AutoPomodoroSettings(workSeconds: 60, shortBreakSeconds: 10, longBreakSeconds: 30, cyclesBeforeLongBreak: 4))
+var ct: TimeInterval = 2_000_000
+_ = cycleEng.tick(nowWallTime: ct, signals: PresenceSnapshot(idleSeconds: 1))
+_ = cycleEng.resetDailyCyclesIfNeeded(dayKey: "2026-12-25")
+var sawLongBreak = false
+for _ in 1...4 {
+    ct += 65
+    let bEv = cycleEng.tick(nowWallTime: ct, signals: PresenceSnapshot(idleSeconds: 1))
+    if bEv.contains(.startedBreak(isLongBreak: true, durationSeconds: 30)) { sawLongBreak = true }
+    ct += 35
+    _ = cycleEng.tick(nowWallTime: ct, signals: PresenceSnapshot(idleSeconds: 1))
+}
+check("P1-1 4th cycle triggers long break and completes 4 cycles", sawLongBreak && cycleEng.completedCycles == 4)
+let rolled = cycleEng.resetDailyCyclesIfNeeded(dayKey: "2026-12-26")
+check("P1-1 midnight rollover resets completedCycles to 0", rolled && cycleEng.completedCycles == 0)
+
+// --- CrossScreenThrashDetector ---
+let thrash = CrossScreenThrashDetector(windowSeconds: 45, thresholdCount: 3, cooldownSeconds: 600)
+check("Thrash detector fires on threshold and respects cooldown",
+      !thrash.recordCrossScreenSwitch(at: 10)
+      && !thrash.recordCrossScreenSwitch(at: 20)
+      && thrash.recordCrossScreenSwitch(at: 30)
+      && !thrash.recordCrossScreenSwitch(at: 40)
+      && !thrash.recordCrossScreenSwitch(at: 50)
+      && !thrash.recordCrossScreenSwitch(at: 60))
+
+// --- B4: PostureEvaluator debounce (30-60s), slouching, headTilted & 10m cooldown ---
 let pe = PostureEvaluator(debounceSeconds: 40, cooldownSeconds: 600)
-_ = pe.calibrate(with: FaceObservationSample(widthRatio: 0.20, centerY: 0.55), nowISO: "2026-12-24T19:00:00Z")
+check("B4 uncalibrated posture evaluator returns nil", pe.evaluate(sample: FaceObservationSample(widthRatio: 0.4, centerY: 0.3), at: 50) == nil)
+_ = pe.calibrate(with: FaceObservationSample(widthRatio: 0.20, centerY: 0.55), nowISO: "2026-12-24T19:00:00+08:00")
 let tooCloseSample = FaceObservationSample(widthRatio: 0.30, centerY: 0.55)
 check("B4 posture does not fire immediately at t=0", pe.evaluate(sample: tooCloseSample, at: 100) == nil)
 check("B4 posture does not fire before 40s debounce", pe.evaluate(sample: tooCloseSample, at: 130) == nil)
 check("B4 posture fires after >=40s sustained violation", pe.evaluate(sample: tooCloseSample, at: 145) == .tooClose)
 check("B4 posture respects 10m cooldown (no spam)", pe.evaluate(sample: tooCloseSample, at: 200) == nil && pe.evaluate(sample: tooCloseSample, at: 250) == nil)
+let slouchSample = FaceObservationSample(widthRatio: 0.20, centerY: 0.35)
+check("B4 posture detects slouching after cooldown", pe.evaluate(sample: slouchSample, at: 800) == nil && pe.evaluate(sample: slouchSample, at: 845) == .slouching)
 
-// --- B5: Sanitization & Local Fallback ---
-let stats = PhaseStats(taskTag: "调试 sk-secret1234567890abcd 接口", focusMinutes: 45, appSeconds: ["Xcode": 1800, "Safari": 600], crossScreenSwitches: 12)
+// --- B5: Sanitization, compactAppSecondsJSON & Local Fallback ---
+let stats = PhaseStats(taskTag: "调试 sk-secret1234567890abcd test@corp.com 接口", focusMinutes: 45, appSeconds: ["Xcode": 1800, "Safari": 600], crossScreenSwitches: 12)
 let payload = stats.sanitizedPromptPayload()
-check("B5 sanitizedPromptPayload redacts sk- tokens", !payload.contains("sk-secret1234567890abcd") && payload.contains("[REDACTED]"))
+check("B5 sanitizedPromptPayload redacts sk- tokens & emails", !payload.contains("sk-secret1234567890abcd") && !payload.contains("test@corp.com") && payload.contains("[REDACTED]") && payload.contains("[EMAIL]"))
 check("B5 localFallbackAdvice returns non-empty Chinese summary", stats.localFallbackAdvice().contains("Xcode"))
+check("P2-1 compactAppSecondsJSON serializes sanitized app durations", stats.compactAppSecondsJSON() == "{\"Safari\":600,\"Xcode\":1800}")
 
-// --- B6: Config 0600 & EventLogger JSONL 0600 with MemoryHub reserved fields ---
+// --- B6 & P1-4 & P1-6: Config 0600 without mutating parent dir, EventLogger local TZ ISO & rotation ---
 let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("fw-next-test-\(UUID().uuidString)", isDirectory: true)
+try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpDir.path)
 defer { try? FileManager.default.removeItem(at: tmpDir) }
-let cfgURL = tmpDir.appendingPathComponent("config.json")
+
+let cfgURL = tmpDir.appendingPathComponent("next-config.json")
 try! AppConfigStore.save(AppConfig(openAIModel: "gpt-4o-mini", workMinutes: 45), to: cfgURL)
 let cfgMode = (try? FileManager.default.attributesOfItem(atPath: cfgURL.path)[.posixPermissions] as? Int) ?? 0
-check("B5 config.json saved with 0600 permissions", (cfgMode & 0o777) == 0o600)
+let parentMode = (try? FileManager.default.attributesOfItem(atPath: tmpDir.path)[.posixPermissions] as? Int) ?? 0
+check("B5/P1-4 next-config.json saved 0600 without mutating parent dir 0755", (cfgMode & 0o777) == 0o600 && (parentMode & 0o777) == 0o755)
 
 let logger = EventLogger(logsDirectory: tmpDir.appendingPathComponent("logs", isDirectory: true))
 logger.log(event: "unit_test_event", taskTag: "测试标签", projectTag: "FreeWindow", payload: ["k": "v"])
@@ -151,8 +264,45 @@ let logMode = (try? FileManager.default.attributesOfItem(atPath: logURL.path)[.p
 let logLine = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
 check("B6 JSONL created with 0600 permissions", (logMode & 0o777) == 0o600)
 check("B6 JSONL includes memory_hub_ready & source fields", logLine.contains("\"memory_hub_ready\":true") && logLine.contains("\"source\":\"freewindow-next\""))
+let expectedTzSign = TimeZone.current.secondsFromGMT() == 0 ? "Z" : (TimeZone.current.secondsFromGMT() > 0 ? "+" : "-")
+check("P1-6 JSONL ts uses local timezone offset", logLine.contains(expectedTzSign))
+
+// Log rotation test
+let oldLog = tmpDir.appendingPathComponent("logs/2020-01-01.jsonl")
+FileManager.default.createFile(atPath: oldLog.path, contents: Data("{}".utf8))
+logger.rotateOldLogs()
+check("B6 rotateOldLogs removes >30-day log and preserves today", !FileManager.default.fileExists(atPath: oldLog.path) && FileManager.default.fileExists(atPath: logURL.path))
 
 check("B6 defaultConfigURL isolated to next-config.json", AppConfigStore.defaultConfigURL.lastPathComponent == "next-config.json")
+
+// --- MeetingSignalMatcher: Dedicated meeting apps vs Hybrid IM apps ---
+check("MeetingSignalMatcher dedicated TencentMeeting triggers regardless of title",
+      MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tencent.meeting", appName: "腾讯会议", focusedWindowTitle: nil) == (true, "frontmost_meeting_app"))
+check("MeetingSignalMatcher dedicated Zoom triggers",
+      MeetingSignalMatcher.isFrontmostMeeting(bundleId: "us.zoom.xos", appName: "zoom.us", focusedWindowTitle: "").active)
+check("MeetingSignalMatcher dedicated FaceTime triggers",
+      MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.apple.FaceTime", appName: "FaceTime", focusedWindowTitle: nil).active)
+check("MeetingSignalMatcher hybrid WeCom normal chat window does NOT trigger",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tencent.WeWorkMac", appName: "企业微信", focusedWindowTitle: "企业微信").active)
+check("MeetingSignalMatcher hybrid WeCom with nil title (no AX) safely does NOT trigger",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tencent.WeWorkMac", appName: "企业微信", focusedWindowTitle: nil).active)
+check("MeetingSignalMatcher hybrid WeCom voice/video call window triggers",
+      MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tencent.WeWorkMac", appName: "企业微信", focusedWindowTitle: "语音通话") == (true, "frontmost_im_meeting_window")
+      && MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tencent.WeWorkMac", appName: "企业微信", focusedWindowTitle: "视频会议 - 产品评审").active)
+check("MeetingSignalMatcher hybrid Feishu chat vs meeting window",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.bytedance.feishu", appName: "飞书", focusedWindowTitle: "飞书 - 消息").active
+      && MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.bytedance.feishu", appName: "飞书", focusedWindowTitle: "飞书视频会议").active)
+check("MeetingSignalMatcher hybrid Slack chat vs Huddle window",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tinyspeck.slackmacgap", appName: "Slack", focusedWindowTitle: "#engineering - Slack").active
+      && MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.tinyspeck.slackmacgap", appName: "Slack", focusedWindowTitle: "Huddle - #engineering").active)
+check("MeetingSignalMatcher hybrid Teams chat vs Call/Meeting window",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.microsoft.teams2", appName: "Microsoft Teams", focusedWindowTitle: "Chat | Microsoft Teams").active
+      && MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.microsoft.teams2", appName: "Microsoft Teams", focusedWindowTitle: "Weekly Standup Meeting | Microsoft Teams").active)
+check("MeetingSignalMatcher hybrid DingTalk chat vs screen share window",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.alibaba.DingTalkMac", appName: "钉钉", focusedWindowTitle: "钉钉").active
+      && MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.alibaba.DingTalkMac", appName: "钉钉", focusedWindowTitle: "屏幕共享").active)
+check("MeetingSignalMatcher non-meeting app with 'Meeting' in title does NOT trigger",
+      !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.todesktop.230313mzl4w4u92", appName: "Cursor", focusedWindowTitle: "Meeting Notes.md").active)
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

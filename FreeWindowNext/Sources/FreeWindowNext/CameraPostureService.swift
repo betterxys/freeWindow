@@ -4,30 +4,54 @@ import Vision
 import FreeWindowNextCore
 
 /// Pure in-memory AVFoundation + Vision presence & relative posture monitor.
-/// Guarantees ZERO disk image writes and <= 1s synchronous hardware release on meeting/mic detection (B4).
+/// Guarantees ZERO disk image writes, thread-safe state access, non-blocking main thread, and <= 1s hardware release on meeting/mic detection (B4).
 final class CameraPostureService: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let sessionQueue = DispatchQueue(label: "com.freewindow.next.camera.session")
+    private let stateLock = NSLock()
     private var captureSession: AVCaptureSession?
-    private var isRunning = false
+    private var _sessionActive = false
+    private var _desiredRunning = false
     private var lastProcessedAt: TimeInterval = 0
     private let sampleInterval: TimeInterval = 3.0
 
-    private(set) var latestFaceSample: FaceObservationSample?
-    private(set) var lastFaceSeenAt: TimeInterval = 0
+    private var _latestFaceSample: FaceObservationSample?
+    private var _lastFaceSeenAt: TimeInterval = 0
     var onFaceSample: ((FaceObservationSample?) -> Void)?
 
+    var latestFaceSample: FaceObservationSample? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _latestFaceSample
+    }
+
     var isFaceRecentlyPresent: Bool {
-        (Date().timeIntervalSince1970 - lastFaceSeenAt) <= 10.0
+        stateLock.lock()
+        let seenAt = _lastFaceSeenAt
+        stateLock.unlock()
+        return (Date().timeIntervalSince1970 - seenAt) <= 10.0
+    }
+
+    private var isDesiredRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _desiredRunning
     }
 
     func startIfAuthorized() {
+        stateLock.lock()
+        _desiredRunning = true
+        let alreadyActive = _sessionActive
+        stateLock.unlock()
+        if alreadyActive { return }
+
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         switch status {
         case .authorized:
             startSession()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                if granted { self?.startSession() }
+                guard let self, granted, self.isDesiredRunning else { return }
+                self.startSession()
             }
         default:
             break
@@ -36,7 +60,12 @@ final class CameraPostureService: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     private func startSession() {
         sessionQueue.async { [weak self] in
-            guard let self, !self.isRunning else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            let shouldRun = self._desiredRunning && !self._sessionActive
+            self.stateLock.unlock()
+            guard shouldRun else { return }
+
             guard let device = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: device) else {
                 return
@@ -52,30 +81,53 @@ final class CameraPostureService: NSObject, AVCaptureVideoDataOutputSampleBuffer
             guard session.canAddOutput(output) else { return }
             session.addOutput(output)
 
+            // Re-check before starting hardware in case meeting/disable arrived mid-setup
+            guard self.isDesiredRunning else { return }
+
             self.captureSession = session
-            self.isRunning = true
+            self.stateLock.lock()
+            self._sessionActive = true
+            self.stateLock.unlock()
             session.startRunning()
         }
     }
 
-    /// Immediately stops AVCaptureSession and releases camera hardware (well within <= 1s B4 gate).
-    func stopImmediately() {
-        sessionQueue.sync {
-            guard let session = self.captureSession else {
-                self.isRunning = false
-                return
+    /// Stops AVCaptureSession and releases camera hardware (well within <= 1s B4 gate) without blocking the main thread when idle.
+    func stopImmediately(synchronous: Bool = false) {
+        stateLock.lock()
+        _desiredRunning = false
+        let wasActive = _sessionActive
+        stateLock.unlock()
+
+        guard wasActive else { return }
+
+        let teardown = { [weak self] in
+            guard let self else { return }
+            // If re-enabled before teardown ran (non-termination), honor latest desired state
+            if !synchronous && self.isDesiredRunning { return }
+            if let session = self.captureSession {
+                if session.isRunning {
+                    session.stopRunning()
+                }
+                for input in session.inputs { session.removeInput(input) }
+                for output in session.outputs { session.removeOutput(output) }
+                self.captureSession = nil
             }
-            if session.isRunning {
-                session.stopRunning()
-            }
-            for input in session.inputs { session.removeInput(input) }
-            for output in session.outputs { session.removeOutput(output) }
-            self.captureSession = nil
-            self.isRunning = false
+            self.stateLock.lock()
+            self._sessionActive = false
+            self._latestFaceSample = nil
+            self.stateLock.unlock()
+        }
+
+        if synchronous {
+            sessionQueue.sync(execute: teardown)
+        } else {
+            sessionQueue.async(execute: teardown)
         }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard isDesiredRunning else { return }
         let now = Date().timeIntervalSince1970
         guard (now - lastProcessedAt) >= sampleInterval else { return }
         lastProcessedAt = now
@@ -92,13 +144,17 @@ final class CameraPostureService: NSObject, AVCaptureVideoDataOutputSampleBuffer
                     centerY: Double(face.boundingBox.midY),
                     rollDegrees: rollDeg
                 )
-                self.latestFaceSample = sample
-                self.lastFaceSeenAt = now
+                stateLock.lock()
+                _latestFaceSample = sample
+                _lastFaceSeenAt = now
+                stateLock.unlock()
                 DispatchQueue.main.async { [weak self] in
                     self?.onFaceSample?(sample)
                 }
             } else {
-                self.latestFaceSample = nil
+                stateLock.lock()
+                _latestFaceSample = nil
+                stateLock.unlock()
                 DispatchQueue.main.async { [weak self] in
                     self?.onFaceSample?(nil)
                 }

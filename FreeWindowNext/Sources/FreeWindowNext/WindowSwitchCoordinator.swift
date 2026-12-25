@@ -8,10 +8,12 @@ final class WindowSwitchCoordinator {
     private let hotkeys = HotkeyService.shared
     private let switcher = QuickSwitcherController()
     private var lastAXPromptTime: TimeInterval = 0
+    private var displayDebounceWorkItem: DispatchWorkItem?
 
     var onToast: ((String) -> Void)?
     var onCrossScreenSwitch: (() -> Void)?
     var onWindowAction: ((String, [String: String]) -> Void)?
+    var onDisplayTopologyChanged: (() -> Void)?
 
     private var layoutURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -22,10 +24,24 @@ final class WindowSwitchCoordinator {
         hotkeys.start()
         registerCoreHotkeys()
         screens.startWatching { [weak self] in
-            self?.onWindowAction?("display_topology_changed", ["displays": "\(self?.screens.displays().count ?? 0)"])
+            guard let self else { return }
+            self.displayDebounceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.onDisplayTopologyChanged?()
+                self.onWindowAction?("display_topology_changed", ["displays": "\(self.screens.displays().count)"])
+            }
+            self.displayDebounceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        }
+        switcher.onOpened = { [weak self] count in
+            self?.onWindowAction?("quick_switch_opened", ["window_count": "\(count)"])
         }
         switcher.onPicked = { [weak self] item in
             self?.onWindowAction?("quick_switch_pick", ["app": item.handle.appName, "display": "\(item.displayIndex + 1)"])
+        }
+        switcher.onCancelled = { [weak self] count in
+            self?.onWindowAction?("quick_switch_cancelled", ["window_count": "\(count)"])
         }
     }
 
@@ -78,13 +94,13 @@ final class WindowSwitchCoordinator {
         let now = Date().timeIntervalSince1970
         if now - lastAXPromptTime > 15 {
             lastAXPromptTime = now
-            onToast?("需要「辅助功能」权限才能切换窗口，请在菜单栏点击引导开启")
+            onToast?("需要「辅助功能」权限才能切换窗口，请在菜单栏点击授权引导")
             onWindowAction?("ax_permission_missing", [:])
         }
         return false
     }
 
-    /// Action 1: Focus active window on the other display (MacBook + external monitor).
+    /// Action 1: Focus most-recently-active (top Z-order) window on the other display.
     func focusOtherDisplayWindow() {
         guard ensureAXOrNotifyOnce() else { return }
         let displays = screens.displays()
@@ -92,6 +108,7 @@ final class WindowSwitchCoordinator {
             onToast?("当前仅检测到 1 块显示器")
             return
         }
+        // visibleStandardWindows() is sorted front-to-back by real CGWindowList Z-order
         let allWins = ax.visibleStandardWindows()
         let focused = ax.focusedWindow()
         let curDisplayIdx: Int = {
@@ -114,17 +131,18 @@ final class WindowSwitchCoordinator {
         }
     }
 
-    /// Action 2: Quick window switcher across displays.
+    /// Action 2: Quick window switcher across displays (sorted by real Z-order).
     func toggleQuickSwitcher() {
         guard ensureAXOrNotifyOnce() else { return }
         let displays = screens.displays()
         let wins = ax.visibleStandardWindows()
+        let focusedKey = ax.focusedWindow()?.identityKey
         let items: [QuickSwitcherItem] = wins.map { w in
             let idx = WindowGeometry.displayIndex(for: w.frame, in: displays) ?? 0
             let dName = displays.indices.contains(idx) ? displays[idx].name : "主屏"
             return QuickSwitcherItem(handle: w, displayIndex: idx, displayName: dName)
         }
-        switcher.toggle(items: items)
+        switcher.toggle(items: items, focusedKey: focusedKey)
     }
 
     /// Actions 3 & 4: Move to other display or snap (left/right/maximize/center).
@@ -194,6 +212,7 @@ final class WindowSwitchCoordinator {
     }
 
     /// Action 5b: Restore default layout clamped safely inside currently connected displays (B1 hotplug safe).
+    /// Matches by bundleId + titleHint first, consuming each live window at most once.
     func restoreLayout() {
         guard ensureAXOrNotifyOnce() else { return }
         guard let data = try? Data(contentsOf: layoutURL),
@@ -203,10 +222,22 @@ final class WindowSwitchCoordinator {
         }
         let displays = screens.displays()
         guard let fallbackBounds = displays.first?.visibleFrame else { return }
-        let liveWins = ax.visibleStandardWindows().filter { !$0.isFullScreen }
+        var remaining = ax.visibleStandardWindows().filter { !$0.isFullScreen }
         var restored = 0
         for entry in snap.windows {
-            if let match = liveWins.first(where: { $0.bundleId == entry.appBundleId }) {
+            let matchIdx: Int? = {
+                if !entry.titleHint.isEmpty {
+                    if let exact = remaining.firstIndex(where: { $0.bundleId == entry.appBundleId && $0.title.hasPrefix(entry.titleHint) }) {
+                        return exact
+                    }
+                    if let partial = remaining.firstIndex(where: { $0.bundleId == entry.appBundleId && $0.title.localizedCaseInsensitiveContains(entry.titleHint) }) {
+                        return partial
+                    }
+                }
+                return remaining.firstIndex(where: { $0.bundleId == entry.appBundleId })
+            }()
+            if let idx = matchIdx {
+                let match = remaining.remove(at: idx)
                 let targetBounds = displays.first(where: { $0.id == entry.displayId })?.visibleFrame ?? fallbackBounds
                 match.setFrame(entry.frame, constrainTo: targetBounds)
                 restored += 1

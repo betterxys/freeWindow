@@ -2,6 +2,15 @@ import Foundation
 import Security
 import FreeWindowNextCore
 
+struct OpenAIAdviceResult {
+    let advice: String
+    let usedAI: Bool
+    let latencyMs: Int
+    let httpStatus: Int?
+    let errorKind: String?
+    let model: String
+}
+
 enum KeychainSecretStore {
     private static let service = "com.freewindow.next"
     private static let account = "openai_api_key"
@@ -25,31 +34,39 @@ enum KeychainSecretStore {
 
     static func saveAPIKey(_ key: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        deleteAPIKey()
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data
+        ]
+        SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    static func deleteAPIKey() {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
         SecItemDelete(query as CFDictionary)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        SecItemAdd(addQuery as CFDictionary, nil)
     }
 }
 
 /// OpenAI Chat Completions client with <= 8s hard timeout and strict sanitized-only input (B5).
 final class OpenAIAdvisorClient {
-    /// Resolve API key in Finder-safe order (never relies on .zshrc):
-    /// 1. Keychain -> 2. ~/.freewindow/config.json (0600) -> 3. ProcessInfo env (if launched from terminal)
+    /// Unified cross-process key resolution order (matches scripts/nightly_review.py, avoids launchd Keychain prompts):
+    /// 1. ~/.freewindow/next-config.json (0600) -> 2. OPENAI_API_KEY env -> 3. Keychain fallback
     static func resolveAPIKey(config: AppConfig) -> String? {
-        if let kc = KeychainSecretStore.readAPIKey(), !kc.isEmpty { return kc }
         if let cfgKey = config.openAIApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !cfgKey.isEmpty {
             return cfgKey
         }
         if let envKey = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envKey.isEmpty {
             return envKey
         }
+        if let kc = KeychainSecretStore.readAPIKey(), !kc.isEmpty { return kc }
         return nil
     }
 
@@ -57,32 +74,44 @@ final class OpenAIAdvisorClient {
         stats: PhaseStats,
         config: AppConfig,
         timeoutSeconds: TimeInterval = 8.0,
-        completion: @escaping (_ advice: String, _ usedAI: Bool) -> Void
+        completion: @escaping (OpenAIAdviceResult) -> Void
     ) {
+        let model = config.openAIModel.isEmpty ? "gpt-4o-mini" : config.openAIModel
+        let startedAt = Date()
+
+        func finishFallback(httpStatus: Int? = nil, errorKind: String) {
+            let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
+            let res = OpenAIAdviceResult(
+                advice: stats.localFallbackAdvice(),
+                usedAI: false,
+                latencyMs: ms,
+                httpStatus: httpStatus,
+                errorKind: errorKind,
+                model: model
+            )
+            DispatchQueue.main.async { completion(res) }
+        }
+
         guard let apiKey = resolveAPIKey(config: config), !apiKey.isEmpty else {
-            DispatchQueue.main.async {
-                completion(stats.localFallbackAdvice(), false)
-            }
+            finishFallback(errorKind: "no_api_key")
             return
         }
 
         let base = config.openAIBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard let url = URL(string: "\(base)/chat/completions") else {
-            DispatchQueue.main.async {
-                completion(stats.localFallbackAdvice(), false)
-            }
+            finishFallback(errorKind: "invalid_url")
             return
         }
 
         let sanitizedSummary = stats.sanitizedPromptPayload()
         let body: [String: Any] = [
-            "model": config.openAIModel.isEmpty ? "gpt-4o-mini" : config.openAIModel,
+            "model": model,
             "temperature": 0.4,
             "max_tokens": 160,
             "messages": [
                 [
                     "role": "system",
-                    "content": "你是简洁温和的专注与健康助手。根据用户刚刚结束的一轮45分钟脱敏专注统计，用2-3句中文给出客观简短的复盘与下轮可执行建议（不超过90字），不要说教。"
+                    "content": "你是简洁温和的专注与健康助手。根据用户刚刚结束的一轮脱敏专注统计，用2-3句中文给出客观简短的复盘与下轮可执行建议（不超过90字），不要说教。"
                 ],
                 [
                     "role": "user",
@@ -92,7 +121,7 @@ final class OpenAIAdvisorClient {
         ]
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
-            DispatchQueue.main.async { completion(stats.localFallbackAdvice(), false) }
+            finishFallback(errorKind: "encode_error")
             return
         }
 
@@ -110,24 +139,50 @@ final class OpenAIAdvisorClient {
 
         session.dataTask(with: req) { data, response, error in
             defer { session.finishTasksAndInvalidate() }
-            guard error == nil,
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  let data,
+            if let err = error as NSError? {
+                let kind = (err.code == NSURLErrorTimedOut) ? "timeout" : "network_error"
+                finishFallback(errorKind: kind)
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                finishFallback(errorKind: "invalid_response")
+                return
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                let kind: String
+                switch http.statusCode {
+                case 401, 403: kind = "http_auth"
+                case 429: kind = "http_rate_limit"
+                case 500..<600: kind = "http_5xx"
+                default: kind = "http_\(http.statusCode)"
+                }
+                finishFallback(httpStatus: http.statusCode, errorKind: kind)
+                return
+            }
+            guard let data,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let choices = json["choices"] as? [[String: Any]],
                   let first = choices.first,
                   let msg = first["message"] as? [String: Any],
-                  let content = msg["content"] as? String,
-                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                DispatchQueue.main.async {
-                    completion(stats.localFallbackAdvice(), false)
-                }
+                  let content = msg["content"] as? String else {
+                finishFallback(httpStatus: http.statusCode, errorKind: "parse_error")
                 return
             }
-            DispatchQueue.main.async {
-                completion(content.trimmingCharacters(in: .whitespacesAndNewlines), true)
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                finishFallback(httpStatus: http.statusCode, errorKind: "empty_content")
+                return
             }
+            let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
+            let res = OpenAIAdviceResult(
+                advice: trimmed,
+                usedAI: true,
+                latencyMs: ms,
+                httpStatus: http.statusCode,
+                errorKind: nil,
+                model: model
+            )
+            DispatchQueue.main.async { completion(res) }
         }.resume()
     }
 }

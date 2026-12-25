@@ -45,17 +45,41 @@ public struct PhaseStats: Codable, Equatable {
     public static func sanitizeAppName(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "UnknownApp" }
-        return String(trimmed.prefix(40))
+        let cleaned = trimmed
+            .replacingOccurrences(of: #"sk-[A-Za-z0-9_\-]{8,}"#, with: "[REDACTED]", options: .regularExpression)
+            .replacingOccurrences(of: #"https?://\S+"#, with: "[URL]", options: .regularExpression)
+        return String(cleaned.prefix(40))
     }
 
     public static func sanitizeTaskTag(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "常规专注" }
-        // Redact obvious secret-like tokens (sk-..., Bearer ...)
+        // Redact obvious secret-like tokens, URLs, emails
         let cleaned = trimmed
             .replacingOccurrences(of: #"sk-[A-Za-z0-9_\-]{8,}"#, with: "[REDACTED]", options: .regularExpression)
             .replacingOccurrences(of: #"Bearer\s+[A-Za-z0-9_\-\.]+"#, with: "[REDACTED]", options: .regularExpression)
+            .replacingOccurrences(of: #"https?://\S+"#, with: "[URL]", options: .regularExpression)
+            .replacingOccurrences(of: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, with: "[EMAIL]", options: .regularExpression)
         return String(cleaned.prefix(40))
+    }
+
+    /// Compact JSON object string of sanitized top app durations (seconds) for JSONL observability.
+    public func compactAppSecondsJSON(limit: Int = 8) -> String {
+        let top = appSeconds
+            .filter { $0.value > 0 }
+            .sorted { $0.value > $1.value }
+            .prefix(limit)
+        var dict: [String: Int] = [:]
+        for (k, v) in top {
+            let safe = Self.sanitizeAppName(k)
+            dict[safe, default: 0] += v
+        }
+        guard !dict.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
     }
 
     /// Strictly sanitized summary string safe to send to OpenAI (B5).

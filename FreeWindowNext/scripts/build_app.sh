@@ -27,8 +27,16 @@ if grep -E "NSCalendarsUsageDescription|NSRemindersUsageDescription|NSScreenCapt
 fi
 echo "Info.plist purity OK."
 
-echo "[5/5] Ad-hoc codesigning $APP_DIR ..."
-codesign --force --deep --sign - "$APP_DIR"
-codesign --verify --verbose=2 "$APP_DIR"
+SIGN_IDENTITY="${FREEWINDOW_SIGN_IDENTITY:-FreeWindow Local Dev}"
+SIGN_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk -v id="$SIGN_IDENTITY" '$0 ~ "\"" id "\"" {print $2; exit}')"
+
+if [ -n "$SIGN_HASH" ]; then
+    echo "[5/5] Codesigning $APP_DIR with '$SIGN_IDENTITY' ($SIGN_HASH) ..."
+    codesign --force --deep --sign "$SIGN_HASH" "$APP_DIR"
+else
+    echo "WARNING: Signing identity '$SIGN_IDENTITY' not found; falling back to ad-hoc signing (TCC/Keychain may reset on rebuild)." >&2
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo "DONE: Built standalone bundle at $APP_DIR"

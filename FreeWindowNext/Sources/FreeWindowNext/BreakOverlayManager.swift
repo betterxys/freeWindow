@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import SwiftUI
 import FreeWindowNextCore
 
@@ -78,42 +79,43 @@ private struct BreakOverlayView: View {
                     .background(Color.white.opacity(0.08))
                     .cornerRadius(16)
                     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.14), lineWidth: 1))
-
-                    VStack(spacing: 10) {
-                        // Zero-deadlock emergency escape: hold button 2s OR hold Esc 3s (B3)
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.white.opacity(0.12))
-                                .frame(width: 240, height: 38)
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.red.opacity(0.75))
-                                .frame(width: max(0, 240 * model.btnHoldProgress), height: 38)
-                            Text("长按 2 秒紧急退出（记入日志）")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.white)
-                                .frame(width: 240, height: 38)
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { _ in onHoldButtonStart() }
-                                .onEnded { _ in onHoldButtonEnd() }
-                        )
-
-                        if model.escHoldProgress > 0 {
-                            ProgressView(value: model.escHoldProgress)
-                                .frame(width: 240)
-                                .tint(.red)
-                        }
-                        Text("或按住键盘 Esc 键 3 秒立即解锁退出")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.55))
-                    }
-                    .padding(.top, 6)
                 } else {
-                    Text("请在主屏查看本轮汇总或按住 Esc 3 秒紧急退出")
+                    Text("正在多屏同步休息（主屏可查看完整本轮复盘）")
                         .font(.system(size: 15))
-                        .foregroundColor(.white.opacity(0.65))
+                        .foregroundColor(.white.opacity(0.72))
                 }
+
+                // Zero-deadlock emergency escape rendered on EVERY screen (primary + secondary)
+                VStack(spacing: 10) {
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.white.opacity(0.12))
+                            .frame(width: 250, height: 40)
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.red.opacity(0.78))
+                            .frame(width: max(0, 250 * model.btnHoldProgress), height: 40)
+                        Text("长按 2 秒紧急退出（记入日志）")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 250, height: 40)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in onHoldButtonStart() }
+                            .onEnded { _ in onHoldButtonEnd() }
+                    )
+
+                    if model.escHoldProgress > 0 {
+                        ProgressView(value: model.escHoldProgress)
+                            .frame(width: 250)
+                            .tint(.red)
+                    }
+                    Text("或按住键盘 Esc 键 3 秒立即解锁退出（失焦同样有效）")
+                        .font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.6))
+                }
+                .padding(.top, 6)
             }
             .padding(32)
         }
@@ -138,15 +140,22 @@ final class BreakOverlayManager {
     private var windows: [NSWindow] = []
     private var keyDownMonitor: Any?
     private var keyUpMonitor: Any?
+    private var globalKeyDownMonitor: Any?
+    private var globalKeyUpMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var screenChangeObserver: NSObjectProtocol?
+    private var screenRebuildWorkItem: DispatchWorkItem?
+
+    private var localEscDown: Bool = false
     private var escStartTime: TimeInterval?
     private var btnStartTime: TimeInterval?
     private var holdTickTimer: Timer?
 
     var onEscapeTriggered: (() -> Void)?
+    var onAdviceResult: ((OpenAIAdviceResult) -> Void)?
     var isPresented: Bool { !windows.isEmpty }
 
     func present(stats: PhaseStats, isLongBreak: Bool, remainingText: String, config: AppConfig) {
-        // Never stack multiple overlays (B2)
         dismiss()
 
         model.stats = stats
@@ -157,8 +166,63 @@ final class BreakOverlayManager {
         model.escHoldProgress = 0
         model.btnHoldProgress = 0
 
+        buildOverlayWindows()
+        installEscapeMonitors()
+        installScreenChangeObserver()
+
+        // Async OpenAI advice (<= 8s timeout, local fallback already displayed so break is NEVER blocked!)
+        OpenAIAdvisorClient.fetchAdvice(stats: stats, config: config, timeoutSeconds: 8.0) { [weak self] result in
+            guard let self else { return }
+            self.onAdviceResult?(result)
+            guard self.isPresented else { return }
+            self.model.adviceText = result.advice
+            self.model.usedAI = result.usedAI
+        }
+    }
+
+    func updateRemaining(_ text: String) {
+        if model.remainingText != text {
+            model.remainingText = text
+        }
+    }
+
+    func dismiss() {
+        screenRebuildWorkItem?.cancel()
+        screenRebuildWorkItem = nil
+        if let obs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenChangeObserver = nil
+        }
+        if let obs = resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignActiveObserver = nil
+        }
+        holdTickTimer?.invalidate()
+        holdTickTimer = nil
+        if let m = keyDownMonitor { NSEvent.removeMonitor(m); keyDownMonitor = nil }
+        if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
+        if let m = globalKeyDownMonitor { NSEvent.removeMonitor(m); globalKeyDownMonitor = nil }
+        if let m = globalKeyUpMonitor { NSEvent.removeMonitor(m); globalKeyUpMonitor = nil }
+        localEscDown = false
+        escStartTime = nil
+        btnStartTime = nil
+        model.escHoldProgress = 0
+        model.btnHoldProgress = 0
+        for w in windows {
+            w.orderOut(nil)
+        }
+        windows.removeAll()
+    }
+
+    private func buildOverlayWindows() {
+        for w in windows {
+            w.orderOut(nil)
+        }
+        windows.removeAll()
+
         let screens = NSScreen.screens
-        let primaryScreen = NSScreen.main ?? screens.first
+        // Always designate menu-bar primary display (screens.first), NOT NSScreen.main (focused window screen)
+        let primaryScreen = screens.first
         for screen in screens {
             let isPrimary = (screen == primaryScreen)
             let w = KeyableOverlayWindow(
@@ -194,39 +258,37 @@ final class BreakOverlayManager {
             }
             windows.append(w)
         }
+    }
 
-        installEscapeMonitors()
-
-        // Async OpenAI advice (<= 8s timeout, local fallback already displayed so break is NEVER blocked!)
-        OpenAIAdvisorClient.fetchAdvice(stats: stats, config: config, timeoutSeconds: 8.0) { [weak self] advice, usedAI in
+    private func installScreenChangeObserver() {
+        if let obs = screenChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             guard let self, self.isPresented else { return }
-            self.model.adviceText = advice
-            self.model.usedAI = usedAI
+            self.screenRebuildWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.isPresented else { return }
+                self.buildOverlayWindows()
+            }
+            self.screenRebuildWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
     }
 
-    func updateRemaining(_ text: String) {
-        model.remainingText = text
-    }
-
-    func dismiss() {
-        holdTickTimer?.invalidate()
-        holdTickTimer = nil
-        if let m = keyDownMonitor { NSEvent.removeMonitor(m); keyDownMonitor = nil }
-        if let m = keyUpMonitor { NSEvent.removeMonitor(m); keyUpMonitor = nil }
-        escStartTime = nil
-        btnStartTime = nil
-        model.escHoldProgress = 0
-        model.btnHoldProgress = 0
-        for w in windows {
-            w.orderOut(nil)
-        }
-        windows.removeAll()
+    private func isPhysicalEscPressed() -> Bool {
+        CGEventSource.keyState(.hidSystemState, key: 53)
+            || CGEventSource.keyState(.combinedSessionState, key: 53)
     }
 
     private func installEscapeMonitors() {
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Esc
+            if event.keyCode == 53 {
+                self?.localEscDown = true
                 if self?.escStartTime == nil {
                     self?.escStartTime = Date().timeIntervalSince1970
                 }
@@ -236,33 +298,82 @@ final class BreakOverlayManager {
         }
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
             if event.keyCode == 53 {
+                self?.localEscDown = false
                 self?.escStartTime = nil
                 self?.model.escHoldProgress = 0
                 return nil
             }
             return event
         }
-        holdTickTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            guard let self, self.isPresented else { return }
-            let now = Date().timeIntervalSince1970
-            if let s = self.escStartTime {
-                let prog = min(1.0, (now - s) / 3.0)
-                self.model.escHoldProgress = prog
-                if prog >= 1.0 {
-                    self.dismiss()
-                    self.onEscapeTriggered?()
-                    return
-                }
-            }
-            if let b = self.btnStartTime {
-                let prog = min(1.0, (now - b) / 2.0)
-                self.model.btnHoldProgress = prog
-                if prog >= 1.0 {
-                    self.dismiss()
-                    self.onEscapeTriggered?()
-                    return
+        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                DispatchQueue.main.async {
+                    if self?.escStartTime == nil {
+                        self?.escStartTime = Date().timeIntervalSince1970
+                    }
                 }
             }
         }
+        globalKeyUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            if event.keyCode == 53 {
+                DispatchQueue.main.async {
+                    self?.localEscDown = false
+                    self?.escStartTime = nil
+                    self?.model.escHoldProgress = 0
+                }
+            }
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // Clear local key flag on focus loss so missed keyUp cannot trigger false escape; physical keyState takes over
+            self?.localEscDown = false
+        }
+
+        holdTickTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self, self.isPresented else { return }
+            let now = Date().timeIntervalSince1970
+
+            // Combine physical HID key state + local monitor so Esc works even when unfocused and resets cleanly on release
+            let physEsc = self.isPhysicalEscPressed()
+            let escHeld = physEsc || (NSApp.isActive && self.localEscDown)
+            if escHeld {
+                if self.escStartTime == nil {
+                    self.escStartTime = now
+                }
+                if let s = self.escStartTime {
+                    let prog = min(1.0, (now - s) / 3.0)
+                    self.model.escHoldProgress = prog
+                    if prog >= 1.0 {
+                        self.dismiss()
+                        self.onEscapeTriggered?()
+                        return
+                    }
+                }
+            } else if self.escStartTime != nil || self.model.escHoldProgress > 0 {
+                self.localEscDown = false
+                self.escStartTime = nil
+                self.model.escHoldProgress = 0
+            }
+
+            // Verify primary mouse button is still physically depressed to prevent sticky DragGesture false escape
+            if let b = self.btnStartTime {
+                if (NSEvent.pressedMouseButtons & 1) == 0 {
+                    self.btnStartTime = nil
+                    self.model.btnHoldProgress = 0
+                } else {
+                    let prog = min(1.0, (now - b) / 2.0)
+                    self.model.btnHoldProgress = prog
+                    if prog >= 1.0 {
+                        self.dismiss()
+                        self.onEscapeTriggered?()
+                        return
+                    }
+                }
+            }
+        }
+        RunLoop.main.add(holdTickTimer!, forMode: .common)
     }
 }

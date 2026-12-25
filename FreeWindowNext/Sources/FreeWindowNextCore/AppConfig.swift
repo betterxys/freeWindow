@@ -3,7 +3,7 @@ import Foundation
 public struct AppConfig: Codable, Equatable {
     public var openAIBaseURL: String
     public var openAIModel: String
-    /// Optional fallback key stored in ~/.freewindow/config.json (0600) if user prefers file over Keychain.
+    /// Optional fallback key stored in ~/.freewindow/next-config.json (0600).
     public var openAIApiKey: String?
     public var workMinutes: Int
     public var shortBreakMinutes: Int
@@ -75,7 +75,6 @@ public enum AppConfigStore {
     public static func save(_ config: AppConfig, to url: URL = defaultConfigURL) throws {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config)

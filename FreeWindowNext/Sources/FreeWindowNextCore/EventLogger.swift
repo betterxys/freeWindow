@@ -53,10 +53,12 @@ public final class EventLogger {
         self.encoder = JSONEncoder()
         self.encoder.outputFormatting = [.sortedKeys]
         self.isoFormatter = ISO8601DateFormatter()
+        self.isoFormatter.timeZone = TimeZone.current
         self.isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         self.dayFormatter = DateFormatter()
         self.dayFormatter.calendar = Calendar(identifier: .gregorian)
         self.dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        self.dayFormatter.timeZone = TimeZone.current
         self.dayFormatter.dateFormat = "yyyy-MM-dd"
     }
 

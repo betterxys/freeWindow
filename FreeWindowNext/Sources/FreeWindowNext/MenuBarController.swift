@@ -2,6 +2,7 @@ import AppKit
 
 final class MenuBarController: NSObject {
     private var statusItem: NSStatusItem?
+    private var lastTitle: String = ""
 
     var onSwitchOtherDisplay: (() -> Void)?
     var onOpenQuickSwitcher: (() -> Void)?
@@ -11,7 +12,7 @@ final class MenuBarController: NSObject {
     var onTriggerTestBreak: (() -> Void)?
     var onOpenPreferences: (() -> Void)?
     var onOpenLogsFolder: (() -> Void)?
-    var onOpenAXSettings: (() -> Void)?
+    var onRequestAXTrust: (() -> Void)?
     var onQuit: (() -> Void)?
 
     var isDND: Bool = false
@@ -23,7 +24,8 @@ final class MenuBarController: NSObject {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.autosaveName = "FreeWindowNextStatusItem"
         if let btn = item.button {
-            btn.title = "FW 45:00"
+            lastTitle = "FW 45:00"
+            btn.title = lastTitle
             btn.target = self
             btn.action = #selector(openMenu)
         }
@@ -31,13 +33,15 @@ final class MenuBarController: NSObject {
     }
 
     func updateTitle(_ title: String) {
+        guard title != lastTitle else { return }
+        lastTitle = title
         statusItem?.button?.title = title
     }
 
     @objc private func openMenu() {
         let menu = NSMenu()
         if !isAXTrusted {
-            let warn = NSMenuItem(title: "⚠️ 未授辅助功能权限（点此开启切窗）", action: #selector(actOpenAX), keyEquivalent: "")
+            let warn = NSMenuItem(title: "⚠️ 授权辅助功能权限（点此弹窗引导并开启切窗）", action: #selector(actRequestAX), keyEquivalent: "")
             warn.target = self
             menu.addItem(warn)
             menu.addItem(.separator())
@@ -77,7 +81,7 @@ final class MenuBarController: NSObject {
         menu.addItem(logs)
 
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出 FreeWindow", action: #selector(actQuit), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "退出 FreeWindowNext", action: #selector(actQuit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
 
@@ -94,6 +98,6 @@ final class MenuBarController: NSObject {
     @objc private func actBreak() { onTriggerTestBreak?() }
     @objc private func actPref() { onOpenPreferences?() }
     @objc private func actLogs() { onOpenLogsFolder?() }
-    @objc private func actOpenAX() { onOpenAXSettings?() }
+    @objc private func actRequestAX() { onRequestAXTrust?() }
     @objc private func actQuit() { onQuit?() }
 }

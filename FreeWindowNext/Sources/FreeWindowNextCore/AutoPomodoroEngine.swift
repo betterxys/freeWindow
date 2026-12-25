@@ -103,10 +103,44 @@ public final class AutoPomodoroEngine {
     public private(set) var completedCycles: Int = 0
     public private(set) var pausedDuration: TimeInterval = 0
     public private(set) var lastTickWallTime: TimeInterval?
+    public private(set) var lastResetWorkElapsed: TimeInterval = 0
+    private var currentDayKey: String?
 
     public init(settings: AutoPomodoroSettings = AutoPomodoroSettings()) {
         self.settings = settings
         self.currentWorkTarget = settings.workSeconds
+    }
+
+    /// Update pomodoro settings live and synchronize currentWorkTarget for active/paused non-breaking cycles.
+    public func updateSettings(_ newSettings: AutoPomodoroSettings) {
+        let oldWorkSeconds = settings.workSeconds
+        self.settings = newSettings
+        guard phase != .breaking else { return }
+        if currentWorkTarget <= oldWorkSeconds {
+            currentWorkTarget = newSettings.workSeconds
+        } else {
+            // Preserve remaining snooze extension relative to updated work duration if already snoozed
+            let extra = max(0, currentWorkTarget - oldWorkSeconds)
+            currentWorkTarget = newSettings.workSeconds + extra
+        }
+        // Avoid abrupt break without 15s warning if user shortened workMinutes below current elapsed
+        let safeCeiling = max(0, currentWorkTarget - newSettings.preBreakWarningSeconds - 1)
+        if workElapsed > safeCeiling && phase == .working {
+            workElapsed = safeCeiling
+        }
+    }
+
+    /// Reset daily completed cycles counter across local midnight. Returns true if a rollover occurred.
+    @discardableResult
+    public func resetDailyCyclesIfNeeded(dayKey: String) -> Bool {
+        guard let prev = currentDayKey else {
+            currentDayKey = dayKey
+            return false
+        }
+        guard prev != dayKey else { return false }
+        currentDayKey = dayKey
+        completedCycles = 0
+        return true
     }
 
     public var workRemaining: TimeInterval {
@@ -144,27 +178,42 @@ public final class AutoPomodoroEngine {
                 }
                 return events
             } else {
-                // Slept/locked >= 5 minutes: natural break achieved, reset 45m cycle cleanly
+                // Slept/locked >= 5 minutes: natural break achieved, reset cycle cleanly
+                let prevPhase = phase
+                let hadWork = workElapsed > 0
+                lastResetWorkElapsed = workElapsed
                 workElapsed = 0
                 currentWorkTarget = settings.workSeconds
                 pausedDuration = 0
-                if signals.manualDND {
-                    phase = .pausedDND
-                } else if signals.isMeetingActive {
-                    phase = .pausedMeeting
-                } else if !signals.isUserPresent(idlePauseThreshold: settings.idlePauseThresholdSeconds) {
-                    phase = .pausedAway
-                } else {
-                    phase = .working
+                if hadWork {
+                    events.append(.autoResetAfterNaturalBreak(pausedSeconds: Int(dt)))
                 }
-                events.append(.autoResetAfterNaturalBreak(pausedSeconds: Int(dt)))
+                let nextPhase: AutoPomodoroPhase
+                if signals.manualDND {
+                    nextPhase = .pausedDND
+                } else if signals.isMeetingActive {
+                    nextPhase = .pausedMeeting
+                } else if !signals.isUserPresent(idlePauseThreshold: settings.idlePauseThresholdSeconds) {
+                    nextPhase = .pausedAway
+                } else {
+                    nextPhase = .working
+                }
+                phase = nextPhase
+                if nextPhase != prevPhase {
+                    switch nextPhase {
+                    case .pausedDND: events.append(.pausedDND)
+                    case .pausedMeeting: events.append(.pausedForMeeting)
+                    case .pausedAway: events.append(.pausedAway)
+                    case .working: events.append(.resumedWorking)
+                    case .preBreakWarning, .breaking: break
+                    }
+                }
                 return events
             }
         }
 
         // 2. If currently in forced break
         if phase == .breaking {
-            // If a meeting suddenly starts during break, let break finish or escape cleanly; otherwise count down
             breakRemaining = max(0, breakRemaining - dt)
             if breakRemaining <= 0 {
                 finishBreak(events: &events)
@@ -198,14 +247,25 @@ public final class AutoPomodoroEngine {
         let present = signals.isUserPresent(idlePauseThreshold: settings.idlePauseThresholdSeconds)
         if !present {
             if phase != .pausedAway {
+                let wasWorking = (phase == .working || phase == .preBreakWarning)
                 phase = .pausedAway
-                pausedDuration = dt
+                if !signals.cameraEnabled && wasWorking {
+                    // Roll back the idle tail that elapsed before threshold triggered, and credit true idle duration
+                    let rollback = min(workElapsed, min(signals.idleSeconds, settings.idlePauseThresholdSeconds))
+                    workElapsed = max(0, workElapsed - rollback)
+                    pausedDuration = max(dt, signals.idleSeconds)
+                } else if !signals.cameraEnabled {
+                    pausedDuration = max(dt, signals.idleSeconds)
+                } else {
+                    pausedDuration = dt
+                }
                 events.append(.pausedAway)
             } else {
                 pausedDuration += dt
             }
             if pausedDuration >= settings.naturalBreakResetSeconds && workElapsed > 0 {
                 let totalPaused = Int(pausedDuration)
+                lastResetWorkElapsed = workElapsed
                 workElapsed = 0
                 currentWorkTarget = settings.workSeconds
                 pausedDuration = 0
@@ -216,9 +276,10 @@ public final class AutoPomodoroEngine {
 
         // 4. User is present and not in meeting / DND -> resume or continue working
         if phase == .pausedAway || phase == .pausedMeeting || phase == .pausedDND {
-            // Check if continuous pause before returning already met natural break threshold
-            if pausedDuration >= settings.naturalBreakResetSeconds && workElapsed > 0 {
+            // ONLY true away pause counts as a natural break; meetings/DND preserve workElapsed!
+            if phase == .pausedAway && pausedDuration >= settings.naturalBreakResetSeconds && workElapsed > 0 {
                 let totalPaused = Int(pausedDuration)
+                lastResetWorkElapsed = workElapsed
                 workElapsed = 0
                 currentWorkTarget = settings.workSeconds
                 events.append(.autoResetAfterNaturalBreak(pausedSeconds: totalPaused))

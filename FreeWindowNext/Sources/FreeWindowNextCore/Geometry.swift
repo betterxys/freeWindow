@@ -88,6 +88,64 @@ public enum WindowGeometry {
         return WMRect(x: x, y: y, w: w, h: h)
     }
 
+    /// Ensure a floating panel origin stays visible on at least one connected screen; otherwise fall back to primary screen.
+    public static func safePanelOrigin(
+        origin: (x: Int, y: Int)?,
+        panelSize: (w: Int, h: Int),
+        visibleFrames: [WMRect],
+        primaryFrame: WMRect
+    ) -> (x: Int, y: Int) {
+        let defaultOrigin = (
+            x: max(primaryFrame.x, primaryFrame.maxX - panelSize.w - 15),
+            y: primaryFrame.y + 24
+        )
+        guard let origin, !visibleFrames.isEmpty else {
+            return defaultOrigin
+        }
+        let panelRect = WMRect(x: origin.x, y: origin.y, w: panelSize.w, h: panelSize.h)
+        // Accept origin if at least half of the panel overlaps any connected screen's visibleFrame
+        for vf in visibleFrames {
+            let interX = max(0, min(panelRect.maxX, vf.maxX) - max(panelRect.x, vf.x))
+            let interY = max(0, min(panelRect.maxY, vf.maxY) - max(panelRect.y, vf.y))
+            if interX * 2 >= panelSize.w && interY * 2 >= panelSize.h {
+                let clampedX = max(vf.x, min(origin.x, vf.maxX - panelSize.w))
+                let clampedY = max(vf.y, min(origin.y, vf.maxY - panelSize.h))
+                return (x: clampedX, y: clampedY)
+            }
+        }
+        return defaultOrigin
+    }
+
+    /// Deterministic layout metrics for QuickSwitcherPanel so ScrollView never collapses to 0pt inside NSHostingController.
+    public static func quickSwitcherLayout(itemCount: Int) -> (panelWidth: Int, listHeight: Int, panelHeight: Int) {
+        let panelWidth = 480
+        let headerAndPadding = 68
+        let rowPitch = 50
+        let maxListHeight = 340
+        let listHeight: Int
+        if itemCount <= 0 {
+            listHeight = 48
+        } else {
+            listHeight = min(maxListHeight, max(54, itemCount * rowPitch))
+        }
+        return (panelWidth: panelWidth, listHeight: listHeight, panelHeight: headerAndPadding + listHeight)
+    }
+
+    /// Deterministic dimensions for PetHUDPanel so NSHostingView never collapses the clock countdown capsule.
+    public static func petHUDLayout(expanded: Bool) -> (width: Int, height: Int) {
+        if expanded {
+            return (width: 256, height: 158)
+        }
+        return (width: 228, height: 76)
+    }
+
+    /// Time Timer pie countdown sweep angle in degrees [0, 360], sweeping clockwise from 12 o'clock.
+    /// As remainingFraction drops from 1.0 to 0.0, the trailing edge recedes counter-clockwise back toward 12 o'clock.
+    public static func pieCountdownSweepDegrees(remainingFraction: Double) -> Double {
+        let clamped = max(0.0, min(1.0, remainingFraction))
+        return clamped * 360.0
+    }
+
     /// Compute target rect for a snap or cross-display move action.
     /// Returns nil when action is a graceful no-op (e.g., single display for cross-display move).
     public static func computeTarget(

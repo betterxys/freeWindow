@@ -10,7 +10,7 @@ struct PreferencesView: View {
     let isAXTrusted: Bool
     let onSave: (AppConfig, String) -> Void
     let onCalibratePosture: () -> String
-    let onOpenAXSettings: () -> Void
+    let onRequestAXTrust: () -> Void
 
     var body: some View {
         Form {
@@ -42,15 +42,15 @@ struct PreferencesView: View {
             Section("OpenAI 阶段复盘配置（不依赖 .zshrc，超时 ≤8s 自动降级）") {
                 TextField("Base URL", text: $config.openAIBaseURL)
                 TextField("Model", text: $config.openAIModel)
-                SecureField("API Key（优先存入系统 Keychain）", text: $apiKeyInput)
+                SecureField("API Key（保存于 0600 next-config.json，留空保存可清除）", text: $apiKeyInput)
             }
 
             Section("权限与快捷键状态") {
                 HStack {
-                    Text("辅助功能权限（窗口切换）：\(isAXTrusted ? "✅ 已授权" : "⚠️ 未授权（番茄钟仍可独立运行）")")
+                    Text("辅助功能权限（窗口切换）：\(isAXTrusted ? "✅ 已授权" : "⚠️ 未授权（勾选 FreeWindowNext）")")
                     Spacer()
                     if !isAXTrusted {
-                        Button("前往开启", action: onOpenAXSettings)
+                        Button("弹窗授权 / 前往开启", action: onRequestAXTrust)
                     }
                 }
                 ForEach(hotkeyResults, id: \.name) { r in
@@ -71,12 +71,12 @@ struct PreferencesView: View {
                 Spacer()
                 Button("保存配置") {
                     onSave(config, apiKeyInput)
-                    statusMessage = "已保存（~/.freewindow/next-config.json 0600 + Keychain）"
+                    statusMessage = "已保存（~/.freewindow/next-config.json 0600）"
                 }
                 .buttonStyle(.borderedProminent)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 560)
+        .frame(width: 540, height: 560)
     }
 }

@@ -10,6 +10,8 @@ LOG_ERR="$HOME/.freewindow/reports/launchd.stderr.log"
 
 mkdir -p "$PLIST_DIR" "$HOME/.freewindow/reports"
 chmod 700 "$HOME/.freewindow/reports"
+touch "$LOG_OUT" "$LOG_ERR"
+chmod 600 "$LOG_OUT" "$LOG_ERR"
 
 cat << PLIST > "$PLIST_PATH"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,6 +25,8 @@ cat << PLIST > "$PLIST_PATH"
         <string>/usr/bin/python3</string>
         <string>${SCRIPT_PATH}</string>
     </array>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>StartCalendarInterval</key>
@@ -43,4 +47,5 @@ PLIST
 
 launchctl unload "$PLIST_PATH" 2>/dev/null || true
 launchctl load "$PLIST_PATH"
+chmod 600 "$LOG_OUT" "$LOG_ERR"
 echo "Installed and loaded $PLIST_PATH"
