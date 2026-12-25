@@ -19,6 +19,7 @@ final class MenuBarController: NSObject {
     var isPetHidden: Bool = false
     var isAXTrusted: Bool = true
     var currentTag: String = "常规专注"
+    var todayFullFocusCycles: Int = 0
 
     func start() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -46,6 +47,14 @@ final class MenuBarController: NSObject {
             menu.addItem(warn)
             menu.addItem(.separator())
         }
+
+        let focusCountItem = NSMenuItem(
+            title: "今日完整 45 分钟专注：\(todayFullFocusCycles) 次",
+            action: nil,
+            keyEquivalent: ""
+        )
+        focusCountItem.isEnabled = false
+        menu.addItem(focusCountItem)
 
         let tagItem = NSMenuItem(title: "任务标签：\(currentTag)（点击修改）", action: #selector(actTag), keyEquivalent: "")
         tagItem.target = self

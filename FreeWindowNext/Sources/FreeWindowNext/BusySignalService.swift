@@ -7,7 +7,7 @@ struct LiveSystemSignals {
     let idleSeconds: TimeInterval
     /// Immediate raw microphone occupancy (used to release camera hardware <= 1s).
     let rawAudioInputInUse: Bool
-    /// Debounced microphone meeting signal (visible meeting window OR continuous >= 15s).
+    /// Debounced microphone meeting signal (visible meeting window OR continuous >= 60s).
     let effectiveMicMeeting: Bool
     let shouldReleaseCameraImmediately: Bool
     let isMeetingActive: Bool
@@ -29,7 +29,7 @@ final class BusySignalService {
         "zoom.us", "microsoft teams", "webex"
     ]
 
-    private let debouncer = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+    private let debouncer = MeetingSignalDebouncer(micSustainedThreshold: 60.0)
     private var lastHardwarePollTime: TimeInterval = 0
     private var cachedAudioInUse: Bool = false
     private var cachedScreenShare: Bool = false

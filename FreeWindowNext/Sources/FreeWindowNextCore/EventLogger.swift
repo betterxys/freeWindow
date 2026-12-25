@@ -86,6 +86,15 @@ public final class EventLogger {
         logsDirectory.appendingPathComponent("\(dayFormatter.string(from: date)).jsonl")
     }
 
+    public func countFullFocusCycles(
+        for date: Date = Date(),
+        thresholdSeconds: Int = DailyFocusStats.fullFocusThresholdSeconds
+    ) -> Int {
+        queue.sync {
+            DailyFocusStats.countFullFocusCycles(at: logFileURL(for: date), thresholdSeconds: thresholdSeconds)
+        }
+    }
+
     public func rotateOldLogs(referenceDate: Date = Date()) {
         queue.sync {
             guard let files = try? FileManager.default.contentsOfDirectory(at: logsDirectory, includingPropertiesForKeys: nil) else { return }
@@ -116,5 +125,49 @@ public final class EventLogger {
             try? handle.write(contentsOf: data)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
+    }
+}
+
+public enum DailyFocusStats {
+    /// Minimum elapsed focus seconds to count a `break_started` event as a completed full 45-minute focus cycle
+    /// (45*60 - 5 = 2695s tolerates 1s rounding while excluding manual "立即进入强制休息预览" triggers).
+    public static let fullFocusThresholdSeconds: Int = 2695
+
+    public static func isFullFocusCycle(
+        workElapsedSeconds: Int,
+        thresholdSeconds: Int = fullFocusThresholdSeconds
+    ) -> Bool {
+        workElapsedSeconds >= thresholdSeconds
+    }
+
+    public static func countFullFocusCycles(
+        inJSONLContent content: String,
+        thresholdSeconds: Int = fullFocusThresholdSeconds
+    ) -> Int {
+        let decoder = JSONDecoder()
+        var count = 0
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let data = trimmed.data(using: .utf8),
+                  let record = try? decoder.decode(LogRecord.self, from: data),
+                  record.event == "break_started" else {
+                continue
+            }
+            if let rawElapsed = record.payload["work_elapsed_s"],
+               let elapsed = Double(rawElapsed),
+               isFullFocusCycle(workElapsedSeconds: Int(elapsed), thresholdSeconds: thresholdSeconds) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    public static func countFullFocusCycles(
+        at logFileURL: URL,
+        thresholdSeconds: Int = fullFocusThresholdSeconds
+    ) -> Int {
+        guard let content = try? String(contentsOf: logFileURL, encoding: .utf8) else { return 0 }
+        return countFullFocusCycles(inJSONLContent: content, thresholdSeconds: thresholdSeconds)
     }
 }

@@ -337,32 +337,33 @@ check("MeetingSignalMatcher hybrid DingTalk chat vs screen share window",
 check("MeetingSignalMatcher non-meeting app with 'Meeting' in title does NOT trigger",
       !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.todesktop.230313mzl4w4u92", appName: "Cursor", focusedWindowTitle: "Meeting Notes.md").active)
 
-// --- MeetingSignalDebouncer: 15s mic debounce vs immediate camera release & visible meeting window ---
-let micDeb = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+// --- MeetingSignalDebouncer: 60s mic debounce vs immediate camera release & visible meeting window ---
+let micDeb = MeetingSignalDebouncer()
 let d0 = micDeb.evaluate(now: 1000.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-let d5 = micDeb.evaluate(now: 1005.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-let d149 = micDeb.evaluate(now: 1014.9, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-check("MeetingSignalDebouncer voice dictation 0s/5s/14.9s does NOT pause focus or hide PetHUD",
-      !d0.isMeetingActive && !d5.isMeetingActive && !d149.isMeetingActive && abs(d149.micSustainedSeconds - 14.9) < 0.01)
-check("MeetingSignalDebouncer rawMicActive immediately triggers camera hardware release at 0s",
-      d0.shouldReleaseCameraImmediately && d5.shouldReleaseCameraImmediately && d149.shouldReleaseCameraImmediately)
+let d30 = micDeb.evaluate(now: 1030.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let d59 = micDeb.evaluate(now: 1059.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer default threshold is 60s and voice dictation 0s/30s/59s does NOT pause focus or hide PetHUD",
+      micDeb.micSustainedThreshold == 60.0
+      && !d0.isMeetingActive && !d30.isMeetingActive && !d59.isMeetingActive && abs(d59.micSustainedSeconds - 59.0) < 0.01)
+check("MeetingSignalDebouncer rawMicActive immediately triggers camera hardware release at 0s/30s/59s",
+      d0.shouldReleaseCameraImmediately && d30.shouldReleaseCameraImmediately && d59.shouldReleaseCameraImmediately)
 
-let d15 = micDeb.evaluate(now: 1015.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-check("MeetingSignalDebouncer continuous >=15s mic triggers paused_meeting with mic_sustained",
-      d15.isMeetingActive && d15.effectiveMicMeeting && d15.reason == "mic_sustained" && abs(d15.micSustainedSeconds - 15.0) < 0.01)
+let d60 = micDeb.evaluate(now: 1060.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer continuous >=60s mic triggers paused_meeting with mic_sustained",
+      d60.isMeetingActive && d60.effectiveMicMeeting && d60.shouldReleaseCameraImmediately && d60.reason == "mic_sustained" && abs(d60.micSustainedSeconds - 60.0) < 0.01)
 
-// Intermittent voice typing: 10s on -> off -> 10s on must reset timer and NOT trigger meeting
-let micDeb2 = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+// Intermittent voice typing: 40s on -> off -> 40s on must reset timer and NOT trigger meeting
+let micDeb2 = MeetingSignalDebouncer()
 _ = micDeb2.evaluate(now: 2000.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-let dOffBefore = micDeb2.evaluate(now: 2010.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-let dReleased = micDeb2.evaluate(now: 2011.0, rawMicActive: false, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-_ = micDeb2.evaluate(now: 2012.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-let dSecond10 = micDeb2.evaluate(now: 2022.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
-check("MeetingSignalDebouncer 10s on -> release -> 10s on resets timer and does NOT trigger",
-      !dOffBefore.isMeetingActive && !dReleased.isMeetingActive && !dReleased.shouldReleaseCameraImmediately && dReleased.micSustainedSeconds == 0 && !dSecond10.isMeetingActive && abs(dSecond10.micSustainedSeconds - 10.0) < 0.01)
+let dOffBefore = micDeb2.evaluate(now: 2040.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let dReleased = micDeb2.evaluate(now: 2041.0, rawMicActive: false, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+_ = micDeb2.evaluate(now: 2042.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let dSecond40 = micDeb2.evaluate(now: 2082.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer 40s on -> release -> 40s on resets timer and does NOT trigger",
+      !dOffBefore.isMeetingActive && !dReleased.isMeetingActive && !dReleased.shouldReleaseCameraImmediately && dReleased.micSustainedSeconds == 0 && !dSecond40.isMeetingActive && abs(dSecond40.micSustainedSeconds - 40.0) < 0.01)
 
-// Mic + visible dedicated meeting window triggers immediately at 0s
-let micDeb3 = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+// Mic + visible dedicated meeting window triggers immediately at 0s (unaffected by 60s threshold)
+let micDeb3 = MeetingSignalDebouncer()
 let dMeetWin = micDeb3.evaluate(now: 3000.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: true, screenShareActive: false, frontmostMeetingActive: false)
 check("MeetingSignalDebouncer mic + visible dedicated meeting window triggers immediately at 0s",
       dMeetWin.isMeetingActive && dMeetWin.effectiveMicMeeting && dMeetWin.shouldReleaseCameraImmediately && dMeetWin.reason == "mic_with_meeting_window")
@@ -574,6 +575,28 @@ check("AppConfigStore.savePreferences preserves calibrated postureBaseline & pet
       && reloadedAfterPrefsSave.openAIModel == "hy4"
       && reloadedAfterPrefsSave.openAIApiKey == "sk-initial-key"
       && (prefMode & 0o777) == 0o600)
+
+// --- DailyFocusStats: full 45-minute focus cycles count from JSONL (excludes preview breaks, preserves snoozed & escaped cycles) ---
+let focusLogger = EventLogger(logsDirectory: tmpDir.appendingPathComponent("focus-logs", isDirectory: true))
+let focusDate = Date()
+// 1. Manual preview break (< 2695s) -> excluded
+focusLogger.log(event: "break_started", taskTag: "编码", payload: ["work_elapsed_s": "120"], now: focusDate)
+// 2. Rounding edge 2695s -> included (even if user later escapes break)
+focusLogger.log(event: "break_started", taskTag: "编码", payload: ["work_elapsed_s": "2695"], now: focusDate)
+focusLogger.log(event: "break_escape", taskTag: "编码", payload: ["remaining_s": "200"], now: focusDate)
+// 3. Snoozed +15m then completed 60m -> included
+focusLogger.log(event: "pre_break_snooze", taskTag: "编码", payload: ["added_s": "900", "work_elapsed_s": "2690"], now: focusDate)
+focusLogger.log(event: "break_started", taskTag: "编码", payload: ["work_elapsed_s": "3600"], now: focusDate)
+focusLogger.log(event: "break_completed", taskTag: "编码", payload: ["cycles": "1"], now: focusDate)
+// 4. Below threshold 2694s -> excluded
+focusLogger.log(event: "break_started", taskTag: "编码", payload: ["work_elapsed_s": "2694"], now: focusDate)
+check("DailyFocusStats threshold helper matches >= 2695s boundary",
+      !DailyFocusStats.isFullFocusCycle(workElapsedSeconds: 2694)
+      && DailyFocusStats.isFullFocusCycle(workElapsedSeconds: 2695)
+      && DailyFocusStats.isFullFocusCycle(workElapsedSeconds: 2700)
+      && DailyFocusStats.isFullFocusCycle(workElapsedSeconds: 3600))
+check("EventLogger.countFullFocusCycles recovers exact full 45m cycles across restarts and filters manual previews",
+      focusLogger.countFullFocusCycles(for: focusDate) == 2)
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

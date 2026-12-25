@@ -44,6 +44,7 @@ CYCLE_CLOSING_EVENTS = {
     "auto_reset_natural_break",
     "app_terminated",
 }
+FULL_FOCUS_THRESHOLD_SECONDS = 2695
 
 
 def secure_write(path: pathlib.Path, content: str) -> None:
@@ -189,6 +190,7 @@ def summarize_records(day_str: str, records: list) -> dict:
     latest_mid_cycle_app_seconds = {}
     closing_focus_seconds = 0
     max_mid_cycle_focus_seconds = 0
+    completed_full_focus_cycles = 0
     ax_trusted = None
 
     for r in records:
@@ -214,6 +216,9 @@ def summarize_records(day_str: str, records: list) -> dict:
 
         elapsed = _safe_int(payload.get("work_elapsed_s"), 0)
         app_sec_map = _parse_app_seconds(payload.get("app_seconds"))
+
+        if ev == "break_started" and elapsed >= FULL_FOCUS_THRESHOLD_SECONDS:
+            completed_full_focus_cycles += 1
 
         if ev in CYCLE_CLOSING_EVENTS:
             closing_focus_seconds += max(0, elapsed)
@@ -273,6 +278,7 @@ def summarize_records(day_str: str, records: list) -> dict:
         "ax_trusted": ax_trusted,
         "window_actions_total": window_actions_total,
         "break_events_total": break_events_total,
+        "completed_full_focus_cycles": completed_full_focus_cycles,
         "effective_focus_minutes": round(effective_focus_seconds / 60.0, 1),
         "event_counts": dict(event_counts),
         "meeting_reasons": dict(meeting_reasons),
@@ -331,8 +337,8 @@ def build_openai_review_payload(summary: dict, model: str) -> dict:
             {
                 "role": "system",
                 "content": (
-                    "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON，输出完整、深入、具体可执行的中文晚间复盘："
-                    "先简明概括当日专注节奏与关键异常（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
+                    "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON（含今日完整 45 分钟专注次数 completed_full_focus_cycles 等），输出完整、深入、具体可执行的中文晚间复盘："
+                    "先简明概括当日专注节奏、完整 45 分钟专注次数与关键异常（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
                     "（供用户确认后再执行，绝不自动改动代码）。结构清晰、直击重点、自然收尾，避免空泛套话。"
                 ),
             },
@@ -484,6 +490,7 @@ def render_markdown(summary: dict, ai_text: str = None) -> str:
         f"# FreeWindowNext 日报与优化建议（{summary['date']}）",
         "",
         f"- **是否真在用**：{'是' if summary['actually_used'] else '否（核心功能未有效触发）'}（共 {summary['total_events']} 条事件，切窗 {summary['window_actions_total']} 次，休息事件 {summary['break_events_total']} 次，有效专注 {summary['effective_focus_minutes']} 分钟）",
+        f"- **今日完整 45 分钟专注次数**：{summary.get('completed_full_focus_cycles', 0)} 次",
         f"- **辅助功能权限**：{ax_label}",
         f"- **任务标签**：{tags_str}",
         f"- **应用停留分布**：{app_stay_str}",
@@ -579,11 +586,13 @@ def main(argv=None) -> int:
             "date": ds,
             "events": len(records),
             "actually_used": summary["actually_used"],
+            "completed_full_focus_cycles": summary["completed_full_focus_cycles"],
             "used_ai": bool(ai_meta.get("used_ai")),
             "ai_error": ai_meta.get("error_kind"),
             "finalized": should_finalize,
             "report": str(md_path),
             "summary": summary if args.dry_run else None,
+            "markdown": md_content if args.dry_run else None,
         })
 
     if state_changed and not args.dry_run:

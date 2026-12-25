@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var postureEval = PostureEvaluator(baseline: config.postureBaseline)
 
     private var stats = PhaseStats()
+    private var todayFullFocusCycles: Int = 0
     private var manualDND = false
     private var userHidPet = false
     private var isScreenLocked = false
@@ -51,7 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenuBuilder.buildStandardMainMenu()
         logger.rotateOldLogs()
-        _ = engine.resetDailyCyclesIfNeeded(dayKey: dayKeyFormatter.string(from: Date()))
+        let launchDate = Date()
+        _ = engine.resetDailyCyclesIfNeeded(dayKey: dayKeyFormatter.string(from: launchDate))
+        todayFullFocusCycles = logger.countFullFocusCycles(for: launchDate)
         stats.taskTag = config.currentTaskTag
         stats.focusMinutes = config.workMinutes
         lastKnownAXTrusted = AccessibilityService.shared.isTrusted
@@ -127,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBar() {
         menuBar.currentTag = config.currentTaskTag
         menuBar.isAXTrusted = lastKnownAXTrusted
+        menuBar.todayFullFocusCycles = todayFullFocusCycles
         menuBar.onSwitchOtherDisplay = { [weak self] in self?.windowCoord.focusOtherDisplayWindow() }
         menuBar.onOpenQuickSwitcher = { [weak self] in self?.windowCoord.toggleQuickSwitcher() }
         menuBar.onTogglePet = { [weak self] in
@@ -155,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupPet() {
         pet.model.taskTag = config.currentTaskTag
+        pet.model.todayFullFocusCycles = todayFullFocusCycles
         pet.onSnooze15m = { [weak self] in
             guard let self else { return }
             let events = self.engine.snooze15Minutes()
@@ -343,6 +348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let nowWall = nowDate.timeIntervalSince1970
 
         if engine.resetDailyCyclesIfNeeded(dayKey: dayKeyFormatter.string(from: nowDate)) {
+            todayFullFocusCycles = 0
             if engine.phase != .breaking {
                 resetPhaseStats()
             }
@@ -405,6 +411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             case .startedBreak(let isLong, let dur):
                 let actualElapsed = Int(round(engine.workElapsed))
+                if DailyFocusStats.isFullFocusCycle(workElapsedSeconds: actualElapsed) {
+                    todayFullFocusCycles += 1
+                }
                 stats.focusMinutes = Int(round(Double(actualElapsed) / 60.0))
                 stats.taskTag = config.currentTaskTag
                 camera.stopImmediately()
@@ -514,6 +523,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if pet.model.taskTag != config.currentTaskTag { pet.model.taskTag = config.currentTaskTag }
         if pet.model.manualDND != manualDND { pet.model.manualDND = manualDND }
+        if pet.model.todayFullFocusCycles != todayFullFocusCycles {
+            pet.model.todayFullFocusCycles = todayFullFocusCycles
+        }
         let showWarning = (engine.phase == .preBreakWarning)
         if pet.model.showWarningSnooze != showWarning {
             pet.model.showWarningSnooze = showWarning
@@ -523,6 +535,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar.isAXTrusted = lastKnownAXTrusted
         menuBar.isDND = manualDND
         menuBar.currentTag = config.currentTaskTag
+        menuBar.todayFullFocusCycles = todayFullFocusCycles
 
         let nextMood: PetMood
         let nextLabel: String

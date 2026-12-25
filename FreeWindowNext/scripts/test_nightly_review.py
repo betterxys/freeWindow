@@ -34,9 +34,34 @@ class NightlyReviewTests(unittest.TestCase):
         self.assertIs(summary["ax_trusted"], True)
         self.assertEqual(summary["window_actions_total"], 1)
         self.assertEqual(summary["break_events_total"], 1)
+        self.assertEqual(summary["completed_full_focus_cycles"], 1)
         self.assertEqual(summary["effective_focus_minutes"], 45.0)
         self.assertEqual(summary["meeting_reasons"], {"mic": 1})
         self.assertEqual(summary["top_app_minutes"], [["Cursor", 35], ["Safari", 10]])
+
+    def test_completed_full_focus_cycles_threshold_and_markdown_render(self):
+        records = [
+            # Manual break preview (< 2695s) -> MUST NOT count
+            {"event": "break_started", "task_tag": "编码", "payload": {"work_elapsed_s": "120"}},
+            # Rounding edge 2695s -> counts
+            {"event": "break_started", "task_tag": "编码", "payload": {"work_elapsed_s": "2695"}},
+            # Emergency escape during break -> still counts the completed 45m focus above
+            {"event": "break_escape", "task_tag": "编码", "payload": {"remaining_s": "200"}},
+            # Snoozed 15m then finished 60m -> counts
+            {"event": "pre_break_snooze", "task_tag": "编码", "payload": {"added_s": "900", "work_elapsed_s": "2690"}},
+            {"event": "break_started", "task_tag": "编码", "payload": {"work_elapsed_s": "3600"}},
+            {"event": "break_completed", "task_tag": "编码", "payload": {"cycles": "1"}},
+            # Just below threshold (2694s) -> MUST NOT count
+            {"event": "break_started", "task_tag": "编码", "payload": {"work_elapsed_s": "2694"}},
+        ]
+        summary = nr.summarize_records("2026-12-25", records)
+        self.assertEqual(summary["completed_full_focus_cycles"], 2)
+        md = nr.render_markdown(summary)
+        self.assertIn("今日完整 45 分钟专注次数**：2 次", md)
+        payload = nr.build_openai_review_payload(summary, "hy4")
+        self.assertIn('"completed_full_focus_cycles": 2', payload["messages"][1]["content"])
+        self.assertEqual(nr.OPENAI_REVIEW_MAX_TOKENS, 65536)
+        self.assertEqual(nr.OPENAI_REVIEW_TIMEOUT_SECONDS, 45)
 
     def test_catchup_14_days_and_post_2130_finalization(self):
         with tempfile.TemporaryDirectory() as td:

@@ -131,12 +131,12 @@ public enum WindowGeometry {
         return (panelWidth: panelWidth, listHeight: listHeight, panelHeight: headerAndPadding + listHeight)
     }
 
-    /// Deterministic dimensions for PetHUDPanel so NSHostingView never collapses the clock countdown capsule.
+    /// Deterministic dimensions for PetHUDPanel so NSHostingView never collapses the clock countdown capsule + cycle badge.
     public static func petHUDLayout(expanded: Bool) -> (width: Int, height: Int) {
         if expanded {
-            return (width: 256, height: 158)
+            return (width: 256, height: 180)
         }
-        return (width: 228, height: 76)
+        return (width: 228, height: 98)
     }
 
     /// Time Timer pie countdown sweep angle in degrees [0, 360], sweeping clockwise from 12 o'clock.

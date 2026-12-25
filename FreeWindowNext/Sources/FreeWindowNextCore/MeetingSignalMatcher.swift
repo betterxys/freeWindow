@@ -125,12 +125,12 @@ public struct MeetingSignalDecision: Equatable {
 }
 
 /// Pure, testable debouncer that separates immediate camera hardware release from sustained-mic meeting detection
-/// so brief voice-input dictation (< 15s with no meeting window) never hides PetHUD or pauses focus.
+/// so brief voice-input dictation (< 60s with no meeting window) never hides PetHUD or pauses focus.
 public final class MeetingSignalDebouncer {
     public let micSustainedThreshold: TimeInterval
     private var micActiveSince: TimeInterval?
 
-    public init(micSustainedThreshold: TimeInterval = 15.0) {
+    public init(micSustainedThreshold: TimeInterval = 60.0) {
         self.micSustainedThreshold = micSustainedThreshold
     }
 

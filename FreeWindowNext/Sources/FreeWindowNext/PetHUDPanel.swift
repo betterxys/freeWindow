@@ -20,6 +20,7 @@ final class PetHUDModel: ObservableObject {
     @Published var bubbleText: String? = nil
     @Published var showWarningSnooze: Bool = false
     @Published var manualDND: Bool = false
+    @Published var todayFullFocusCycles: Int = 0
 }
 
 /// Time Timer style solid pie sector starting at 12 o'clock (-90°) and sweeping clockwise by `sweepDegrees`.
@@ -288,6 +289,32 @@ private struct PetHUDView: View {
                     )
             )
             .shadow(color: Color.black.opacity(0.32), radius: 7, y: 3)
+
+            // Compact daily full-45m focus cycles badge tucked cleanly below the clock dial
+            HStack(spacing: 0) {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(petColor)
+                    Text("今日 \(model.todayFullFocusCycles) 轮")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(Color(red: 0.86, green: 0.90, blue: 0.96))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 18)
+                .background(Color(red: 0.09, green: 0.12, blue: 0.18).opacity(0.88))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(petColor.opacity(0.40), lineWidth: 0.9)
+                )
+                .shadow(color: Color.black.opacity(0.24), radius: 3, y: 1)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 8)
+            .frame(width: 212, alignment: .leading)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -375,8 +402,8 @@ final class PetHUDController: NSObject {
         hosting.autoresizingMask = [.width, .height]
         hosting.shouldPassClickToSwiftUI = { [weak self] localPoint in
             guard let self else { return false }
-            // Bottom 74pt is the clock capsule (always draggable); upper area contains interactive Snooze button.
-            return self.model.showWarningSnooze && localPoint.y > 74
+            // Bottom 96pt is the clock capsule + cycle badge (always draggable); upper area contains interactive Snooze button.
+            return self.model.showWarningSnooze && localPoint.y > 96
         }
         hosting.buildContextMenu = { [weak self] in
             self?.makeContextMenu() ?? NSMenu()
