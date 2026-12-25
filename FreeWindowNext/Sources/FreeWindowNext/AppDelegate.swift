@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let pet = PetHUDController()
     private let overlay = BreakOverlayManager()
     private let camera = CameraPostureService()
+    private let powerMonitor = PowerSourceMonitor()
     private let thrashDetector = CrossScreenThrashDetector()
     private lazy var engine = AutoPomodoroEngine(settings: config.toPomodoroSettings())
     private lazy var postureEval = PostureEvaluator(baseline: config.postureBaseline)
@@ -17,6 +18,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var stats = PhaseStats()
     private var manualDND = false
     private var userHidPet = false
+    private var isScreenLocked = false
+    private var isScreenAsleep = false
+    private var isSystemAsleep = false
     private var tickTimer: Timer?
     private var prefsWindow: NSWindow?
     private var lastKnownAXTrusted: Bool = false
@@ -57,11 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupWindowCoordinator()
         setupBreakOverlay()
         setupCamera()
+        setupPowerMonitor()
         setupWorkspaceNotifications()
-
-        if config.cameraPostureEnabled {
-            camera.startIfAuthorized()
-        }
 
         // Start 1s wall-clock main loop
         tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -75,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             payload: [
                 "ax_trusted": "\(lastKnownAXTrusted)",
                 "camera_enabled": "\(config.cameraPostureEnabled)",
+                "on_ac_power": "\(powerMonitor.isOnACPower)",
                 "work_minutes": "\(config.workMinutes)",
                 "hotkey_conflicts": "\(HotkeyService.shared.conflicts.count)"
             ]
@@ -86,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        powerMonitor.stop()
         camera.stopImmediately(synchronous: true)
         overlay.dismiss()
         logger.log(
@@ -256,10 +259,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func setupPowerMonitor() {
+        powerMonitor.onPowerSourceChanged = { [weak self] isOnAC in
+            guard let self else { return }
+            if !isOnAC {
+                self.camera.stopImmediately()
+            } else {
+                self.handleTick()
+            }
+        }
+        powerMonitor.start()
+    }
+
     private func setupWorkspaceNotifications() {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
+            self.isSystemAsleep = true
             self.sleepStartedAt = Date().timeIntervalSince1970
             self.camera.stopImmediately()
             BusySignalService.shared.resetDebouncer()
@@ -271,6 +287,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
+            self.isSystemAsleep = false
+            _ = self.powerMonitor.refresh()
             let now = Date().timeIntervalSince1970
             let gap = self.sleepStartedAt.map { max(0, Int(round(now - $0))) } ?? 0
             self.sleepStartedAt = nil
@@ -281,6 +299,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             self.handleTick()
         }
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.isScreenAsleep = true
+            self.camera.stopImmediately()
+        }
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.isScreenAsleep = false
+            self.handleTick()
+        }
+
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.isScreenLocked = true
+            self.camera.stopImmediately()
+        }
+        dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.isScreenLocked = false
+            self.handleTick()
+        }
+    }
+
+    private func evaluateCameraGate(live: LiveSystemSignals, isOnACPower: Bool) -> CameraGateDecision {
+        CameraGatePolicy.evaluate(
+            CameraGateSignals(
+                cameraPostureEnabled: config.cameraPostureEnabled,
+                isOnACPower: isOnACPower,
+                isScreenLocked: isScreenLocked,
+                isScreenAsleep: isScreenAsleep,
+                isSystemAsleep: isSystemAsleep,
+                phase: engine.phase,
+                shouldReleaseCameraImmediately: live.shouldReleaseCameraImmediately,
+                manualDND: manualDND
+            )
+        )
     }
 
     private func handleTick() {
@@ -296,14 +351,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         updateAXTrustIfChanged(AccessibilityService.shared.isTrusted)
 
-        let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: config.cameraPostureEnabled)
+        let onAC = powerMonitor.refresh()
+        let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: camera.isSamplingActive)
         lastLiveSignals = live
 
-        // B4: Immediately stop camera hardware <= 1s whenever raw mic OR meeting is active (never debounced)
-        if live.shouldReleaseCameraImmediately {
+        // B4: Immediately stop camera hardware <= 1s whenever gate disallows sampling (mic/meeting/battery/lock/sleep/DND/away/break)
+        let preGate = evaluateCameraGate(live: live, isOnACPower: onAC)
+        if !preGate.allowed {
             camera.stopImmediately()
-        } else if config.cameraPostureEnabled && engine.phase != .breaking {
-            camera.startIfAuthorized()
         }
 
         // Accumulate frontmost app duration (app name only, never window titles) during active work
@@ -312,9 +367,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stats.appSeconds[safeApp, default: 0] += 1
         }
 
+        let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep
         let snap = PresenceSnapshot(
             idleSeconds: live.idleSeconds,
-            cameraEnabled: config.cameraPostureEnabled,
+            cameraEnabled: cameraActiveForPresence,
             cameraFacePresent: camera.isFaceRecentlyPresent,
             audioInputInUse: live.effectiveMicMeeting,
             screenShareActive: live.screenShareActive,
@@ -324,6 +380,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let events = engine.tick(nowWallTime: nowWall, signals: snap)
         processEngineEvents(events, live: live)
+
+        let postGate = evaluateCameraGate(live: live, isOnACPower: onAC)
+        if postGate.allowed {
+            camera.scheduleIntermittentSampleIfDue(now: nowWall)
+        } else {
+            camera.stopImmediately()
+        }
+
         refreshUI(meetingActive: live.isMeetingActive, nowWall: nowWall)
     }
 
@@ -508,6 +572,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func toggleDND() {
         manualDND.toggle()
         menuBar.isDND = manualDND
+        if manualDND {
+            camera.stopImmediately()
+        }
         pet.showBubble(manualDND ? "已开启勿扰，暂停自动计时" : "已关闭勿扰，恢复自动专注")
     }
 
@@ -535,7 +602,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openPreferences() {
         config = AppConfigStore.load()
+        postureEval.baseline = config.postureBaseline
         let currentTrusted = AccessibilityService.shared.isTrusted
+        let onAC = powerMonitor.refresh()
         updateAXTrustIfChanged(currentTrusted)
 
         let view = PreferencesView(
@@ -543,22 +612,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             apiKeyInput: OpenAIAdvisorClient.resolveAPIKey(config: config) ?? "",
             hotkeyResults: HotkeyService.shared.results,
             isAXTrusted: currentTrusted,
+            isOnACPower: onAC,
             onSave: { [weak self] newCfg, newKey in
                 guard let self else { return }
-                var updated = newCfg
+                let wasCameraEnabled = self.config.cameraPostureEnabled
                 let trimmedKey = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmedKey.isEmpty {
-                    updated.openAIApiKey = nil
                     KeychainSecretStore.deleteAPIKey()
+                }
+                let updated: AppConfig
+                if let merged = try? AppConfigStore.savePreferences(from: newCfg, trimmedAPIKey: trimmedKey) {
+                    updated = merged
                 } else {
-                    // Store in 0600 next-config.json so both app and launchd nightly_review.py share it without Keychain prompts
-                    updated.openAIApiKey = trimmedKey
+                    var fallback = self.config
+                    fallback.workMinutes = newCfg.workMinutes
+                    fallback.shortBreakMinutes = newCfg.shortBreakMinutes
+                    fallback.longBreakMinutes = newCfg.longBreakMinutes
+                    fallback.currentTaskTag = newCfg.currentTaskTag
+                    fallback.thrashAlertEnabled = newCfg.thrashAlertEnabled
+                    fallback.cameraPostureEnabled = newCfg.cameraPostureEnabled
+                    fallback.openAIBaseURL = newCfg.openAIBaseURL
+                    fallback.openAIModel = newCfg.openAIModel
+                    fallback.openAIApiKey = trimmedKey.isEmpty ? nil : trimmedKey
+                    updated = fallback
                 }
                 self.config = updated
+                self.postureEval.baseline = updated.postureBaseline
                 self.engine.updateSettings(updated.toPomodoroSettings())
-                try? AppConfigStore.save(updated)
                 if updated.cameraPostureEnabled {
-                    self.camera.startIfAuthorized()
+                    if !wasCameraEnabled {
+                        self.camera.resetScheduleForImmediateSample()
+                    }
+                    self.handleTick()
                 } else {
                     self.camera.stopImmediately()
                 }
@@ -572,19 +657,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ]
                 )
             },
-            onCalibratePosture: { [weak self] in
-                guard let self else { return "内部错误" }
-                guard let sample = self.camera.latestFaceSample else {
-                    return "暂未检测到人脸，请先开启摄像头开关并正视屏幕 3 秒后重试"
+            onCalibratePosture: { [weak self] completion in
+                guard let self else {
+                    completion(PostureCalibrationFeedback(baseline: nil, message: "内部错误", isError: true))
+                    return
                 }
-                let base = self.postureEval.calibrate(with: sample, nowISO: ISO8601DateFormatter().string(from: Date()))
-                if let updated = try? AppConfigStore.update({ $0.postureBaseline = base }) {
-                    self.config = updated
-                } else {
-                    self.config.postureBaseline = base
+                let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: true)
+                self.lastLiveSignals = live
+                if live.shouldReleaseCameraImmediately {
+                    completion(PostureCalibrationFeedback(
+                        baseline: self.config.postureBaseline,
+                        message: "当前检测到开麦或会议，为保护隐私已暂停摄像头，结束后重试",
+                        isError: true
+                    ))
+                    return
                 }
-                self.logger.log(event: "posture_calibrated", taskTag: self.config.currentTaskTag)
-                return "✅ 标准坐姿已校准！"
+                self.camera.captureSingleSampleForCalibration { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .sample(let sample):
+                        let iso = PostureBaseline.makeLocalISOString()
+                        let base = self.postureEval.calibrate(with: sample, nowISO: iso)
+                        if let updated = try? AppConfigStore.update({ $0.postureBaseline = base }) {
+                            self.config = updated
+                        } else {
+                            self.config.postureBaseline = base
+                        }
+                        self.logger.log(event: "posture_calibrated", taskTag: self.config.currentTaskTag)
+                        let acNow = self.powerMonitor.refresh()
+                        let hhmm = base.localHHmmString()
+                        let msg = acNow
+                            ? "✅ 已校准（\(hhmm)），将按约 20 秒间歇采样监测"
+                            : "✅ 已校准（\(hhmm)）；当前电池供电已暂停采样，插电自动恢复"
+                        completion(PostureCalibrationFeedback(baseline: base, message: msg, isError: false))
+                    case .noFaceDetected:
+                        completion(PostureCalibrationFeedback(
+                            baseline: self.config.postureBaseline,
+                            message: "未检测到人脸，请正视屏幕、确保光线充足后重试",
+                            isError: true
+                        ))
+                    case .permissionDenied:
+                        completion(PostureCalibrationFeedback(
+                            baseline: self.config.postureBaseline,
+                            message: "未获摄像头权限，请在「系统设置 → 隐私与安全性 → 摄像头」勾选 FreeWindowNext",
+                            isError: true
+                        ))
+                    case .unavailable:
+                        completion(PostureCalibrationFeedback(
+                            baseline: self.config.postureBaseline,
+                            message: "未检测到可用摄像头设备",
+                            isError: true
+                        ))
+                    case .interrupted:
+                        completion(PostureCalibrationFeedback(
+                            baseline: self.config.postureBaseline,
+                            message: "抓帧校准被开麦/会议或状态切换中断，请稍后重试",
+                            isError: true
+                        ))
+                    }
+                }
             },
             onRequestAXTrust: { [weak self] in self?.requestAccessibilityTrust() }
         )
@@ -600,13 +731,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let w = prefsWindow {
+            w.setContentSize(NSSize(width: 560, height: 640))
             w.contentViewController = NSHostingController(rootView: view)
             activateAndFocus(w)
             return
         }
 
         let w = EditableKeyWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

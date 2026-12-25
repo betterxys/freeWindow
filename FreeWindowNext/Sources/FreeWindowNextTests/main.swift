@@ -449,5 +449,131 @@ let winSelectAllHandled = editWin.performKeyEquivalent(with: cmdAEvent)
 check("EditableKeyWindow dispatches ⌘V and ⌘A directly via performKeyEquivalent even without mainMenu",
       editWin.canBecomeKey && winPasteHandled && probeDelegate.receivedPaste && winSelectAllHandled && probeDelegate.receivedSelectAll)
 
+// --- CameraGatePolicy: Full branch coverage (AC vs battery, lock, display/system sleep, away, DND, break, meeting) ---
+let baseGate = CameraGateSignals(
+    cameraPostureEnabled: true,
+    isOnACPower: true,
+    isScreenLocked: false,
+    isScreenAsleep: false,
+    isSystemAsleep: false,
+    phase: .working,
+    shouldReleaseCameraImmediately: false,
+    manualDND: false
+)
+check("CameraGatePolicy allows sampling when enabled, on AC, unlocked, awake, working, no meeting/DND",
+      CameraGatePolicy.evaluate(baseGate) == CameraGateDecision(allowed: true, reason: nil))
+check("CameraGatePolicy allows sampling during preBreakWarning when on AC",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, phase: .preBreakWarning)).allowed)
+check("CameraGatePolicy blocks when cameraPostureEnabled is false",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: false, isOnACPower: true)) == CameraGateDecision(allowed: false, reason: .disabled))
+check("CameraGatePolicy blocks on battery power and resumes on AC",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: false)) == CameraGateDecision(allowed: false, reason: .onBattery)
+      && CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true)).allowed)
+check("CameraGatePolicy blocks on screen lock",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, isScreenLocked: true)) == CameraGateDecision(allowed: false, reason: .screenLocked))
+check("CameraGatePolicy blocks on display sleep",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, isScreenAsleep: true)) == CameraGateDecision(allowed: false, reason: .screenAsleep))
+check("CameraGatePolicy blocks on system sleep",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, isSystemAsleep: true)) == CameraGateDecision(allowed: false, reason: .systemAsleep))
+check("CameraGatePolicy blocks during break",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, phase: .breaking)) == CameraGateDecision(allowed: false, reason: .breaking))
+check("CameraGatePolicy blocks during pausedAway",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, phase: .pausedAway)) == CameraGateDecision(allowed: false, reason: .pausedAway))
+check("CameraGatePolicy blocks during manual DND and pausedDND",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, manualDND: true)) == CameraGateDecision(allowed: false, reason: .pausedDND)
+      && CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, phase: .pausedDND)) == CameraGateDecision(allowed: false, reason: .pausedDND))
+check("CameraGatePolicy blocks immediately on mic/meeting/screen-share",
+      CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, shouldReleaseCameraImmediately: true)) == CameraGateDecision(allowed: false, reason: .meetingOrMic)
+      && CameraGatePolicy.evaluate(CameraGateSignals(cameraPostureEnabled: true, isOnACPower: true, phase: .pausedMeeting)) == CameraGateDecision(allowed: false, reason: .meetingOrMic))
+
+// --- Intermittent 20s sampling: PostureEvaluator debounce/gap-reset + 30s presence window + local HH:mm ---
+let pe20 = PostureEvaluator(debounceSeconds: 40, cooldownSeconds: 600, maxSampleGapSeconds: 90)
+_ = pe20.calibrate(with: FaceObservationSample(widthRatio: 0.20, centerY: 0.50), nowISO: "2026-12-25T17:41:15+08:00")
+let bad20 = FaceObservationSample(widthRatio: 0.30, centerY: 0.50)
+check("Intermittent 20s PostureEvaluator triggers on 3rd consecutive bad sample (0s/20s/40s) and respects 10m cooldown",
+      pe20.evaluate(sample: bad20, at: 1000) == nil
+      && pe20.evaluate(sample: bad20, at: 1020) == nil
+      && pe20.evaluate(sample: bad20, at: 1040) == .tooClose
+      && pe20.evaluate(sample: bad20, at: 1060) == nil
+      && pe20.evaluate(sample: bad20, at: 1100) == nil)
+check("Intermittent 20s PostureEvaluator resets debounce after >90s sampling pause (e.g. battery/meeting gap)",
+      pe20.evaluate(sample: bad20, at: 2000) == nil
+      && pe20.evaluate(sample: bad20, at: 2120) == nil
+      && pe20.evaluate(sample: bad20, at: 2140) == nil
+      && pe20.evaluate(sample: bad20, at: 2160) == .tooClose)
+
+check("CameraGatePolicy 30s face fresh window matches 20s intermittent sampling interval",
+      CameraGatePolicy.isFaceRecentlyPresent(lastFaceSeenAt: 1000, now: 1020)
+      && CameraGatePolicy.isFaceRecentlyPresent(lastFaceSeenAt: 1000, now: 1030)
+      && !CameraGatePolicy.isFaceRecentlyPresent(lastFaceSeenAt: 1000, now: 1031)
+      && !CameraGatePolicy.isFaceRecentlyPresent(lastFaceSeenAt: 0, now: 1000))
+
+let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai")!
+let utcBaseline = PostureBaseline(widthRatio: 0.20, centerY: 0.16, calibratedAtISO: "2026-12-25T09:41:15Z")
+let localBaseline = PostureBaseline(widthRatio: 0.20, centerY: 0.16, calibratedAtISO: "2026-12-25T17:41:15+08:00")
+check("PostureBaseline.localHHmmString converts both UTC Z and local ISO strings to local HH:mm",
+      utcBaseline.localHHmmString(timeZone: shanghaiTZ) == "17:41"
+      && localBaseline.localHHmmString(timeZone: shanghaiTZ) == "17:41")
+
+// Intermittent presence supplement with AutoPomodoroEngine (20s bursts keep user present during 60s+ idle; >30s without face pauses away)
+let interEng = AutoPomodoroEngine(settings: settings)
+var it: TimeInterval = 5_000_000
+var lastFaceAt: TimeInterval = it
+_ = interEng.tick(nowWallTime: it, signals: PresenceSnapshot(idleSeconds: 0, cameraEnabled: true, cameraFacePresent: true))
+// Simulate reading passively for 90s while 20s intermittent bursts refresh face at +20, +40, +60, +80
+for sec in 1...90 {
+    it += 1
+    if sec % 20 == 0 { lastFaceAt = it }
+    let faceFresh = CameraGatePolicy.isFaceRecentlyPresent(lastFaceSeenAt: lastFaceAt, now: it)
+    _ = interEng.tick(nowWallTime: it, signals: PresenceSnapshot(idleSeconds: TimeInterval(sec), cameraEnabled: true, cameraFacePresent: faceFresh))
+}
+check("Intermittent 20s camera bursts sustain working presence across 90s passive reading",
+      interEng.phase == .working && Int(interEng.workElapsed) == 90)
+// Now user leaves screen (no new face after sec=80); once >30s since lastFaceAt (at sec=111 -> +21s later), transitions to pausedAway
+for sec in 91...115 {
+    it += 1
+    let faceFresh = CameraGatePolicy.isFaceRecentlyPresent(lastFaceSeenAt: lastFaceAt, now: it)
+    _ = interEng.tick(nowWallTime: it, signals: PresenceSnapshot(idleSeconds: TimeInterval(sec), cameraEnabled: true, cameraFacePresent: faceFresh))
+}
+check("Intermittent 20s presence transitions to pausedAway once 30s face window expires",
+      interEng.phase == .pausedAway)
+
+// --- Regression: Saving Preferences with stale @State copy MUST NOT clobber calibrated postureBaseline or petOrigin ---
+let prefURL = tmpDir.appendingPathComponent("prefs-regression.json")
+let initialDisk = AppConfig(
+    openAIBaseURL: "https://tokenlink.woa.com/openapi/v1",
+    openAIModel: "hy4",
+    openAIApiKey: "sk-initial-key",
+    workMinutes: 45,
+    cameraPostureEnabled: true,
+    postureBaseline: nil,
+    petOriginX: 100,
+    petOriginY: 200
+)
+try! AppConfigStore.save(initialDisk, to: prefURL)
+// Simulate PreferencesView holding stale @State where postureBaseline == nil and petOrigin == (100, 200)
+var stalePrefsState = AppConfigStore.load(from: prefURL)
+// Meanwhile user calibrates posture & drags PetHUD
+let freshBaseline = PostureBaseline(widthRatio: 0.21, centerY: 0.35, calibratedAtISO: "2026-12-25T17:50:00+08:00")
+_ = try! AppConfigStore.update(at: prefURL) { cfg in
+    cfg.postureBaseline = freshBaseline
+    cfg.petOriginX = 910
+    cfg.petOriginY = 820
+}
+// User edits workMinutes and clicks Save with stalePrefsState (postureBaseline still nil)
+stalePrefsState.workMinutes = 50
+let afterPrefsSave = try! AppConfigStore.savePreferences(from: stalePrefsState, trimmedAPIKey: "sk-initial-key", at: prefURL)
+let reloadedAfterPrefsSave = AppConfigStore.load(from: prefURL)
+let prefMode = (try? FileManager.default.attributesOfItem(atPath: prefURL.path)[.posixPermissions] as? Int) ?? 0
+check("AppConfigStore.savePreferences preserves calibrated postureBaseline & petOrigin when saving stale Preferences copy",
+      afterPrefsSave.postureBaseline == freshBaseline
+      && reloadedAfterPrefsSave.postureBaseline == freshBaseline
+      && reloadedAfterPrefsSave.petOriginX == 910
+      && reloadedAfterPrefsSave.petOriginY == 820
+      && reloadedAfterPrefsSave.workMinutes == 50
+      && reloadedAfterPrefsSave.openAIModel == "hy4"
+      && reloadedAfterPrefsSave.openAIApiKey == "sk-initial-key"
+      && (prefMode & 0o777) == 0o600)
+
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

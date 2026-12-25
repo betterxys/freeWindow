@@ -2,14 +2,24 @@ import AppKit
 import SwiftUI
 import FreeWindowNextCore
 
+struct PostureCalibrationFeedback {
+    let baseline: PostureBaseline?
+    let message: String
+    let isError: Bool
+}
+
 struct PreferencesView: View {
     @State var config: AppConfig
     @State var apiKeyInput: String
     @State var statusMessage: String = ""
+    @State private var isCalibrating: Bool = false
+    @State private var calibrationMessage: String = ""
+    @State private var calibrationIsError: Bool = false
     let hotkeyResults: [HotkeyRegistrationResult]
     let isAXTrusted: Bool
+    let isOnACPower: Bool
     let onSave: (AppConfig, String) -> Void
-    let onCalibratePosture: () -> String
+    let onCalibratePosture: (@escaping (PostureCalibrationFeedback) -> Void) -> Void
     let onRequestAXTrust: () -> Void
 
     var body: some View {
@@ -23,19 +33,43 @@ struct PreferencesView: View {
                 Toggle("高频跨屏往返轻提醒（进阶可关）", isOn: $config.thrashAlertEnabled)
             }
 
-            Section("端侧摄像头坐姿与距离提醒（纯内存零存图，开会 ≤1s 释放）") {
+            Section("端侧摄像头坐姿与距离提醒") {
                 Toggle("启用摄像头在席补充与相对坐姿/距离提醒", isOn: $config.cameraPostureEnabled)
-                HStack {
-                    Button("一键校准标准坐姿") {
-                        statusMessage = onCalibratePosture()
+                Text("仅插电时约每 20 秒间歇采样，拔电/锁屏/开会/勿扰自动关闭，纯内存零存图（当前：\(isOnACPower ? "已插电" : "电池供电，已暂停采样")）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Button(isCalibrating ? "正在抓帧校准..." : "一键校准标准坐姿") {
+                            isCalibrating = true
+                            calibrationIsError = false
+                            calibrationMessage = "正在唤醒摄像头抓帧，请正视屏幕..."
+                            onCalibratePosture { feedback in
+                                isCalibrating = false
+                                if let base = feedback.baseline {
+                                    config.postureBaseline = base
+                                }
+                                calibrationIsError = feedback.isError
+                                calibrationMessage = feedback.message
+                            }
+                        }
+                        .disabled(!config.cameraPostureEnabled || isCalibrating)
+
+                        if let base = config.postureBaseline {
+                            Text("已校准（\(base.localHHmmString())）")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        } else {
+                            Text("尚未校准")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
-                    .disabled(!config.cameraPostureEnabled)
-                    if let base = config.postureBaseline {
-                        Text("已校准：\(base.calibratedAtISO.prefix(16))")
+
+                    if !calibrationMessage.isEmpty {
+                        Text(calibrationMessage)
                             .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text("尚未校准").font(.caption).foregroundColor(.secondary)
+                            .foregroundColor(calibrationIsError ? .orange : .green)
                     }
                 }
             }
@@ -86,6 +120,6 @@ struct PreferencesView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 600)
+        .frame(width: 560, height: 640)
     }
 }

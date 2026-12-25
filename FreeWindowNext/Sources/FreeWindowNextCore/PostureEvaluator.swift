@@ -25,6 +25,32 @@ public struct PostureBaseline: Codable, Equatable {
         self.centerY = centerY
         self.calibratedAtISO = calibratedAtISO
     }
+
+    public static func makeLocalISOString(from date: Date = Date(), timeZone: TimeZone = .current) -> String {
+        let fmt = ISO8601DateFormatter()
+        fmt.timeZone = timeZone
+        fmt.formatOptions = [.withInternetDateTime]
+        return fmt.string(from: date)
+    }
+
+    /// Formats `calibratedAtISO` (supporting both UTC `Z` and local-offset ISO8601 strings) into local `HH:mm`.
+    public func localHHmmString(timeZone: TimeZone = .current) -> String {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+
+        let parsed = withFrac.date(from: calibratedAtISO) ?? standard.date(from: calibratedAtISO)
+        if let date = parsed {
+            let df = DateFormatter()
+            df.calendar = Calendar(identifier: .gregorian)
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = timeZone
+            df.dateFormat = "HH:mm"
+            return df.string(from: date)
+        }
+        return String(calibratedAtISO.prefix(16))
+    }
 }
 
 public enum PostureIssue: String, Codable, Equatable {
@@ -33,7 +59,7 @@ public enum PostureIssue: String, Codable, Equatable {
     case headTilted
 }
 
-/// Evaluates relative posture & screen distance with continuous debounce (30-60s) and cooldown (10m).
+/// Evaluates relative posture & screen distance with continuous debounce (~40s, e.g. 2-3 consecutive 20s samples) and cooldown (10m).
 public final class PostureEvaluator {
     public var baseline: PostureBaseline?
     public var closeWidthMultiplier: Double
@@ -41,8 +67,11 @@ public final class PostureEvaluator {
     public var headTiltDegreesThreshold: Double
     public var debounceSeconds: TimeInterval
     public var cooldownSeconds: TimeInterval
+    /// Maximum allowed gap between consecutive samples before resetting continuous violation tracking.
+    public var maxSampleGapSeconds: TimeInterval
 
     private var violationStartTime: TimeInterval?
+    private var lastViolationSampleTime: TimeInterval?
     private var activeIssue: PostureIssue?
     private var lastAlertTime: TimeInterval = -.infinity
 
@@ -52,7 +81,8 @@ public final class PostureEvaluator {
         slouchDropThreshold: Double = 0.14,
         headTiltDegreesThreshold: Double = 22.0,
         debounceSeconds: TimeInterval = 40.0,
-        cooldownSeconds: TimeInterval = 600.0
+        cooldownSeconds: TimeInterval = 600.0,
+        maxSampleGapSeconds: TimeInterval = 90.0
     ) {
         self.baseline = baseline
         self.closeWidthMultiplier = closeWidthMultiplier
@@ -60,12 +90,14 @@ public final class PostureEvaluator {
         self.headTiltDegreesThreshold = headTiltDegreesThreshold
         self.debounceSeconds = debounceSeconds
         self.cooldownSeconds = cooldownSeconds
+        self.maxSampleGapSeconds = maxSampleGapSeconds
     }
 
     public func calibrate(with sample: FaceObservationSample, nowISO: String) -> PostureBaseline {
         let b = PostureBaseline(widthRatio: sample.widthRatio, centerY: sample.centerY, calibratedAtISO: nowISO)
         self.baseline = b
         self.violationStartTime = nil
+        self.lastViolationSampleTime = nil
         self.activeIssue = nil
         return b
     }
@@ -74,6 +106,7 @@ public final class PostureEvaluator {
     public func evaluate(sample: FaceObservationSample?, at now: TimeInterval) -> PostureIssue? {
         guard let sample, let base = baseline else {
             violationStartTime = nil
+            lastViolationSampleTime = nil
             activeIssue = nil
             return nil
         }
@@ -91,6 +124,7 @@ public final class PostureEvaluator {
 
         guard let issue = detected else {
             violationStartTime = nil
+            lastViolationSampleTime = nil
             activeIssue = nil
             return nil
         }
@@ -98,8 +132,17 @@ public final class PostureEvaluator {
         if activeIssue != issue {
             activeIssue = issue
             violationStartTime = now
+            lastViolationSampleTime = now
             return nil
         }
+
+        // If sampling was paused (e.g. battery/meeting/lock) for longer than maxSampleGapSeconds, restart debounce window.
+        if let lastTime = lastViolationSampleTime, (now - lastTime) > maxSampleGapSeconds {
+            violationStartTime = now
+            lastViolationSampleTime = now
+            return nil
+        }
+        lastViolationSampleTime = now
 
         guard let start = violationStartTime else {
             violationStartTime = now
@@ -109,6 +152,7 @@ public final class PostureEvaluator {
         if (now - start) >= debounceSeconds && (now - lastAlertTime) >= cooldownSeconds {
             lastAlertTime = now
             violationStartTime = nil
+            lastViolationSampleTime = nil
             activeIssue = nil
             return issue
         }

@@ -94,4 +94,25 @@ public enum AppConfigStore {
         try save(latest, to: url)
         return latest
     }
+
+    /// Saves only user-editable Preferences fields onto the latest on-disk config,
+    /// preserving concurrently updated state such as `postureBaseline`, `petOriginX`, and `petOriginY`.
+    @discardableResult
+    public static func savePreferences(
+        from edited: AppConfig,
+        trimmedAPIKey: String,
+        at url: URL = defaultConfigURL
+    ) throws -> AppConfig {
+        try update(at: url) { cfg in
+            cfg.workMinutes = edited.workMinutes
+            cfg.shortBreakMinutes = edited.shortBreakMinutes
+            cfg.longBreakMinutes = edited.longBreakMinutes
+            cfg.currentTaskTag = edited.currentTaskTag
+            cfg.thrashAlertEnabled = edited.thrashAlertEnabled
+            cfg.cameraPostureEnabled = edited.cameraPostureEnabled
+            cfg.openAIBaseURL = edited.openAIBaseURL
+            cfg.openAIModel = edited.openAIModel
+            cfg.openAIApiKey = trimmedAPIKey.isEmpty ? nil : trimmedAPIKey
+        }
+    }
 }
