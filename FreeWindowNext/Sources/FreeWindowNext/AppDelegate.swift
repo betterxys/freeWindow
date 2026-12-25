@@ -24,7 +24,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sleepStartedAt: TimeInterval?
     private var lastLiveSignals = LiveSystemSignals(
         idleSeconds: 0,
-        audioInputInUse: false,
+        rawAudioInputInUse: false,
+        effectiveMicMeeting: false,
+        shouldReleaseCameraImmediately: false,
+        isMeetingActive: false,
+        micSustainedSeconds: 0,
         screenShareActive: false,
         frontmostMeetingApp: false,
         frontmostAppName: "Unknown",
@@ -251,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.sleepStartedAt = Date().timeIntervalSince1970
             self.camera.stopImmediately()
+            BusySignalService.shared.resetDebouncer()
             self.logger.log(
                 event: "system_will_sleep",
                 taskTag: self.config.currentTaskTag,
@@ -286,10 +291,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: config.cameraPostureEnabled)
         lastLiveSignals = live
-        let meetingActive = live.audioInputInUse || live.screenShareActive || live.frontmostMeetingApp
 
-        // B4: Immediately stop camera hardware <= 1s whenever meeting or mic is active (no main-thread stall when already stopped)
-        if meetingActive {
+        // B4: Immediately stop camera hardware <= 1s whenever raw mic OR meeting is active (never debounced)
+        if live.shouldReleaseCameraImmediately {
             camera.stopImmediately()
         } else if config.cameraPostureEnabled && engine.phase != .breaking {
             camera.startIfAuthorized()
@@ -305,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             idleSeconds: live.idleSeconds,
             cameraEnabled: config.cameraPostureEnabled,
             cameraFacePresent: camera.isFaceRecentlyPresent,
-            audioInputInUse: live.audioInputInUse,
+            audioInputInUse: live.effectiveMicMeeting,
             screenShareActive: live.screenShareActive,
             frontmostMeetingApp: live.frontmostMeetingApp,
             manualDND: manualDND
@@ -313,7 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let events = engine.tick(nowWallTime: nowWall, signals: snap)
         processEngineEvents(events, live: live)
-        refreshUI(meetingActive: meetingActive, nowWall: nowWall)
+        refreshUI(meetingActive: live.isMeetingActive, nowWall: nowWall)
     }
 
     private func processEngineEvents(_ events: [AutoPomodoroEvent], live: LiveSystemSignals) {
@@ -354,15 +358,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 pet.showBubble("休息结束！开始新一轮 \(config.workMinutes) 分钟专注")
             case .pausedForMeeting:
                 stats.meetingPauses += 1
+                var payload: [String: String] = [
+                    "reason": live.meetingReason ?? "unknown",
+                    "front_app": PhaseStats.sanitizeAppName(live.frontmostAppName),
+                    "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
+                    "app_seconds": stats.compactAppSecondsJSON()
+                ]
+                if live.micSustainedSeconds > 0 {
+                    payload["mic_sustained_s"] = "\(Int(round(live.micSustainedSeconds)))"
+                }
                 logger.log(
                     event: "paused_meeting",
                     taskTag: config.currentTaskTag,
-                    payload: [
-                        "reason": live.meetingReason ?? "unknown",
-                        "front_app": PhaseStats.sanitizeAppName(live.frontmostAppName),
-                        "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
-                        "app_seconds": stats.compactAppSecondsJSON()
-                    ]
+                    payload: payload
                 )
             case .pausedAway:
                 stats.awayPauses += 1

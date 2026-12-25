@@ -304,5 +304,40 @@ check("MeetingSignalMatcher hybrid DingTalk chat vs screen share window",
 check("MeetingSignalMatcher non-meeting app with 'Meeting' in title does NOT trigger",
       !MeetingSignalMatcher.isFrontmostMeeting(bundleId: "com.todesktop.230313mzl4w4u92", appName: "Cursor", focusedWindowTitle: "Meeting Notes.md").active)
 
+// --- MeetingSignalDebouncer: 15s mic debounce vs immediate camera release & visible meeting window ---
+let micDeb = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+let d0 = micDeb.evaluate(now: 1000.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let d5 = micDeb.evaluate(now: 1005.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let d149 = micDeb.evaluate(now: 1014.9, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer voice dictation 0s/5s/14.9s does NOT pause focus or hide PetHUD",
+      !d0.isMeetingActive && !d5.isMeetingActive && !d149.isMeetingActive && abs(d149.micSustainedSeconds - 14.9) < 0.01)
+check("MeetingSignalDebouncer rawMicActive immediately triggers camera hardware release at 0s",
+      d0.shouldReleaseCameraImmediately && d5.shouldReleaseCameraImmediately && d149.shouldReleaseCameraImmediately)
+
+let d15 = micDeb.evaluate(now: 1015.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer continuous >=15s mic triggers paused_meeting with mic_sustained",
+      d15.isMeetingActive && d15.effectiveMicMeeting && d15.reason == "mic_sustained" && abs(d15.micSustainedSeconds - 15.0) < 0.01)
+
+// Intermittent voice typing: 10s on -> off -> 10s on must reset timer and NOT trigger meeting
+let micDeb2 = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+_ = micDeb2.evaluate(now: 2000.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let dOffBefore = micDeb2.evaluate(now: 2010.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let dReleased = micDeb2.evaluate(now: 2011.0, rawMicActive: false, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+_ = micDeb2.evaluate(now: 2012.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+let dSecond10 = micDeb2.evaluate(now: 2022.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: false, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer 10s on -> release -> 10s on resets timer and does NOT trigger",
+      !dOffBefore.isMeetingActive && !dReleased.isMeetingActive && !dReleased.shouldReleaseCameraImmediately && dReleased.micSustainedSeconds == 0 && !dSecond10.isMeetingActive && abs(dSecond10.micSustainedSeconds - 10.0) < 0.01)
+
+// Mic + visible dedicated meeting window triggers immediately at 0s
+let micDeb3 = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
+let dMeetWin = micDeb3.evaluate(now: 3000.0, rawMicActive: true, hasVisibleDedicatedMeetingWindow: true, screenShareActive: false, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer mic + visible dedicated meeting window triggers immediately at 0s",
+      dMeetWin.isMeetingActive && dMeetWin.effectiveMicMeeting && dMeetWin.shouldReleaseCameraImmediately && dMeetWin.reason == "mic_with_meeting_window")
+
+// Screen share or frontmost meeting triggers immediately even without mic
+let dShare = micDeb3.evaluate(now: 3001.0, rawMicActive: false, hasVisibleDedicatedMeetingWindow: false, screenShareActive: true, frontmostMeetingActive: false)
+check("MeetingSignalDebouncer screen share triggers immediately even without mic",
+      dShare.isMeetingActive && dShare.shouldReleaseCameraImmediately && dShare.reason == "screen_share")
+
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

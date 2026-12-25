@@ -5,7 +5,13 @@ import FreeWindowNextCore
 
 struct LiveSystemSignals {
     let idleSeconds: TimeInterval
-    let audioInputInUse: Bool
+    /// Immediate raw microphone occupancy (used to release camera hardware <= 1s).
+    let rawAudioInputInUse: Bool
+    /// Debounced microphone meeting signal (visible meeting window OR continuous >= 15s).
+    let effectiveMicMeeting: Bool
+    let shouldReleaseCameraImmediately: Bool
+    let isMeetingActive: Bool
+    let micSustainedSeconds: TimeInterval
     let screenShareActive: Bool
     let frontmostMeetingApp: Bool
     let frontmostAppName: String
@@ -23,18 +29,30 @@ final class BusySignalService {
         "zoom.us", "microsoft teams", "webex"
     ]
 
+    private let debouncer = MeetingSignalDebouncer(micSustainedThreshold: 15.0)
     private var lastHardwarePollTime: TimeInterval = 0
     private var cachedAudioInUse: Bool = false
     private var cachedScreenShare: Bool = false
+    private var cachedVisibleMeetingWindow: Bool = false
+
+    func resetDebouncer() {
+        debouncer.reset()
+        cachedAudioInUse = false
+        cachedScreenShare = false
+        cachedVisibleMeetingWindow = false
+        lastHardwarePollTime = 0
+    }
 
     func collect(highFrequencyHardwareCheck: Bool = false) -> LiveSystemSignals {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!)
         let now = Date().timeIntervalSince1970
-        let pollInterval: TimeInterval = highFrequencyHardwareCheck ? 0.9 : 2.0
+        let pollInterval: TimeInterval = (highFrequencyHardwareCheck || cachedAudioInUse) ? 0.9 : 2.0
         if (now - lastHardwarePollTime) >= pollInterval {
             lastHardwarePollTime = now
             cachedAudioInUse = isAudioInputInUse()
-            cachedScreenShare = isScreenShareOverlayActive()
+            let winSignals = inspectOnScreenMeetingWindows()
+            cachedScreenShare = winSignals.screenShareOverlay
+            cachedVisibleMeetingWindow = winSignals.visibleDedicatedMeetingWindow
         }
 
         let front = NSWorkspace.shared.frontmostApplication
@@ -52,44 +70,79 @@ final class BusySignalService {
             focusedWindowTitle: focusedTitle
         )
 
-        var reasons: [String] = []
-        if cachedAudioInUse { reasons.append("mic") }
-        if cachedScreenShare { reasons.append("screen_share") }
-        if let frontReason = frontDecision.reason { reasons.append(frontReason) }
+        let decision = debouncer.evaluate(
+            now: now,
+            rawMicActive: cachedAudioInUse,
+            hasVisibleDedicatedMeetingWindow: cachedVisibleMeetingWindow,
+            screenShareActive: cachedScreenShare,
+            frontmostMeetingActive: frontDecision.active,
+            frontmostMeetingReason: frontDecision.reason
+        )
 
         return LiveSystemSignals(
             idleSeconds: max(0, idle),
-            audioInputInUse: cachedAudioInUse,
+            rawAudioInputInUse: cachedAudioInUse,
+            effectiveMicMeeting: decision.effectiveMicMeeting,
+            shouldReleaseCameraImmediately: decision.shouldReleaseCameraImmediately,
+            isMeetingActive: decision.isMeetingActive,
+            micSustainedSeconds: decision.micSustainedSeconds,
             screenShareActive: cachedScreenShare,
             frontmostMeetingApp: frontDecision.active,
             frontmostAppName: frontName,
-            meetingReason: reasons.isEmpty ? nil : reasons.joined(separator: "+")
+            meetingReason: decision.reason
         )
     }
 
-    /// Detects active online screen-sharing overlays/agents via onscreen window layers (ZERO Screen Recording permission needed;
-    /// deliberately does NOT treat CGDisplayIsInMirrorSet as screen sharing to avoid projector false positives & online share misses).
-    private func isScreenShareOverlayActive() -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
-            return false
+    /// Single-pass CGWindowList inspection (ZERO Screen Recording permission needed):
+    /// 1. Detects active online screen-sharing overlays/agents at elevated window layers.
+    /// 2. Detects genuinely visible on-screen standard windows of dedicated meeting clients (ignores silent background/tray-only daemons).
+    private func inspectOnScreenMeetingWindows() -> (screenShareOverlay: Bool, visibleDedicatedMeetingWindow: Bool) {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return (false, false)
         }
+        var shareOverlay = false
+        var visibleMeetingWin = false
+        var bundleByPID: [Int32: String] = [:]
+
         for info in list {
             let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
             let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 0
-            // Elevated overlay layer (exclude normal layer 0 and menu bar status icon layer 25)
-            guard layer > 0, layer != 25, alpha > 0 else { continue }
-            guard let owner = (info[kCGWindowOwnerName as String] as? String)?.lowercased() else { continue }
-            guard screenShareOverlayOwners.contains(where: { owner.contains($0) }) else { continue }
-            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
-                var rect = CGRect.zero
-                if CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) {
-                    if rect.width >= 100 && rect.height >= 24 {
-                        return true
-                    }
+            guard alpha > 0 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { continue }
+
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            let ownerLower = ownerName.lowercased()
+
+            // 1. Elevated overlay layer (exclude normal layer 0 and menu bar status icon layer 25)
+            if !shareOverlay && layer > 0 && layer != 25 && rect.width >= 100 && rect.height >= 24 {
+                if screenShareOverlayOwners.contains(where: { ownerLower.contains($0) }) {
+                    shareOverlay = true
                 }
             }
+
+            // 2. Real visible standard window of a dedicated meeting app (e.g. Tencent Meeting / Zoom / Webex / FaceTime)
+            if !visibleMeetingWin && layer == 0 && rect.width >= 200 && rect.height >= 120 {
+                let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+                let bundleId: String
+                if let cached = bundleByPID[pid] {
+                    bundleId = cached
+                } else {
+                    let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+                    bundleByPID[pid] = resolved
+                    bundleId = resolved
+                }
+                if MeetingSignalMatcher.classifyFrontmostApp(bundleId: bundleId, appName: ownerName) == .dedicatedMeeting {
+                    visibleMeetingWin = true
+                }
+            }
+
+            if shareOverlay && visibleMeetingWin {
+                break
+            }
         }
-        return false
+        return (shareOverlay, visibleMeetingWin)
     }
 
     private func isAudioInputInUse() -> Bool {

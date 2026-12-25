@@ -110,3 +110,87 @@ public enum MeetingSignalMatcher {
         }
     }
 }
+
+public struct MeetingSignalDecision: Equatable {
+    /// Immediate hardware-release signal for CameraPostureService (<= 1s redline, never debounced).
+    public let shouldReleaseCameraImmediately: Bool
+    /// Debounced meeting-state signal for Pomodoro paused_meeting & hiding PetHUD.
+    public let isMeetingActive: Bool
+    /// True when microphone usage qualifies as an active meeting (visible meeting window or sustained >= threshold).
+    public let effectiveMicMeeting: Bool
+    /// Continuous microphone usage duration in seconds (0 when mic is inactive).
+    public let micSustainedSeconds: TimeInterval
+    /// Structured reason string for JSONL telemetry.
+    public let reason: String?
+}
+
+/// Pure, testable debouncer that separates immediate camera hardware release from sustained-mic meeting detection
+/// so brief voice-input dictation (< 15s with no meeting window) never hides PetHUD or pauses focus.
+public final class MeetingSignalDebouncer {
+    public let micSustainedThreshold: TimeInterval
+    private var micActiveSince: TimeInterval?
+
+    public init(micSustainedThreshold: TimeInterval = 15.0) {
+        self.micSustainedThreshold = micSustainedThreshold
+    }
+
+    public func reset() {
+        micActiveSince = nil
+    }
+
+    public func evaluate(
+        now: TimeInterval,
+        rawMicActive: Bool,
+        hasVisibleDedicatedMeetingWindow: Bool,
+        screenShareActive: Bool,
+        frontmostMeetingActive: Bool,
+        frontmostMeetingReason: String? = nil
+    ) -> MeetingSignalDecision {
+        let sustained: TimeInterval
+        if rawMicActive {
+            if let start = micActiveSince, now >= start {
+                sustained = now - start
+            } else {
+                micActiveSince = now
+                sustained = 0
+            }
+        } else {
+            micActiveSince = nil
+            sustained = 0
+        }
+
+        let effectiveMicMeeting: Bool
+        let micReason: String?
+        if rawMicActive {
+            if hasVisibleDedicatedMeetingWindow {
+                effectiveMicMeeting = true
+                micReason = "mic_with_meeting_window"
+            } else if sustained >= micSustainedThreshold {
+                effectiveMicMeeting = true
+                micReason = "mic_sustained"
+            } else {
+                effectiveMicMeeting = false
+                micReason = nil
+            }
+        } else {
+            effectiveMicMeeting = false
+            micReason = nil
+        }
+
+        let isMeetingActive = effectiveMicMeeting || screenShareActive || frontmostMeetingActive
+        let releaseCamera = rawMicActive || isMeetingActive
+
+        var reasons: [String] = []
+        if let mr = micReason { reasons.append(mr) }
+        if screenShareActive { reasons.append("screen_share") }
+        if frontmostMeetingActive { reasons.append(frontmostMeetingReason ?? "frontmost_meeting_app") }
+
+        return MeetingSignalDecision(
+            shouldReleaseCameraImmediately: releaseCamera,
+            isMeetingActive: isMeetingActive,
+            effectiveMicMeeting: effectiveMicMeeting,
+            micSustainedSeconds: sustained,
+            reason: reasons.isEmpty ? nil : reasons.joined(separator: "+")
+        )
+    }
+}
