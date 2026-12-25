@@ -86,6 +86,16 @@ class NightlyReviewTests(unittest.TestCase):
             else:
                 os.environ["OPENAI_API_KEY"] = old
 
+    def test_build_openai_review_payload_reasoning_effort(self):
+        sample = {"date": "2026-12-25", "actually_used": True}
+        for model in ("hy4.1-flash", "hy4-flash", "Hy4", "tokenhub#hy4-flash", "hunyuan-3"):
+            payload = nr.build_openai_review_payload(sample, model)
+            self.assertEqual(payload.get("reasoning_effort"), "no_think", msg=model)
+            self.assertEqual(payload["model"], model)
+        for model in ("gpt-4o-mini", "deepseek-v4-flash", "claude-sonnet-4.6", "tones#gemini-4-hydrogen"):
+            payload = nr.build_openai_review_payload(sample, model)
+            self.assertNotIn("reasoning_effort", payload, msg=model)
+
 
 if __name__ == "__main__":
     unittest.main()

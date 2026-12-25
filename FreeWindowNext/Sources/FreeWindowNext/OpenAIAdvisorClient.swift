@@ -104,21 +104,13 @@ final class OpenAIAdvisorClient {
         }
 
         let sanitizedSummary = stats.sanitizedPromptPayload()
-        let body: [String: Any] = [
-            "model": model,
-            "temperature": 0.4,
-            "max_tokens": 160,
-            "messages": [
-                [
-                    "role": "system",
-                    "content": "你是简洁温和的专注与健康助手。根据用户刚刚结束的一轮脱敏专注统计，用2-3句中文给出客观简短的复盘与下轮可执行建议（不超过90字），不要说教。"
-                ],
-                [
-                    "role": "user",
-                    "content": sanitizedSummary
-                ]
-            ]
-        ]
+        let body = OpenAIChatRequestBuilder.buildAdvicePayload(
+            model: model,
+            systemPrompt: "你是简洁温和的专注与健康助手。根据用户刚刚结束的一轮脱敏专注统计，用2-3句中文给出客观简短的复盘与下轮可执行建议（不超过90字），不要说教。",
+            userContent: sanitizedSummary,
+            temperature: 0.4,
+            maxTokens: 160
+        )
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
             finishFallback(errorKind: "encode_error")

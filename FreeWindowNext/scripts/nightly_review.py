@@ -311,6 +311,31 @@ def resolve_api_key(cfg: dict) -> str:
     )
 
 
+def requires_no_think_reasoning_effort(model: str) -> bool:
+    normalized = (model or "").strip().lower()
+    if not normalized:
+        return False
+    return any(seg.startswith(("hy4", "hunyuan")) for seg in normalized.split("#") if seg)
+
+
+def build_openai_review_payload(summary: dict, model: str) -> dict:
+    payload = {
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": 220,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是 FreeWindow 本地日报分析师。基于以下脱敏统计 JSON，给出 3 条以内具体可行的次日优化建议（供用户确认后再执行，绝不自动改动代码）。",
+            },
+            {"role": "user", "content": json.dumps(summary, ensure_ascii=False)},
+        ],
+    }
+    if requires_no_think_reasoning_effort(model):
+        payload["reasoning_effort"] = "no_think"
+    return payload
+
+
 def optional_openai_review(summary: dict, cfg: dict) -> tuple:
     model = (cfg.get("openAIModel") or "gpt-4o-mini").strip() or "gpt-4o-mini"
     started = time.monotonic()
@@ -325,18 +350,7 @@ def optional_openai_review(summary: dict, cfg: dict) -> tuple:
         }
 
     base = (cfg.get("openAIBaseURL") or "https://api.openai.com/v1").rstrip("/")
-    payload = {
-        "model": model,
-        "temperature": 0.3,
-        "max_tokens": 220,
-        "messages": [
-            {
-                "role": "system",
-                "content": "你是 FreeWindow 本地日报分析师。基于以下脱敏统计 JSON，给出 3 条以内具体可行的次日优化建议（供用户确认后再执行，绝不自动改动代码）。",
-            },
-            {"role": "user", "content": json.dumps(summary, ensure_ascii=False)},
-        ],
-    }
+    payload = build_openai_review_payload(summary, model)
     req = urllib.request.Request(
         f"{base}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),

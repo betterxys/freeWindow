@@ -238,12 +238,29 @@ check("B4 posture respects 10m cooldown (no spam)", pe.evaluate(sample: tooClose
 let slouchSample = FaceObservationSample(widthRatio: 0.20, centerY: 0.35)
 check("B4 posture detects slouching after cooldown", pe.evaluate(sample: slouchSample, at: 800) == nil && pe.evaluate(sample: slouchSample, at: 845) == .slouching)
 
-// --- B5: Sanitization, compactAppSecondsJSON & Local Fallback ---
+// --- B5: Sanitization, OpenAI Request Builder (Hunyuan no_think) & Local Fallback ---
 let stats = PhaseStats(taskTag: "调试 sk-secret1234567890abcd test@corp.com 接口", focusMinutes: 45, appSeconds: ["Xcode": 1800, "Safari": 600], crossScreenSwitches: 12)
 let payload = stats.sanitizedPromptPayload()
 check("B5 sanitizedPromptPayload redacts sk- tokens & emails", !payload.contains("sk-secret1234567890abcd") && !payload.contains("test@corp.com") && payload.contains("[REDACTED]") && payload.contains("[EMAIL]"))
 check("B5 localFallbackAdvice returns non-empty Chinese summary", stats.localFallbackAdvice().contains("Xcode"))
 check("P2-1 compactAppSecondsJSON serializes sanitized app durations", stats.compactAppSecondsJSON() == "{\"Safari\":600,\"Xcode\":1800}")
+
+let hyFlashBody = OpenAIChatRequestBuilder.buildAdvicePayload(model: "hy4.1-flash", systemPrompt: "sys", userContent: "usr")
+let hy4UpperBody = OpenAIChatRequestBuilder.buildAdvicePayload(model: "Hy4", systemPrompt: "sys", userContent: "usr")
+let hyPrefixedBody = OpenAIChatRequestBuilder.buildAdvicePayload(model: "tokenhub#hy4-flash", systemPrompt: "sys", userContent: "usr")
+let hy3Body = OpenAIChatRequestBuilder.buildAdvicePayload(model: "hunyuan-3", systemPrompt: "sys", userContent: "usr")
+let gptBody = OpenAIChatRequestBuilder.buildAdvicePayload(model: "gpt-4o-mini", systemPrompt: "sys", userContent: "usr")
+let deepseekBody = OpenAIChatRequestBuilder.buildAdvicePayload(model: "deepseek-v4-flash", systemPrompt: "sys", userContent: "usr")
+let geminiHydrogenBody = OpenAIChatRequestBuilder.buildAdvicePayload(model: "tones#gemini-4-hydrogen", systemPrompt: "sys", userContent: "usr")
+check("B5 OpenAIChatRequestBuilder attaches reasoning_effort=no_think for hy4/hunyuan models",
+      (hyFlashBody["reasoning_effort"] as? String) == "no_think"
+      && (hy4UpperBody["reasoning_effort"] as? String) == "no_think"
+      && (hyPrefixedBody["reasoning_effort"] as? String) == "no_think"
+      && (hy3Body["reasoning_effort"] as? String) == "no_think")
+check("B5 OpenAIChatRequestBuilder omits reasoning_effort for standard non-Hunyuan models",
+      gptBody["reasoning_effort"] == nil
+      && deepseekBody["reasoning_effort"] == nil
+      && geminiHydrogenBody["reasoning_effort"] == nil)
 
 // --- B6 & P1-4 & P1-6: Config 0600 without mutating parent dir, EventLogger local TZ ISO & rotation ---
 let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("fw-next-test-\(UUID().uuidString)", isDirectory: true)
