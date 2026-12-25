@@ -275,6 +275,21 @@ let cfgMode = (try? FileManager.default.attributesOfItem(atPath: cfgURL.path)[.p
 let parentMode = (try? FileManager.default.attributesOfItem(atPath: tmpDir.path)[.posixPermissions] as? Int) ?? 0
 check("B5/P1-4 next-config.json saved 0600 without mutating parent dir 0755", (cfgMode & 0o777) == 0o600 && (parentMode & 0o777) == 0o755)
 
+// Regression: partial update (e.g. PetHUD drag) preserves externally updated Base URL & Model
+try! AppConfigStore.save(AppConfig(openAIBaseURL: "https://tokenlink.woa.com/openapi/v1", openAIModel: "hy4.1-flash", petOriginX: 100, petOriginY: 200), to: cfgURL)
+let mergedCfg = try! AppConfigStore.update(at: cfgURL) { cfg in
+    cfg.petOriginX = 873
+    cfg.petOriginY = 811
+}
+let reloadedCfg = AppConfigStore.load(from: cfgURL)
+check("AppConfigStore.update preserves external openAIBaseURL & openAIModel on partial petOrigin save",
+      mergedCfg.openAIBaseURL == "https://tokenlink.woa.com/openapi/v1"
+      && mergedCfg.openAIModel == "hy4.1-flash"
+      && reloadedCfg.openAIBaseURL == "https://tokenlink.woa.com/openapi/v1"
+      && reloadedCfg.openAIModel == "hy4.1-flash"
+      && reloadedCfg.petOriginX == 873
+      && reloadedCfg.petOriginY == 811)
+
 let logger = EventLogger(logsDirectory: tmpDir.appendingPathComponent("logs", isDirectory: true))
 logger.log(event: "unit_test_event", taskTag: "测试标签", projectTag: "FreeWindow", payload: ["k": "v"])
 let logURL = logger.logFileURL()
@@ -418,6 +433,21 @@ let pasteHandled = stdMenu.performKeyEquivalent(with: cmdVEvent)
 let selectAllHandled = stdMenu.performKeyEquivalent(with: cmdAEvent)
 check("MainMenuBuilder dispatches ⌘V and ⌘A via AppKit responder chain",
       pasteHandled && probeDelegate.receivedPaste && selectAllHandled && probeDelegate.receivedSelectAll)
+
+// Also verify EditableKeyWindow dispatches ⌘V and ⌘A directly even if mainMenu were nil
+probeDelegate.receivedPaste = false
+probeDelegate.receivedSelectAll = false
+testApp.mainMenu = nil
+let editWin = EditableKeyWindow(
+    contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+    styleMask: [.titled, .closable],
+    backing: .buffered,
+    defer: false
+)
+let winPasteHandled = editWin.performKeyEquivalent(with: cmdVEvent)
+let winSelectAllHandled = editWin.performKeyEquivalent(with: cmdAEvent)
+check("EditableKeyWindow dispatches ⌘V and ⌘A directly via performKeyEquivalent even without mainMenu",
+      editWin.canBecomeKey && winPasteHandled && probeDelegate.receivedPaste && winSelectAllHandled && probeDelegate.receivedSelectAll)
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

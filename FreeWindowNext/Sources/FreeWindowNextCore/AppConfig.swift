@@ -81,4 +81,17 @@ public enum AppConfigStore {
         try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
+
+    /// Atomically reloads the latest on-disk config, applies a scoped mutation, and saves with 0600,
+    /// preventing partial updates (e.g. PetHUD drag) from clobbering externally edited fields.
+    @discardableResult
+    public static func update(
+        at url: URL = defaultConfigURL,
+        _ mutate: (inout AppConfig) -> Void
+    ) throws -> AppConfig {
+        var latest = load(from: url)
+        mutate(&latest)
+        try save(latest, to: url)
+        return latest
+    }
 }

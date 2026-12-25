@@ -66,3 +66,40 @@ public enum MainMenuBuilder {
         return mainMenu
     }
 }
+
+/// Key window subclass that guarantees standard Edit (`⌘V/⌘C/⌘X/⌘A/⌘Z/⇧⌘Z`) and Close (`⌘W`)
+/// shortcuts route through the responder chain even inside `.accessory` menu-bar apps.
+public final class EditableKeyWindow: NSWindow {
+    public override var canBecomeKey: Bool { true }
+    public override var canBecomeMain: Bool { true }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = (event.charactersIgnoringModifiers ?? "").lowercased()
+        if flags == [.command] {
+            switch key {
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self) { return true }
+            case "z":
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+            case "w":
+                performClose(self)
+                return true
+            default:
+                break
+            }
+        } else if flags == [.command, .shift], key == "z" {
+            if NSApp.sendAction(Selector(("redo:")), to: nil, from: self) { return true }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}

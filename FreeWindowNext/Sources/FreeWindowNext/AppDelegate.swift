@@ -165,9 +165,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet.onOpenPreferences = { [weak self] in self?.openPreferences() }
         pet.onPositionChanged = { [weak self] pt in
             guard let self else { return }
-            self.config.petOriginX = Double(pt.x)
-            self.config.petOriginY = Double(pt.y)
-            try? AppConfigStore.save(self.config)
+            if let updated = try? AppConfigStore.update({ cfg in
+                cfg.petOriginX = Double(pt.x)
+                cfg.petOriginY = Double(pt.y)
+            }) {
+                self.config = updated
+            } else {
+                self.config.petOriginX = Double(pt.x)
+                self.config.petOriginY = Double(pt.y)
+            }
         }
         let savedPt: CGPoint? = {
             if let x = config.petOriginX, let y = config.petOriginY {
@@ -517,9 +523,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             let newTag = PhaseStats.sanitizeTaskTag(field.stringValue)
-            config.currentTaskTag = newTag
+            if let updated = try? AppConfigStore.update({ $0.currentTaskTag = newTag }) {
+                config = updated
+            } else {
+                config.currentTaskTag = newTag
+            }
             stats.taskTag = newTag
-            try? AppConfigStore.save(config)
             logger.log(event: "task_tag_changed", taskTag: newTag)
         }
     }
@@ -569,24 +578,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return "暂未检测到人脸，请先开启摄像头开关并正视屏幕 3 秒后重试"
                 }
                 let base = self.postureEval.calibrate(with: sample, nowISO: ISO8601DateFormatter().string(from: Date()))
-                self.config.postureBaseline = base
-                try? AppConfigStore.save(self.config)
+                if let updated = try? AppConfigStore.update({ $0.postureBaseline = base }) {
+                    self.config = updated
+                } else {
+                    self.config.postureBaseline = base
+                }
                 self.logger.log(event: "posture_calibrated", taskTag: self.config.currentTaskTag)
                 return "✅ 标准坐姿已校准！"
             },
             onRequestAXTrust: { [weak self] in self?.requestAccessibilityTrust() }
         )
 
+        func activateAndFocus(_ window: NSWindow) {
+            if #available(macOS 14.0, *) {
+                NSApp.activate()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            window.makeKeyAndOrderFront(nil)
+        }
+
         if let w = prefsWindow {
             w.contentViewController = NSHostingController(rootView: view)
-            NSApp.activate(ignoringOtherApps: true)
-            w.makeKeyAndOrderFront(nil)
-            w.orderFrontRegardless()
+            activateAndFocus(w)
             return
         }
 
-        let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 560),
+        let w = EditableKeyWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -595,9 +615,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.contentViewController = NSHostingController(rootView: view)
         w.center()
         w.isReleasedWhenClosed = false
-        NSApp.activate(ignoringOtherApps: true)
-        w.makeKeyAndOrderFront(nil)
-        w.orderFrontRegardless()
+        activateAndFocus(w)
         prefsWindow = w
     }
 

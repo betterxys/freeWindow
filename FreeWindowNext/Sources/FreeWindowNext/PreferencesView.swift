@@ -18,7 +18,8 @@ struct PreferencesView: View {
                 Stepper("专注时长：\(config.workMinutes) 分钟", value: $config.workMinutes, in: 5...90, step: 5)
                 Stepper("短休时长：\(config.shortBreakMinutes) 分钟", value: $config.shortBreakMinutes, in: 1...30, step: 1)
                 Stepper("长休时长（每 4 轮）：\(config.longBreakMinutes) 分钟", value: $config.longBreakMinutes, in: 5...45, step: 5)
-                TextField("当前任务标签", text: $config.currentTaskTag)
+                TextField("当前任务标签", text: $config.currentTaskTag, prompt: Text("例如：常规专注"))
+                    .textFieldStyle(.roundedBorder)
                 Toggle("高频跨屏往返轻提醒（进阶可关）", isOn: $config.thrashAlertEnabled)
             }
 
@@ -40,9 +41,17 @@ struct PreferencesView: View {
             }
 
             Section("OpenAI 阶段复盘配置（不依赖 .zshrc，超时 ≤8s 自动降级）") {
-                TextField("Base URL", text: $config.openAIBaseURL)
-                TextField("Model", text: $config.openAIModel)
-                SecureField("API Key（保存于 0600 next-config.json，留空保存可清除）", text: $apiKeyInput)
+                TextField("Base URL", text: $config.openAIBaseURL, prompt: Text("https://tokenlink.woa.com/openapi/v1"))
+                    .textFieldStyle(.roundedBorder)
+                TextField("Model", text: $config.openAIModel, prompt: Text("hy4.1-flash"))
+                    .textFieldStyle(.roundedBorder)
+                SecureField("API Key", text: $apiKeyInput, prompt: Text("粘贴 sk-...（保存于 0600 next-config.json，留空保存可清除）"))
+                    .textFieldStyle(.roundedBorder)
+                Text(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                     ? "当前未配置 API Key（支持 ⌘V 粘贴；未配置时自动本地降级）"
+                     : "已填入 API Key（点击下方「保存配置」后以 0600 权限写入）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
 
             Section("权限与快捷键状态") {
@@ -77,6 +86,6 @@ struct PreferencesView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540, height: 560)
+        .frame(width: 560, height: 600)
     }
 }
