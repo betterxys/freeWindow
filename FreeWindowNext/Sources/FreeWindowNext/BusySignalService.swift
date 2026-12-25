@@ -3,12 +3,15 @@ import CoreAudio
 import CoreGraphics
 import FreeWindowNextCore
 
+typealias BusySignalState = LiveSystemSignals
+
 struct LiveSystemSignals {
     let idleSeconds: TimeInterval
     /// Immediate raw microphone occupancy (used to release camera hardware <= 1s).
     let rawAudioInputInUse: Bool
-    /// Debounced microphone meeting signal (visible meeting window OR continuous >= 60s).
+    /// Debounced/intent-classified microphone meeting signal (true only for real live call/meeting).
     let effectiveMicMeeting: Bool
+    /// Safety redline: ALWAYS true whenever rawAudioInputInUse == true or a live call/meeting is active.
     let shouldReleaseCameraImmediately: Bool
     let isMeetingActive: Bool
     let micSustainedSeconds: TimeInterval
@@ -16,11 +19,60 @@ struct LiveSystemSignals {
     let frontmostMeetingApp: Bool
     let frontmostAppName: String
     let meetingReason: String?
+    /// True when any CoreAudio output device has an active running output stream.
+    let audioOutputActive: Bool
+    /// Context-fused busy intent (idle / voiceDictation / voiceMessage / liveCallOrMeeting).
+    let busyIntent: BusyIntent
+    /// Full intent classification decision with confidence and action flags.
+    let busyDecision: BusyIntentDecision
+    /// One-shot summary emitted on the tick a >= 3 min real meeting finishes (nil otherwise).
+    let postMeetingSummary: PostMeetingSummary?
+
+    init(
+        idleSeconds: TimeInterval,
+        rawAudioInputInUse: Bool,
+        effectiveMicMeeting: Bool,
+        shouldReleaseCameraImmediately: Bool,
+        isMeetingActive: Bool,
+        micSustainedSeconds: TimeInterval,
+        screenShareActive: Bool,
+        frontmostMeetingApp: Bool,
+        frontmostAppName: String,
+        meetingReason: String?,
+        audioOutputActive: Bool = false,
+        busyIntent: BusyIntent = .idle,
+        busyDecision: BusyIntentDecision = .idle,
+        postMeetingSummary: PostMeetingSummary? = nil
+    ) {
+        self.idleSeconds = idleSeconds
+        self.rawAudioInputInUse = rawAudioInputInUse
+        self.effectiveMicMeeting = effectiveMicMeeting
+        self.shouldReleaseCameraImmediately = shouldReleaseCameraImmediately
+        self.isMeetingActive = isMeetingActive
+        self.micSustainedSeconds = micSustainedSeconds
+        self.screenShareActive = screenShareActive
+        self.frontmostMeetingApp = frontmostMeetingApp
+        self.frontmostAppName = frontmostAppName
+        self.meetingReason = meetingReason
+        self.audioOutputActive = audioOutputActive
+        self.busyIntent = busyIntent
+        self.busyDecision = busyDecision
+        self.postMeetingSummary = postMeetingSummary
+    }
 }
 
-/// Collects live meeting & HID idle signals with ZERO EventKit and NEVER treating background meeting apps as active meetings (B2/B4).
+/// Collects live meeting, bidirectional CoreAudio & HID idle signals with ZERO EventKit and
+/// NEVER treating background meeting apps or AI voice dictation as active meetings (B2/B4/v2-F).
 final class BusySignalService {
     static let shared = BusySignalService()
+
+    /// Optional callback fired whenever a >= 3 min real meeting finishes and auto-archives.
+    var onPostMeetingSummary: ((PostMeetingSummary) -> Void)?
+
+    /// Most recently completed post-meeting summary (for UI/MenuBar inspection).
+    var lastPostMeetingSummary: PostMeetingSummary? {
+        postMeetingTracker.lastCompletedSummary
+    }
 
     /// Dedicated meeting app owner names whose elevated floating toolbars indicate active screen sharing/in-call overlay.
     private let screenShareOverlayOwners = [
@@ -29,79 +81,152 @@ final class BusySignalService {
         "zoom.us", "microsoft teams", "webex"
     ]
 
-    private let debouncer = MeetingSignalDebouncer(micSustainedThreshold: 60.0)
+    private let classifier = BusyIntentClassifier()
+    private let postMeetingTracker = PostMeetingTracker()
+    private var eventLogger: EventLogger?
+    private var taskTagProvider: (() -> String)?
+
     private var lastHardwarePollTime: TimeInterval = 0
     private var cachedAudioInUse: Bool = false
+    private var cachedAudioOutputRunning: Bool = false
     private var cachedScreenShare: Bool = false
     private var cachedVisibleMeetingWindow: Bool = false
+    private var cachedVisibleMeetingAppName: String?
+    private var cachedVisibleMeetingBundleId: String = ""
+
+    /// Optionally binds EventLogger so >= 3 min completed meetings auto-archive with zero user input.
+    func configurePostMeetingArchiver(logger: EventLogger, taskTagProvider: @escaping () -> String) {
+        self.eventLogger = logger
+        self.taskTagProvider = taskTagProvider
+    }
 
     func resetDebouncer() {
-        debouncer.reset()
+        classifier.reset()
+        postMeetingTracker.reset()
         cachedAudioInUse = false
+        cachedAudioOutputRunning = false
         cachedScreenShare = false
         cachedVisibleMeetingWindow = false
+        cachedVisibleMeetingAppName = nil
+        cachedVisibleMeetingBundleId = ""
         lastHardwarePollTime = 0
     }
 
-    func collect(highFrequencyHardwareCheck: Bool = false) -> LiveSystemSignals {
+    func collect(highFrequencyHardwareCheck: Bool = false) -> BusySignalState {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: UInt32.max)!)
         let now = Date().timeIntervalSince1970
         let pollInterval: TimeInterval = (highFrequencyHardwareCheck || cachedAudioInUse) ? 0.9 : 2.0
         if (now - lastHardwarePollTime) >= pollInterval {
             lastHardwarePollTime = now
-            cachedAudioInUse = isAudioInputInUse()
+            let audio = pollAudioActivity()
+            cachedAudioInUse = audio.inputRunning
+            cachedAudioOutputRunning = audio.outputRunning
             let winSignals = inspectOnScreenMeetingWindows()
             cachedScreenShare = winSignals.screenShareOverlay
             cachedVisibleMeetingWindow = winSignals.visibleDedicatedMeetingWindow
+            cachedVisibleMeetingAppName = winSignals.visibleDedicatedMeetingAppName
+            cachedVisibleMeetingBundleId = winSignals.visibleDedicatedMeetingBundleId
         }
 
         let front = NSWorkspace.shared.frontmostApplication
         let frontName = front?.localizedName ?? "Unknown"
         let frontBundle = front?.bundleIdentifier ?? ""
 
-        // Only perform lightweight AX title check for hybrid IM+meeting apps (never for ordinary apps or dedicated meeting apps)
-        let appKind = MeetingSignalMatcher.classifyFrontmostApp(bundleId: frontBundle, appName: frontName)
-        let focusedTitle: String? = (appKind == .hybridIM && front != nil)
+        let frontKind = MeetingSignalMatcher.classifyFrontmostApp(bundleId: frontBundle, appName: frontName)
+        let isIM = BusyIntentClassifier.isIMApp(bundleId: frontBundle, appName: frontName)
+        // Only perform lightweight AX title check when context actually needs it (IM app, active mic, or meeting window).
+        let shouldReadTitle = (front != nil) && (isIM || frontKind == .dedicatedMeeting || cachedVisibleMeetingWindow || cachedAudioInUse)
+        let focusedTitle: String? = shouldReadTitle
             ? AccessibilityService.shared.focusedWindowTitle(for: front!.processIdentifier)
             : nil
-        let frontDecision = MeetingSignalMatcher.isFrontmostMeeting(
-            bundleId: frontBundle,
-            appName: frontName,
-            focusedWindowTitle: focusedTitle
-        )
+        let isHybridIMCallWindow = isIM && MeetingSignalMatcher.isHybridMeetingWindowTitle(focusedTitle)
 
-        let decision = debouncer.evaluate(
+        let decision = classifier.evaluate(
             now: now,
             rawMicActive: cachedAudioInUse,
-            hasVisibleDedicatedMeetingWindow: cachedVisibleMeetingWindow,
-            screenShareActive: cachedScreenShare,
-            frontmostMeetingActive: frontDecision.active,
-            frontmostMeetingReason: frontDecision.reason
+            audioOutputActive: cachedAudioOutputRunning,
+            hasDedicatedMeetingWindow: cachedVisibleMeetingWindow,
+            isScreenSharing: cachedScreenShare,
+            frontAppName: frontName,
+            frontAppBundleId: frontBundle,
+            frontWindowTitle: focusedTitle,
+            isHybridIMCallWindow: isHybridIMCallWindow
         )
 
-        return LiveSystemSignals(
+        let trackedMeetingApp: String
+        let trackedMeetingBundle: String
+        let trackedWindowTitle: String?
+        if cachedVisibleMeetingWindow, let dedicatedApp = cachedVisibleMeetingAppName, !dedicatedApp.isEmpty {
+            trackedMeetingApp = dedicatedApp
+            trackedMeetingBundle = cachedVisibleMeetingBundleId
+            trackedWindowTitle = (frontKind == .dedicatedMeeting) ? focusedTitle : nil
+        } else {
+            trackedMeetingApp = frontName
+            trackedMeetingBundle = frontBundle
+            trackedWindowTitle = focusedTitle
+        }
+
+        let postSummary = postMeetingTracker.update(
+            now: now,
+            decision: decision,
+            meetingApp: trackedMeetingApp,
+            meetingAppBundleId: trackedMeetingBundle,
+            windowTitle: trackedWindowTitle,
+            logger: eventLogger,
+            taskTag: taskTagProvider?() ?? "常规专注"
+        )
+        if let postSummary {
+            onPostMeetingSummary?(postSummary)
+        }
+
+        let frontmostMeeting = (frontKind == .dedicatedMeeting) || isHybridIMCallWindow
+        let effectiveMicMeeting = decision.shouldPausePomodoro && (cachedAudioInUse || cachedVisibleMeetingWindow)
+
+        return BusySignalState(
             idleSeconds: max(0, idle),
             rawAudioInputInUse: cachedAudioInUse,
-            effectiveMicMeeting: decision.effectiveMicMeeting,
-            shouldReleaseCameraImmediately: decision.shouldReleaseCameraImmediately,
-            isMeetingActive: decision.isMeetingActive,
+            effectiveMicMeeting: effectiveMicMeeting,
+            shouldReleaseCameraImmediately: decision.shouldReleaseCamera,
+            isMeetingActive: decision.shouldPausePomodoro,
             micSustainedSeconds: decision.micSustainedSeconds,
             screenShareActive: cachedScreenShare,
-            frontmostMeetingApp: frontDecision.active,
+            frontmostMeetingApp: frontmostMeeting,
             frontmostAppName: frontName,
-            meetingReason: decision.reason
+            meetingReason: decision.meetingReason,
+            audioOutputActive: cachedAudioOutputRunning,
+            busyIntent: decision.intent,
+            busyDecision: decision,
+            postMeetingSummary: postSummary
         )
+    }
+
+    /// Lightweight CoreAudio check for any active audio output stream (zero extra permissions).
+    func isAnyAudioOutputRunning() -> Bool {
+        for dev in allAudioDevices() {
+            if hasStreams(dev, scope: kAudioObjectPropertyScopeOutput)
+                && isDeviceRunningSomewhere(dev, scope: kAudioObjectPropertyScopeOutput) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Single-pass CGWindowList inspection (ZERO Screen Recording permission needed):
     /// 1. Detects active online screen-sharing overlays/agents at elevated window layers.
     /// 2. Detects genuinely visible on-screen standard windows of dedicated meeting clients (ignores silent background/tray-only daemons).
-    private func inspectOnScreenMeetingWindows() -> (screenShareOverlay: Bool, visibleDedicatedMeetingWindow: Bool) {
+    private func inspectOnScreenMeetingWindows() -> (
+        screenShareOverlay: Bool,
+        visibleDedicatedMeetingWindow: Bool,
+        visibleDedicatedMeetingAppName: String?,
+        visibleDedicatedMeetingBundleId: String
+    ) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return (false, false)
+            return (false, false, nil, "")
         }
         var shareOverlay = false
         var visibleMeetingWin = false
+        var visibleMeetingApp: String?
+        var visibleMeetingBundle = ""
         var bundleByPID: [Int32: String] = [:]
 
         for info in list {
@@ -135,6 +260,8 @@ final class BusySignalService {
                 }
                 if MeetingSignalMatcher.classifyFrontmostApp(bundleId: bundleId, appName: ownerName) == .dedicatedMeeting {
                     visibleMeetingWin = true
+                    visibleMeetingApp = ownerName
+                    visibleMeetingBundle = bundleId
                 }
             }
 
@@ -142,10 +269,31 @@ final class BusySignalService {
                 break
             }
         }
-        return (shareOverlay, visibleMeetingWin)
+        return (shareOverlay, visibleMeetingWin, visibleMeetingApp, visibleMeetingBundle)
     }
 
-    private func isAudioInputInUse() -> Bool {
+    private func pollAudioActivity() -> (inputRunning: Bool, outputRunning: Bool) {
+        var inputRunning = false
+        var outputRunning = false
+        for dev in allAudioDevices() {
+            if !inputRunning
+                && hasStreams(dev, scope: kAudioObjectPropertyScopeInput)
+                && isDeviceRunningSomewhere(dev, scope: kAudioObjectPropertyScopeInput) {
+                inputRunning = true
+            }
+            if !outputRunning
+                && hasStreams(dev, scope: kAudioObjectPropertyScopeOutput)
+                && isDeviceRunningSomewhere(dev, scope: kAudioObjectPropertyScopeOutput) {
+                outputRunning = true
+            }
+            if inputRunning && outputRunning {
+                break
+            }
+        }
+        return (inputRunning, outputRunning)
+    }
+
+    private func allAudioDevices() -> [AudioDeviceID] {
         var propAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -153,24 +301,19 @@ final class BusySignalService {
         )
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize) == noErr,
-              dataSize > 0 else { return false }
+              dataSize > 0 else { return [] }
         let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
         var devices = [AudioDeviceID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &propAddr, 0, nil, &dataSize, &devices) == noErr else {
-            return false
+            return []
         }
-        for dev in devices {
-            if hasInputStreams(dev) && isDeviceRunningSomewhere(dev) {
-                return true
-            }
-        }
-        return false
+        return devices
     }
 
-    private func hasInputStreams(_ dev: AudioDeviceID) -> Bool {
+    private func hasStreams(_ dev: AudioDeviceID, scope: AudioObjectPropertyScope) -> Bool {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreams,
-            mScope: kAudioObjectPropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
@@ -178,10 +321,10 @@ final class BusySignalService {
         return size > 0
     }
 
-    private func isDeviceRunningSomewhere(_ dev: AudioDeviceID) -> Bool {
+    private func isDeviceRunningSomewhere(_ dev: AudioDeviceID, scope: AudioObjectPropertyScope) -> Bool {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeInput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var running: UInt32 = 0

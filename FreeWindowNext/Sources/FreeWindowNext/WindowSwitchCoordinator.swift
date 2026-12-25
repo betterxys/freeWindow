@@ -14,6 +14,7 @@ final class WindowSwitchCoordinator {
     var onCrossScreenSwitch: (() -> Void)?
     var onWindowAction: ((String, [String: String]) -> Void)?
     var onDisplayTopologyChanged: (() -> Void)?
+    var onNaturalLanguageLayoutRequested: ((String) -> Void)?
 
     private var layoutURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -43,6 +44,50 @@ final class WindowSwitchCoordinator {
         switcher.onCancelled = { [weak self] count in
             self?.onWindowAction?("quick_switch_cancelled", ["window_count": "\(count)"])
         }
+        switcher.onNaturalLanguageLayoutRequested = { [weak self] query in
+            self?.onNaturalLanguageLayoutRequested?(query)
+        }
+    }
+
+    func updateQuickSwitcherNLStatus(
+        _ message: String,
+        isError: Bool = false,
+        autoDismissAfter: TimeInterval? = 1.1
+    ) {
+        switcher.updateNaturalLanguageStatus(message, isError: isError, autoDismissAfter: autoDismissAfter)
+    }
+
+    /// Activates the top-most visible window matching `bundleID` (or fallback `appName`) for post-break handoff.
+    @discardableResult
+    func focusWindow(bundleID: String, appName: String) -> Bool {
+        let cleanBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ax.isTrusted {
+            let wins = ax.visibleStandardWindows()
+            if !cleanBundle.isEmpty,
+               let match = wins.first(where: { $0.bundleId.caseInsensitiveCompare(cleanBundle) == .orderedSame }) {
+                match.focusAndRaise()
+                return true
+            }
+            if !cleanApp.isEmpty,
+               let match = wins.first(where: { $0.appName.caseInsensitiveCompare(cleanApp) == .orderedSame }) {
+                match.focusAndRaise()
+                return true
+            }
+        }
+        if !cleanBundle.isEmpty,
+           let running = NSWorkspace.shared.runningApplications.first(where: {
+               ($0.bundleIdentifier ?? "").caseInsensitiveCompare(cleanBundle) == .orderedSame
+           }) {
+            return running.activate(options: [.activateIgnoringOtherApps])
+        }
+        if !cleanApp.isEmpty,
+           let running = NSWorkspace.shared.runningApplications.first(where: {
+               ($0.localizedName ?? "").caseInsensitiveCompare(cleanApp) == .orderedSame
+           }) {
+            return running.activate(options: [.activateIgnoringOtherApps])
+        }
+        return false
     }
 
     private func registerCoreHotkeys() {

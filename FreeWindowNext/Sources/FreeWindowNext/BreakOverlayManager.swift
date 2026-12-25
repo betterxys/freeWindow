@@ -11,6 +11,7 @@ final class BreakOverlayModel: ObservableObject {
     @Published var usedAI: Bool = false
     @Published var escHoldProgress: Double = 0.0   // 0..1 over 3.0s
     @Published var btnHoldProgress: Double = 0.0   // 0..1 over 2.0s
+    @Published var optionalNote: String = ""
 }
 
 private struct BreakOverlayView: View {
@@ -18,6 +19,8 @@ private struct BreakOverlayView: View {
     let isPrimaryScreen: Bool
     let onHoldButtonStart: () -> Void
     let onHoldButtonEnd: () -> Void
+    let onOptionalNoteChanged: (String?) -> Void
+    @FocusState private var isNoteFieldFocused: Bool
 
     var body: some View {
         ZStack {
@@ -116,6 +119,61 @@ private struct BreakOverlayView: View {
                         .foregroundColor(.white.opacity(0.6))
                 }
                 .padding(.top, 6)
+
+                if isPrimaryScreen {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pencil.line")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.45))
+
+                        TextField(
+                            "",
+                            text: $model.optionalNote,
+                            prompt: Text("顺手记一句回来要接的事，可不填")
+                                .foregroundColor(.white.opacity(0.42))
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.92))
+                        .focused($isNoteFieldFocused)
+                        .onSubmit {
+                            isNoteFieldFocused = false
+                        }
+                        .onChange(of: model.optionalNote) { newValue in
+                            let limited = newValue.count > 60 ? String(newValue.prefix(60)) : newValue
+                            if limited != newValue {
+                                model.optionalNote = limited
+                            }
+                            onOptionalNoteChanged(BreakContextSanitizer.sanitizeOptionalNote(limited))
+                        }
+
+                        if !model.optionalNote.isEmpty {
+                            Button {
+                                model.optionalNote = ""
+                                onOptionalNoteChanged(nil)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.white.opacity(0.48))
+                            }
+                            .buttonStyle(.plain)
+                            .help("清空备忘")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: 520)
+                    .background(Color.white.opacity(0.06))
+                    .cornerRadius(10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(
+                                isNoteFieldFocused ? Color(red: 0.40, green: 0.88, blue: 0.72).opacity(0.55) : Color.white.opacity(0.14),
+                                lineWidth: 1
+                            )
+                    )
+                    .padding(.top, 8)
+                }
             }
             .padding(32)
         }
@@ -133,6 +191,34 @@ private struct BreakOverlayView: View {
 final class KeyableOverlayWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let key = (event.charactersIgnoringModifiers ?? "").lowercased()
+        // Support standard text editing shortcuts inside the optional note field without allowing ⌘W to bypass break.
+        if flags == [.command] {
+            switch key {
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) { return true }
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) { return true }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) { return true }
+            case "a":
+                if NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self) { return true }
+            case "z":
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) { return true }
+            default:
+                break
+            }
+        } else if flags == [.command, .shift], key == "z" {
+            if NSApp.sendAction(Selector(("redo:")), to: nil, from: self) { return true }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 final class BreakOverlayManager {
@@ -153,6 +239,10 @@ final class BreakOverlayManager {
 
     var onEscapeTriggered: (() -> Void)?
     var onAdviceResult: ((OpenAIAdviceResult) -> Void)?
+    var onOptionalNoteChanged: ((String?) -> Void)?
+    var currentOptionalNote: String? {
+        BreakContextSanitizer.sanitizeOptionalNote(model.optionalNote)
+    }
     var isPresented: Bool { !windows.isEmpty }
 
     func present(stats: PhaseStats, isLongBreak: Bool, remainingText: String, config: AppConfig) {
@@ -165,6 +255,7 @@ final class BreakOverlayManager {
         model.usedAI = false
         model.escHoldProgress = 0
         model.btnHoldProgress = 0
+        model.optionalNote = ""
 
         buildOverlayWindows()
         installEscapeMonitors()
@@ -247,6 +338,9 @@ final class BreakOverlayManager {
                 onHoldButtonEnd: { [weak self] in
                     self?.btnStartTime = nil
                     self?.model.btnHoldProgress = 0
+                },
+                onOptionalNoteChanged: { [weak self] note in
+                    self?.onOptionalNoteChanged?(note)
                 }
             )
             w.contentViewController = NSHostingController(rootView: view)

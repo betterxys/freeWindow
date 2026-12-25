@@ -12,6 +12,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let camera = CameraPostureService()
     private let powerMonitor = PowerSourceMonitor()
     private let thrashDetector = CrossScreenThrashDetector()
+    private let flowDetector = FlowStateDetector()
+    private let handoffService = BreakContextHandoffService()
+    private let rhythmMemoryStore = RhythmMemoryStore()
+    private let workspaceOrchestrator = WorkspaceOrchestrator()
     private lazy var engine = AutoPomodoroEngine(settings: config.toPomodoroSettings())
     private lazy var postureEval = PostureEvaluator(baseline: config.postureBaseline)
 
@@ -27,6 +31,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastKnownAXTrusted: Bool = false
     private var postureAlertUntil: TimeInterval = 0
     private var sleepStartedAt: TimeInterval?
+
+    // AI-Native v2 lightweight runtime context (strictly sanitized, never raw secrets)
+    private var recentTrailSamples: [(ts: TimeInterval, appName: String, bundleID: String)] = []
+    private var phaseSanitizedTitles: [String] = []
+    private var lastTitleSampleAt: TimeInterval = 0
+    private var preBreakCachedSnapshot: PreBreakContextSnapshot?
+    private var lastBreakStartedFromFlowGraceAt: TimeInterval?
+    private var lastLoggedBusyIntent: BusyIntent = .idle
+    private var lastAutoTagInfo: (tag: String, taggedAt: TimeInterval)?
+    private var checkedMorningTipDayKey: String?
     private var lastLiveSignals = LiveSystemSignals(
         idleSeconds: 0,
         rawAudioInputInUse: false,
@@ -62,6 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMenuBar()
         setupPet()
         setupWindowCoordinator()
+        setupWorkspaceOrchestrator()
+        setupBusySignalIntegration()
         setupBreakOverlay()
         setupCamera()
         setupPowerMonitor()
@@ -91,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        workspaceOrchestrator.stopOverrideTracking()
         powerMonitor.stop()
         camera.stopImmediately(synchronous: true)
         overlay.dismiss()
@@ -162,11 +179,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet.model.todayFullFocusCycles = todayFullFocusCycles
         pet.onSnooze15m = { [weak self] in
             guard let self else { return }
+            let wasInGrace = self.engine.isInFlowGrace
+            let graceElapsed = self.engine.flowGraceElapsed
             let events = self.engine.snooze15Minutes()
             guard !events.isEmpty else { return }
             self.stats.snoozeCount += 1
+            if wasInGrace {
+                self.logger.logFeature(
+                    .overridden(feature: .flowNaturalBreak, override: "snooze_15m", withinSeconds: graceElapsed),
+                    taskTag: self.config.currentTaskTag
+                )
+            }
             self.processEngineEvents(events, live: self.lastLiveSignals)
             self.pet.showBubble("已推迟 15 分钟，专心处理眼前事")
+        }
+        pet.onResumeHandoffTapped = { [weak self] card in
+            guard let self else { return }
+            _ = self.handoffService.outcomeTracker.recordCardClicked(now: Date().timeIntervalSince1970)
+            _ = self.windowCoord.focusWindow(bundleID: card.targetBundleID, appName: card.targetAppName)
+        }
+        pet.onResumeHandoffDismissed = { [weak self] _, reason in
+            guard let self else { return }
+            _ = self.handoffService.outcomeTracker.recordIgnored(reason: reason, now: Date().timeIntervalSince1970)
+        }
+        pet.onSceneNudgeAccepted = { [weak self] nudge in
+            guard let self else { return }
+            let result = self.workspaceOrchestrator.applyScenePreset(nudge.preset, sourceFeature: AIFeatureID.workspaceSceneNudge.rawValue)
+            if result.succeeded {
+                self.pet.showBubble(result.summary, duration: 4.0)
+            } else if let err = result.errorMessage {
+                self.pet.showBubble(err, duration: 4.5)
+            }
+        }
+        pet.onSceneNudgeDismissed = { [weak self] nudge, reason in
+            self?.workspaceOrchestrator.dismissSceneNudge(presetId: nudge.preset.id, reason: reason)
         }
         pet.onToggleDND = { [weak self] in self?.toggleDND() }
         pet.onOpenTagEditor = { [weak self] in self?.promptTaskTag() }
@@ -198,8 +244,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         windowCoord.onCrossScreenSwitch = { [weak self] in
             guard let self else { return }
+            let now = Date().timeIntervalSince1970
             self.stats.crossScreenSwitches += 1
-            if self.config.thrashAlertEnabled && self.thrashDetector.recordCrossScreenSwitch(at: Date().timeIntervalSince1970) {
+            self.flowDetector.recordCrossScreenSwitch(at: now)
+            if self.config.thrashAlertEnabled && self.thrashDetector.recordCrossScreenSwitch(at: now) {
                 self.pet.showBubble("刚刚跨屏切得有点密，深呼吸聚焦当前任务吧")
                 self.logger.log(event: "cross_screen_thrash_alert", taskTag: self.config.currentTaskTag)
             }
@@ -214,10 +262,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowCoord.onDisplayTopologyChanged = { [weak self] in
             self?.pet.reconcileScreenBounds()
         }
+        windowCoord.onNaturalLanguageLayoutRequested = { [weak self] query in
+            guard let self else { return }
+            self.workspaceOrchestrator.executeNaturalLanguageLayout(
+                query: query,
+                config: self.config
+            ) { [weak self] result in
+                guard let self else { return }
+                if result.succeeded {
+                    self.windowCoord.updateQuickSwitcherNLStatus(result.summary, isError: false, autoDismissAfter: 1.0)
+                    self.pet.showBubble(result.summary, duration: 4.0)
+                } else {
+                    self.windowCoord.updateQuickSwitcherNLStatus(
+                        result.errorMessage ?? "未能完成双屏编排",
+                        isError: true,
+                        autoDismissAfter: nil
+                    )
+                }
+            }
+        }
         windowCoord.start()
     }
 
+    private func setupWorkspaceOrchestrator() {
+        workspaceOrchestrator.onTelemetryEvent = { [weak self] eventName, payload in
+            guard let self else { return }
+            self.logger.log(event: eventName, taskTag: self.config.currentTaskTag, payload: payload)
+        }
+        workspaceOrchestrator.onSceneNudgeSuggested = { [weak self] nudge in
+            guard let self else { return }
+            guard self.engine.phase == .working,
+                  !self.lastLiveSignals.isMeetingActive,
+                  !self.overlay.isPresented,
+                  self.pet.model.resumeHandoffCard == nil else {
+                return
+            }
+            self.pet.showSceneNudge(nudge, duration: 16.0)
+        }
+    }
+
+    private func setupBusySignalIntegration() {
+        BusySignalService.shared.configurePostMeetingArchiver(
+            logger: logger,
+            taskTagProvider: { [weak self] in self?.config.currentTaskTag ?? "常规专注" }
+        )
+        BusySignalService.shared.onPostMeetingSummary = { [weak self] summary in
+            guard let self else { return }
+            self.pet.showBubble(summary.toastMessage, duration: 6.5)
+        }
+    }
+
     private func setupBreakOverlay() {
+        handoffService.outcomeTracker.onTelemetry = { [weak self] ev in
+            guard let self else { return }
+            ev.write(to: self.logger, taskTag: self.config.currentTaskTag)
+        }
+        overlay.onOptionalNoteChanged = { [weak self] note in
+            self?.handoffService.updateOptionalUserNote(note)
+        }
         overlay.onEscapeTriggered = { [weak self] in
             guard let self else { return }
             let events = self.engine.escapeBreak()
@@ -346,9 +448,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleTick() {
         let nowDate = Date()
         let nowWall = nowDate.timeIntervalSince1970
+        let todayKey = dayKeyFormatter.string(from: nowDate)
 
-        if engine.resetDailyCyclesIfNeeded(dayKey: dayKeyFormatter.string(from: nowDate)) {
+        if engine.resetDailyCyclesIfNeeded(dayKey: todayKey) {
             todayFullFocusCycles = 0
+            checkedMorningTipDayKey = nil
             if engine.phase != .breaking {
                 resetPhaseStats()
             }
@@ -361,17 +465,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: camera.isSamplingActive)
         lastLiveSignals = live
 
-        // B4: Immediately stop camera hardware <= 1s whenever gate disallows sampling (mic/meeting/battery/lock/sleep/DND/away/break)
+        // B4/v2-F: Immediately stop camera hardware <= 1s whenever gate disallows sampling (mic/meeting/battery/lock/sleep/DND/away/break)
         let preGate = evaluateCameraGate(live: live, isOnACPower: onAC)
         if !preGate.allowed {
             camera.stopImmediately()
         }
 
-        // Accumulate frontmost app duration (app name only, never window titles) during active work
-        if engine.phase == .working || engine.phase == .preBreakWarning {
+        // Log intent-level busy classifier transitions without flooding per-second logs
+        if live.busyIntent != lastLoggedBusyIntent {
+            if live.busyIntent != .idle {
+                logger.logFeature(
+                    .exposed(
+                        feature: .busyIntentClassifier,
+                        trigger: live.busyDecision.reason,
+                        context: "\(live.busyIntent.rawValue):\(PhaseStats.sanitizeAppName(live.frontmostAppName))"
+                    ),
+                    taskTag: config.currentTaskTag
+                )
+            }
+            lastLoggedBusyIntent = live.busyIntent
+        }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontBundle = frontApp?.bundleIdentifier ?? ""
+        let isActiveWorkPhase = (engine.phase == .working || engine.phase == .preBreakWarning)
+
+        // Track post-break 20s natural return to primary work window
+        if handoffService.outcomeTracker.isTracking {
+            _ = handoffService.outcomeTracker.observeFrontmostApp(bundleID: frontBundle, now: nowWall)
+        }
+
+        // Accumulate frontmost app duration + sanitized trail/title samples during active work
+        if isActiveWorkPhase {
             let safeApp = PhaseStats.sanitizeAppName(live.frontmostAppName)
             stats.appSeconds[safeApp, default: 0] += 1
+            recordActiveWorkContextSample(
+                nowWall: nowWall,
+                appName: safeApp,
+                bundleID: frontBundle,
+                frontPID: frontApp?.processIdentifier
+            )
         }
+
+        // Observe flow state (Deep Flow / Steady / Drifting) and feed signals to AutoPomodoroEngine
+        let flowAssessment = flowDetector.observe(
+            now: nowWall,
+            frontmostAppName: live.frontmostAppName,
+            frontmostBundleId: frontBundle,
+            idleSeconds: live.idleSeconds,
+            inFlowGrace: engine.isInFlowGrace,
+            isActiveWork: isActiveWorkPhase && !live.isMeetingActive && !manualDND
+        )
+        engine.updateFlowSignals(from: flowAssessment)
+        handleFlowAssessmentSideEffects(flowAssessment)
 
         let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep
         let snap = PresenceSnapshot(
@@ -381,11 +527,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             audioInputInUse: live.effectiveMicMeeting,
             screenShareActive: live.screenShareActive,
             frontmostMeetingApp: live.frontmostMeetingApp,
-            manualDND: manualDND
+            manualDND: manualDND,
+            isDeepFlow: flowAssessment.isDeepFlow,
+            hasNaturalBreakpoint: flowAssessment.hasNaturalBreakpoint
         )
 
         let events = engine.tick(nowWallTime: nowWall, signals: snap)
         processEngineEvents(events, live: live)
+
+        // Daily first-work-start morning rhythm strategy tip (at most once per calendar day)
+        if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
+            checkedMorningTipDayKey = todayKey
+            deliverMorningRhythmTipIfAvailable(date: nowDate)
+        }
+
+        // Periodic dual-screen scene learning & restrained proactive alignment suggestion
+        if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && !manualDND {
+            _ = workspaceOrchestrator.sampleAndEvaluateSceneIfNeeded(now: nowDate)
+        }
 
         let postGate = evaluateCameraGate(live: live, isOnACPower: onAC)
         if postGate.allowed {
@@ -398,9 +557,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func processEngineEvents(_ events: [AutoPomodoroEvent], live: LiveSystemSignals) {
+        let nowWall = Date().timeIntervalSince1970
         for ev in events {
             switch ev {
             case .enteredPreBreakWarning(let rem):
+                preBreakCachedSnapshot = capturePreBreakContextSnapshot(live: live)
                 logger.log(
                     event: "pre_break_warning",
                     taskTag: config.currentTaskTag,
@@ -409,6 +570,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "work_elapsed_s": "\(Int(round(engine.workElapsed)))"
                     ]
                 )
+            case .enteredFlowGrace(let extraCap):
+                flowDetector.beginGraceAnchor(appName: live.frontmostAppName)
+                preBreakCachedSnapshot = capturePreBreakContextSnapshot(live: live)
+                logger.logFeature(
+                    .exposed(
+                        feature: .flowNaturalBreak,
+                        trigger: "deep_flow_target_reached",
+                        context: "extra_cap_s=\(extraCap);app=\(PhaseStats.sanitizeAppName(live.frontmostAppName))"
+                    ),
+                    taskTag: config.currentTaskTag
+                )
+            case .startedBreakFromFlowGrace(let reason, let graceUsed):
+                lastBreakStartedFromFlowGraceAt = nowWall
+                flowDetector.resetGraceAnchor()
+                logger.logFeature(
+                    .acted(
+                        feature: .flowNaturalBreak,
+                        action: reason.rawValue,
+                        latencySeconds: Double(graceUsed)
+                    ),
+                    taskTag: config.currentTaskTag
+                )
             case .startedBreak(let isLong, let dur):
                 let actualElapsed = Int(round(engine.workElapsed))
                 if DailyFocusStats.isFullFocusCycle(workElapsedSeconds: actualElapsed) {
@@ -416,8 +599,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 stats.focusMinutes = Int(round(Double(actualElapsed) / 60.0))
                 stats.taskTag = config.currentTaskTag
+                let preBreakSnap = capturePreBreakContextSnapshot(live: live)
+                let segmentAppSeconds = stats.appSeconds
+                let segmentTitles = phaseSanitizedTitles
                 camera.stopImmediately()
+                pet.dismissSceneNudge(reason: "dismissed", notify: false)
                 overlay.present(stats: stats, isLongBreak: isLong, remainingText: formatClock(dur), config: config)
+                handoffService.beginBreakSession(
+                    snapshot: preBreakSnap,
+                    config: config,
+                    apiKey: OpenAIAdvisorClient.resolveAPIKey(config: config)
+                )
+                if actualElapsed >= 300 {
+                    runAutoTaskTaggingAsync(
+                        appSeconds: segmentAppSeconds,
+                        sanitizedTitles: segmentTitles,
+                        durationSeconds: actualElapsed,
+                        trigger: "break_started"
+                    )
+                }
                 logger.log(
                     event: "break_started",
                     taskTag: config.currentTaskTag,
@@ -433,9 +633,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             case .breakCompleted(let cycles):
                 overlay.dismiss()
+                let resumeCard = handoffService.finalizeCardForResume()
+                handoffService.clearBreakSession()
+                preBreakCachedSnapshot = nil
+                lastBreakStartedFromFlowGraceAt = nil
+                flowDetector.resetFocusSession()
                 resetPhaseStats()
                 logger.log(event: "break_completed", taskTag: config.currentTaskTag, payload: ["cycles": "\(cycles)"])
-                pet.showBubble("休息结束！开始新一轮 \(config.workMinutes) 分钟专注")
+                if let card = resumeCard {
+                    _ = handoffService.outcomeTracker.beginTracking(
+                        card: card,
+                        trigger: "break_completed",
+                        now: nowWall
+                    )
+                    pet.showResumeHandoff(card, duration: BreakContextHandoffService.defaultAutoFadeSeconds)
+                } else {
+                    pet.showBubble("休息结束！开始新一轮 \(config.workMinutes) 分钟专注")
+                }
             case .pausedForMeeting:
                 stats.meetingPauses += 1
                 var payload: [String: String] = [
@@ -478,7 +692,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .autoResetAfterNaturalBreak(let secs):
                 let prevElapsed = Int(round(engine.lastResetWorkElapsed))
                 let appJson = stats.compactAppSecondsJSON()
+                let segmentAppSeconds = stats.appSeconds
+                let segmentTitles = phaseSanitizedTitles
+                flowDetector.resetFocusSession()
                 resetPhaseStats()
+                if prevElapsed >= 300 {
+                    runAutoTaskTaggingAsync(
+                        appSeconds: segmentAppSeconds,
+                        sanitizedTitles: segmentTitles,
+                        durationSeconds: prevElapsed,
+                        trigger: "natural_break_reset"
+                    )
+                }
                 logger.log(
                     event: "auto_reset_natural_break",
                     taskTag: config.currentTaskTag,
@@ -498,6 +723,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ]
                 )
             case .escapedBreak(let rem):
+                if let graceAt = lastBreakStartedFromFlowGraceAt {
+                    logger.logFeature(
+                        .overridden(
+                            feature: .flowNaturalBreak,
+                            override: "break_escape",
+                            withinSeconds: max(0, nowWall - graceAt)
+                        ),
+                        taskTag: config.currentTaskTag
+                    )
+                    lastBreakStartedFromFlowGraceAt = nil
+                }
+                handoffService.clearBreakSession()
+                handoffService.outcomeTracker.reset()
+                preBreakCachedSnapshot = nil
+                flowDetector.resetFocusSession()
                 resetPhaseStats()
                 logger.log(event: "break_escape", taskTag: config.currentTaskTag, payload: ["remaining_s": "\(rem)"])
             }
@@ -506,6 +746,183 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func resetPhaseStats() {
         stats = PhaseStats(taskTag: config.currentTaskTag, focusMinutes: config.workMinutes)
+        phaseSanitizedTitles.removeAll()
+        recentTrailSamples.removeAll()
+        lastTitleSampleAt = 0
+    }
+
+    private func handleFlowAssessmentSideEffects(_ assessment: FlowAssessment) {
+        if let nudge = assessment.driftNudge {
+            pet.showBubble(nudge.message, duration: 6.5)
+            logger.logFeature(
+                .exposed(
+                    feature: .flowDriftNudge,
+                    trigger: "sustained_drifting",
+                    context: "score=\(assessment.flowScore);switches=\(assessment.appSwitchesInWindow);cooldown_s=\(Int(round(nudge.cooldownSeconds)))"
+                ),
+                taskTag: config.currentTaskTag
+            )
+        }
+        if let feedback = assessment.driftFeedback {
+            switch feedback.outcome {
+            case .acted:
+                logger.logFeature(
+                    .acted(
+                        feature: .flowDriftNudge,
+                        action: "returned_to_single_app",
+                        latencySeconds: feedback.latencySeconds
+                    ),
+                    taskTag: config.currentTaskTag
+                )
+            case .ignored:
+                logger.logFeature(
+                    .ignored(feature: .flowDriftNudge, reason: .timeout),
+                    taskTag: config.currentTaskTag
+                )
+            }
+        }
+    }
+
+    private func recordActiveWorkContextSample(
+        nowWall: TimeInterval,
+        appName: String,
+        bundleID: String,
+        frontPID: pid_t?
+    ) {
+        let selfBundle = Bundle.main.bundleIdentifier ?? "com.freewindow.next"
+        if bundleID.caseInsensitiveCompare(selfBundle) != .orderedSame && !appName.isEmpty {
+            recentTrailSamples.append((ts: nowWall, appName: appName, bundleID: bundleID))
+            let cutoff = nowWall - 300.0
+            if recentTrailSamples.count > 320 {
+                recentTrailSamples.removeAll { $0.ts < cutoff }
+            }
+        }
+
+        if let pid = frontPID,
+           bundleID.caseInsensitiveCompare(selfBundle) != .orderedSame,
+           AccessibilityService.shared.isTrusted,
+           (nowWall - lastTitleSampleAt) >= 10.0 {
+            lastTitleSampleAt = nowWall
+            if let rawTitle = AccessibilityService.shared.focusedWindowTitle(for: pid) {
+                let sanitized = BreakContextSanitizer.sanitizeWindowTitle(rawTitle)
+                if !sanitized.isEmpty && phaseSanitizedTitles.last != sanitized {
+                    phaseSanitizedTitles.append(sanitized)
+                    if phaseSanitizedTitles.count > 24 {
+                        phaseSanitizedTitles.removeFirst(phaseSanitizedTitles.count - 24)
+                    }
+                }
+            }
+        }
+    }
+
+    private func buildRecentAppTrail(nowWall: TimeInterval) -> [AppTrailEntry] {
+        let cutoff = nowWall - 300.0
+        var counts: [String: (appName: String, bundleID: String, seconds: Int)] = [:]
+        for sample in recentTrailSamples where sample.ts >= cutoff {
+            let key = sample.bundleID.isEmpty ? sample.appName : sample.bundleID
+            if var cur = counts[key] {
+                cur.seconds += 1
+                counts[key] = cur
+            } else {
+                counts[key] = (sample.appName, sample.bundleID, 1)
+            }
+        }
+        return counts.values
+            .sorted { $0.seconds > $1.seconds }
+            .prefix(5)
+            .map { AppTrailEntry(appName: $0.appName, bundleID: $0.bundleID, durationSeconds: $0.seconds) }
+    }
+
+    private func capturePreBreakContextSnapshot(live: LiveSystemSignals) -> PreBreakContextSnapshot {
+        let nowDate = Date()
+        let nowWall = nowDate.timeIntervalSince1970
+        let selfBundle = Bundle.main.bundleIdentifier ?? "com.freewindow.next"
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontBundle = frontApp?.bundleIdentifier ?? ""
+        let frontName = frontApp?.localizedName ?? live.frontmostAppName
+
+        if frontBundle.caseInsensitiveCompare(selfBundle) == .orderedSame, let cached = preBreakCachedSnapshot {
+            return cached
+        }
+
+        let focusedTitle: String? = (frontApp != nil && AccessibilityService.shared.isTrusted)
+            ? AccessibilityService.shared.focusedWindowTitle(for: frontApp!.processIdentifier)
+            : phaseSanitizedTitles.last
+
+        return PreBreakContextSnapshot(
+            primaryAppName: frontName,
+            primaryBundleID: frontBundle,
+            windowTitle: focusedTitle,
+            recentAppTrail: buildRecentAppTrail(nowWall: nowWall),
+            taskTag: config.currentTaskTag,
+            optionalUserNote: overlay.currentOptionalNote,
+            capturedAt: nowDate
+        )
+    }
+
+    private func runAutoTaskTaggingAsync(
+        appSeconds: [String: Int],
+        sanitizedTitles: [String],
+        durationSeconds: Int,
+        trigger: String
+    ) {
+        let snapshot = TaskSegmentSnapshot.fromRawWindowTitles(
+            appSeconds: appSeconds,
+            rawWindowTitles: sanitizedTitles,
+            durationSeconds: durationSeconds,
+            fallbackTaskTag: config.currentTaskTag
+        )
+        let apiKey = OpenAIAdvisorClient.resolveAPIKey(config: config)
+        let cfgCopy = config
+        AutoTaskTagger.tagSegment(
+            snapshot: snapshot,
+            config: cfgCopy,
+            apiKey: apiKey
+        ) { [weak self] result in
+            guard let self else { return }
+            self.logger.log(
+                event: "auto_task_tagged",
+                taskTag: result.tag,
+                payload: result.logPayload(for: snapshot)
+            )
+            self.logger.logFeature(
+                .exposed(
+                    feature: .autoTaskTagger,
+                    trigger: trigger,
+                    context: "source=\(result.source);tag=\(result.tag);used_ai=\(result.usedAI)"
+                ),
+                taskTag: result.tag
+            )
+
+            let currentTag = self.config.currentTaskTag
+            let shouldAutoAdopt = (currentTag == "常规专注") || (self.lastAutoTagInfo?.tag == currentTag)
+            if shouldAutoAdopt && !result.tag.isEmpty && result.tag != currentTag {
+                if let updated = try? AppConfigStore.update({ $0.currentTaskTag = result.tag }) {
+                    self.config = updated
+                } else {
+                    self.config.currentTaskTag = result.tag
+                }
+                self.stats.taskTag = result.tag
+                self.pet.model.taskTag = result.tag
+                self.menuBar.currentTag = result.tag
+                self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
+            } else if result.tag == currentTag {
+                self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
+            }
+        }
+    }
+
+    private func deliverMorningRhythmTipIfAvailable(date: Date) {
+        guard let delivery = rhythmMemoryStore.morningTipForToday(date: date, markShown: true) else {
+            return
+        }
+        pet.showBubble("今日节律：\(delivery.tip)", duration: 9.0)
+        logger.log(
+            event: delivery.telemetryEvent,
+            taskTag: config.currentTaskTag,
+            payload: delivery.telemetryPayload,
+            now: date
+        )
     }
 
     private func refreshUI(meetingActive: Bool, nowWall: TimeInterval) {
@@ -515,7 +932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if engine.phase == .breaking {
                 return max(1.0, engine.isCurrentBreakLong ? engine.settings.longBreakSeconds : engine.settings.shortBreakSeconds)
             }
-            return max(1.0, engine.currentWorkTarget)
+            return max(1.0, engine.activeWorkTarget)
         }()
         let frac = max(0.0, min(1.0, Double(engine.displayRemainingSeconds) / totalSecs))
         if abs(pet.model.remainingFraction - frac) > 0.0005 {
@@ -546,11 +963,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if nowWall < postureAlertUntil {
                 nextMood = .postureAlert
                 nextLabel = "注意坐姿"
+            } else if engine.isInFlowGrace {
+                nextMood = .focused
+                nextLabel = "心流宽限"
             } else {
                 nextMood = .focused
                 nextLabel = "专注中"
             }
-            nextMenuTitle = "🍅 \(clock)"
+            nextMenuTitle = engine.isInFlowGrace ? "✨ \(clock)" : "🍅 \(clock)"
         case .preBreakWarning:
             nextMood = .warning15s
             nextLabel = "即将休息"
@@ -603,6 +1023,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             let newTag = PhaseStats.sanitizeTaskTag(field.stringValue)
+            let nowWall = Date().timeIntervalSince1970
+            if let autoInfo = lastAutoTagInfo,
+               autoInfo.tag != newTag,
+               (nowWall - autoInfo.taggedAt) <= 600.0 {
+                logger.logFeature(
+                    .overridden(
+                        feature: .autoTaskTagger,
+                        override: "manual_retag",
+                        withinSeconds: max(0, nowWall - autoInfo.taggedAt)
+                    ),
+                    taskTag: newTag
+                )
+                lastAutoTagInfo = nil
+            }
             if let updated = try? AppConfigStore.update({ $0.currentTaskTag = newTag }) {
                 config = updated
             } else {

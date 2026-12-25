@@ -17,6 +17,9 @@ public struct PresenceSnapshot: Equatable {
     public var screenShareActive: Bool
     public var frontmostMeetingApp: Bool
     public var manualDND: Bool
+    /// Optional per-tick flow override. When nil, AutoPomodoroEngine uses values set via `updateFlowSignals(...)`.
+    public var isDeepFlow: Bool?
+    public var hasNaturalBreakpoint: Bool?
 
     public init(
         idleSeconds: TimeInterval = 0,
@@ -25,7 +28,9 @@ public struct PresenceSnapshot: Equatable {
         audioInputInUse: Bool = false,
         screenShareActive: Bool = false,
         frontmostMeetingApp: Bool = false,
-        manualDND: Bool = false
+        manualDND: Bool = false,
+        isDeepFlow: Bool? = nil,
+        hasNaturalBreakpoint: Bool? = nil
     ) {
         self.idleSeconds = idleSeconds
         self.cameraEnabled = cameraEnabled
@@ -34,6 +39,8 @@ public struct PresenceSnapshot: Equatable {
         self.screenShareActive = screenShareActive
         self.frontmostMeetingApp = frontmostMeetingApp
         self.manualDND = manualDND
+        self.isDeepFlow = isDeepFlow
+        self.hasNaturalBreakpoint = hasNaturalBreakpoint
     }
 
     /// Meeting detection strictly uses live active signals (NEVER background process presence).
@@ -49,6 +56,13 @@ public struct PresenceSnapshot: Equatable {
     }
 }
 
+public enum FlowBreakTriggerReason: String, Codable, Equatable {
+    case scheduled = "scheduled"
+    case naturalBreakpoint = "natural_breakpoint"
+    case flowGraceHardCap = "flow_grace_hard_cap"
+    case manual = "manual"
+}
+
 public struct AutoPomodoroSettings: Codable, Equatable {
     public var workSeconds: TimeInterval
     public var shortBreakSeconds: TimeInterval
@@ -58,6 +72,8 @@ public struct AutoPomodoroSettings: Codable, Equatable {
     public var snoozeSeconds: TimeInterval
     public var idlePauseThresholdSeconds: TimeInterval
     public var naturalBreakResetSeconds: TimeInterval
+    public var enableFlowNaturalBreak: Bool
+    public var maxFlowGraceSeconds: TimeInterval
 
     public init(
         workSeconds: TimeInterval = 45 * 60,
@@ -67,7 +83,9 @@ public struct AutoPomodoroSettings: Codable, Equatable {
         preBreakWarningSeconds: TimeInterval = 15,
         snoozeSeconds: TimeInterval = 15 * 60,
         idlePauseThresholdSeconds: TimeInterval = 60,
-        naturalBreakResetSeconds: TimeInterval = 5 * 60
+        naturalBreakResetSeconds: TimeInterval = 5 * 60,
+        enableFlowNaturalBreak: Bool = true,
+        maxFlowGraceSeconds: TimeInterval = 600
     ) {
         self.workSeconds = workSeconds
         self.shortBreakSeconds = shortBreakSeconds
@@ -77,12 +95,44 @@ public struct AutoPomodoroSettings: Codable, Equatable {
         self.snoozeSeconds = snoozeSeconds
         self.idlePauseThresholdSeconds = idlePauseThresholdSeconds
         self.naturalBreakResetSeconds = naturalBreakResetSeconds
+        self.enableFlowNaturalBreak = enableFlowNaturalBreak
+        self.maxFlowGraceSeconds = max(0, maxFlowGraceSeconds)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case workSeconds
+        case shortBreakSeconds
+        case longBreakSeconds
+        case cyclesBeforeLongBreak
+        case preBreakWarningSeconds
+        case snoozeSeconds
+        case idlePauseThresholdSeconds
+        case naturalBreakResetSeconds
+        case enableFlowNaturalBreak
+        case maxFlowGraceSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AutoPomodoroSettings()
+        self.workSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .workSeconds) ?? defaults.workSeconds
+        self.shortBreakSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .shortBreakSeconds) ?? defaults.shortBreakSeconds
+        self.longBreakSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .longBreakSeconds) ?? defaults.longBreakSeconds
+        self.cyclesBeforeLongBreak = max(1, try c.decodeIfPresent(Int.self, forKey: .cyclesBeforeLongBreak) ?? defaults.cyclesBeforeLongBreak)
+        self.preBreakWarningSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .preBreakWarningSeconds) ?? defaults.preBreakWarningSeconds
+        self.snoozeSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .snoozeSeconds) ?? defaults.snoozeSeconds
+        self.idlePauseThresholdSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .idlePauseThresholdSeconds) ?? defaults.idlePauseThresholdSeconds
+        self.naturalBreakResetSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .naturalBreakResetSeconds) ?? defaults.naturalBreakResetSeconds
+        self.enableFlowNaturalBreak = try c.decodeIfPresent(Bool.self, forKey: .enableFlowNaturalBreak) ?? defaults.enableFlowNaturalBreak
+        self.maxFlowGraceSeconds = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .maxFlowGraceSeconds) ?? defaults.maxFlowGraceSeconds)
     }
 }
 
 public enum AutoPomodoroEvent: Equatable {
     case enteredPreBreakWarning(remainingSeconds: Int)
+    case enteredFlowGrace(extraCapSeconds: Int)
     case startedBreak(isLongBreak: Bool, durationSeconds: Int)
+    case startedBreakFromFlowGrace(reason: FlowBreakTriggerReason, graceUsedSeconds: Int)
     case breakCompleted(completedCycles: Int)
     case pausedForMeeting
     case pausedAway
@@ -104,11 +154,32 @@ public final class AutoPomodoroEngine {
     public private(set) var pausedDuration: TimeInterval = 0
     public private(set) var lastTickWallTime: TimeInterval?
     public private(set) var lastResetWorkElapsed: TimeInterval = 0
+    public private(set) var isInFlowGrace: Bool = false
+    public private(set) var flowGraceHardCapTarget: TimeInterval = 0
+    public private(set) var lastBreakReason: FlowBreakTriggerReason = .scheduled
+    public private(set) var lastFlowGraceUsedSeconds: TimeInterval = 0
+    private var flowGraceConsumedInCycle: Bool = false
+    private var storedIsDeepFlow: Bool = false
+    private var storedHasNaturalBreakpoint: Bool = false
     private var currentDayKey: String?
 
     public init(settings: AutoPomodoroSettings = AutoPomodoroSettings()) {
         self.settings = settings
         self.currentWorkTarget = settings.workSeconds
+    }
+
+    /// Update persistent flow signals used when `PresenceSnapshot` leaves `isDeepFlow` / `hasNaturalBreakpoint` nil.
+    public func updateFlowSignals(isDeepFlow: Bool, hasNaturalBreakpoint: Bool) {
+        self.storedIsDeepFlow = isDeepFlow
+        self.storedHasNaturalBreakpoint = hasNaturalBreakpoint
+    }
+
+    /// Convenience wiring helper to feed a `FlowAssessment` directly into the pomodoro engine.
+    public func updateFlowSignals(from assessment: FlowAssessment) {
+        updateFlowSignals(
+            isDeepFlow: assessment.isDeepFlow,
+            hasNaturalBreakpoint: assessment.hasNaturalBreakpoint
+        )
     }
 
     /// Update pomodoro settings live and synchronize currentWorkTarget for active/paused non-breaking cycles.
@@ -122,6 +193,15 @@ public final class AutoPomodoroEngine {
             // Preserve remaining snooze extension relative to updated work duration if already snoozed
             let extra = max(0, currentWorkTarget - oldWorkSeconds)
             currentWorkTarget = newSettings.workSeconds + extra
+        }
+        if isInFlowGrace {
+            if !newSettings.enableFlowNaturalBreak || newSettings.maxFlowGraceSeconds <= 0 {
+                isInFlowGrace = false
+                flowGraceHardCapTarget = 0
+            } else {
+                flowGraceHardCapTarget = currentWorkTarget + newSettings.maxFlowGraceSeconds
+            }
+            return
         }
         // Avoid abrupt break without 15s warning if user shortened workMinutes below current elapsed
         let safeCeiling = max(0, currentWorkTarget - newSettings.preBreakWarningSeconds - 1)
@@ -143,8 +223,20 @@ public final class AutoPomodoroEngine {
         return true
     }
 
+    public var flowGraceElapsed: TimeInterval {
+        isInFlowGrace ? max(0, workElapsed - currentWorkTarget) : 0
+    }
+
+    public var flowGraceRemaining: TimeInterval {
+        isInFlowGrace ? max(0, flowGraceHardCapTarget - workElapsed) : 0
+    }
+
+    public var activeWorkTarget: TimeInterval {
+        isInFlowGrace ? flowGraceHardCapTarget : currentWorkTarget
+    }
+
     public var workRemaining: TimeInterval {
-        max(0, currentWorkTarget - workElapsed)
+        max(0, activeWorkTarget - workElapsed)
     }
 
     public var displayRemainingSeconds: Int {
@@ -185,6 +277,7 @@ public final class AutoPomodoroEngine {
                 workElapsed = 0
                 currentWorkTarget = settings.workSeconds
                 pausedDuration = 0
+                resetFlowGraceState(resetCycleFlag: true)
                 if hadWork {
                     events.append(.autoResetAfterNaturalBreak(pausedSeconds: Int(dt)))
                 }
@@ -269,6 +362,7 @@ public final class AutoPomodoroEngine {
                 workElapsed = 0
                 currentWorkTarget = settings.workSeconds
                 pausedDuration = 0
+                resetFlowGraceState(resetCycleFlag: true)
                 events.append(.autoResetAfterNaturalBreak(pausedSeconds: totalPaused))
             }
             return events
@@ -282,6 +376,7 @@ public final class AutoPomodoroEngine {
                 lastResetWorkElapsed = workElapsed
                 workElapsed = 0
                 currentWorkTarget = settings.workSeconds
+                resetFlowGraceState(resetCycleFlag: true)
                 events.append(.autoResetAfterNaturalBreak(pausedSeconds: totalPaused))
             }
             pausedDuration = 0
@@ -290,12 +385,56 @@ public final class AutoPomodoroEngine {
         }
 
         workElapsed += dt
-        let rem = workRemaining
+
+        let effectiveIsDeepFlow = signals.isDeepFlow ?? storedIsDeepFlow
+        let effectiveHasNaturalBreakpoint = signals.hasNaturalBreakpoint ?? storedHasNaturalBreakpoint
+
+        if isInFlowGrace {
+            if effectiveHasNaturalBreakpoint {
+                startBreakFromFlowGrace(reason: .naturalBreakpoint, events: &events)
+            } else if workElapsed >= flowGraceHardCapTarget {
+                startBreakFromFlowGrace(reason: .flowGraceHardCap, events: &events)
+            } else {
+                let capRemaining = max(0, flowGraceHardCapTarget - workElapsed)
+                if capRemaining <= settings.preBreakWarningSeconds {
+                    if phase != .preBreakWarning {
+                        phase = .preBreakWarning
+                        events.append(.enteredPreBreakWarning(remainingSeconds: Int(ceil(capRemaining))))
+                    }
+                } else if phase != .working {
+                    phase = .working
+                }
+            }
+            return events
+        }
+
+        let rem = max(0, currentWorkTarget - workElapsed)
+        let canEnterFlowGrace =
+            settings.enableFlowNaturalBreak
+            && settings.maxFlowGraceSeconds > 0
+            && !flowGraceConsumedInCycle
+            && effectiveIsDeepFlow
 
         if rem <= 0 {
-            startBreak(events: &events)
+            if canEnterFlowGrace && !effectiveHasNaturalBreakpoint {
+                isInFlowGrace = true
+                flowGraceConsumedInCycle = true
+                flowGraceHardCapTarget = currentWorkTarget + settings.maxFlowGraceSeconds
+                phase = .working
+                events.append(.enteredFlowGrace(extraCapSeconds: Int(round(settings.maxFlowGraceSeconds))))
+                if workElapsed >= flowGraceHardCapTarget {
+                    startBreakFromFlowGrace(reason: .flowGraceHardCap, events: &events)
+                }
+            } else {
+                startBreak(reason: .scheduled, graceUsed: 0, events: &events)
+            }
         } else if rem <= settings.preBreakWarningSeconds {
-            if phase != .preBreakWarning {
+            if canEnterFlowGrace {
+                // Suppress premature 15s popup when user is in deep flow and eligible for natural-breakpoint grace
+                if phase != .working {
+                    phase = .working
+                }
+            } else if phase != .preBreakWarning {
                 phase = .preBreakWarning
                 events.append(.enteredPreBreakWarning(remainingSeconds: Int(ceil(rem))))
             }
@@ -310,6 +449,7 @@ public final class AutoPomodoroEngine {
     @discardableResult
     public func snooze15Minutes() -> [AutoPomodoroEvent] {
         guard phase == .preBreakWarning || phase == .working else { return [] }
+        resetFlowGraceState(resetCycleFlag: false)
         currentWorkTarget = workElapsed + settings.snoozeSeconds
         phase = .working
         return [.snoozedFromWarning(addedSeconds: Int(settings.snoozeSeconds))]
@@ -324,6 +464,7 @@ public final class AutoPomodoroEngine {
         workElapsed = 0
         currentWorkTarget = settings.workSeconds
         pausedDuration = 0
+        resetFlowGraceState(resetCycleFlag: true)
         phase = .working
         return [.escapedBreak(remainingSeconds: rem)]
     }
@@ -332,17 +473,29 @@ public final class AutoPomodoroEngine {
     @discardableResult
     public func forceStartBreakNow() -> [AutoPomodoroEvent] {
         var events: [AutoPomodoroEvent] = []
-        startBreak(events: &events)
+        resetFlowGraceState(resetCycleFlag: true)
+        startBreak(reason: .manual, graceUsed: 0, events: &events)
         return events
     }
 
-    private func startBreak(events: inout [AutoPomodoroEvent]) {
+    private func startBreakFromFlowGrace(reason: FlowBreakTriggerReason, events: inout [AutoPomodoroEvent]) {
+        let graceUsed = max(0, workElapsed - currentWorkTarget)
+        resetFlowGraceState(resetCycleFlag: true)
+        startBreak(reason: reason, graceUsed: graceUsed, events: &events)
+    }
+
+    private func startBreak(reason: FlowBreakTriggerReason, graceUsed: TimeInterval, events: inout [AutoPomodoroEvent]) {
         let nextCycle = completedCycles + 1
         let isLong = (nextCycle % settings.cyclesBeforeLongBreak == 0)
         isCurrentBreakLong = isLong
         breakRemaining = isLong ? settings.longBreakSeconds : settings.shortBreakSeconds
+        lastBreakReason = reason
+        lastFlowGraceUsedSeconds = graceUsed
         phase = .breaking
         events.append(.startedBreak(isLongBreak: isLong, durationSeconds: Int(breakRemaining)))
+        if reason == .naturalBreakpoint || reason == .flowGraceHardCap {
+            events.append(.startedBreakFromFlowGrace(reason: reason, graceUsedSeconds: Int(round(graceUsed))))
+        }
     }
 
     private func finishBreak(events: inout [AutoPomodoroEvent]) {
@@ -351,8 +504,17 @@ public final class AutoPomodoroEngine {
         workElapsed = 0
         currentWorkTarget = settings.workSeconds
         pausedDuration = 0
+        resetFlowGraceState(resetCycleFlag: true)
         phase = .working
         events.append(.breakCompleted(completedCycles: completedCycles))
+    }
+
+    private func resetFlowGraceState(resetCycleFlag: Bool) {
+        isInFlowGrace = false
+        flowGraceHardCapTarget = 0
+        if resetCycleFlag {
+            flowGraceConsumedInCycle = false
+        }
     }
 }
 

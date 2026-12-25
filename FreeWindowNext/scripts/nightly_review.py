@@ -20,11 +20,19 @@ import time
 import urllib.error
 import urllib.request
 
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import rhythm_memory  # noqa: E402
+
 BASE_DIR = pathlib.Path.home() / ".freewindow"
 LOGS_DIR = BASE_DIR / "logs"
 REPORTS_DIR = BASE_DIR / "reports"
 CONFIG_FILE = BASE_DIR / "next-config.json"
 STATE_FILE = REPORTS_DIR / ".processed_dates.json"
+RHYTHM_MEMORY_FILE = BASE_DIR / "rhythm-memory.json"
+RHYTHM_MEMORY_MD_FILE = BASE_DIR / "rhythm-memory.md"
 
 WINDOW_ACTION_EVENTS = {
     "focus_other_display",
@@ -106,6 +114,29 @@ def load_config(config_file: pathlib.Path = CONFIG_FILE) -> dict:
         return json.loads(config_file.read_text(encoding="utf-8"))
     except Exception:
         return {}
+
+
+def load_rhythm_memory_context(memory_file: pathlib.Path = RHYTHM_MEMORY_FILE) -> dict:
+    """Loads compact multi-day trend context from ~/.freewindow/rhythm-memory.json if available."""
+    if not memory_file.exists():
+        return None
+    try:
+        data = json.loads(memory_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {
+        "generated_at": data.get("generated_at", ""),
+        "window_days": data.get("window_days", 14),
+        "days_analyzed": data.get("days_analyzed", 0),
+        "best_focus_hours": data.get("best_focus_hours") or [],
+        "target_high_interrupt_hours": data.get("target_high_interrupt_hours") or [],
+        "posture_risk_hours": data.get("posture_risk_hours") or [],
+        "top_interrupt_sources": (data.get("top_interrupt_sources") or [])[:3],
+        "project_time_bill": (data.get("project_time_bill") or [])[:5],
+        "morning_tip": data.get("morning_tip") or "",
+    }
 
 
 def parse_jsonl(log_path: pathlib.Path) -> list:
@@ -271,6 +302,9 @@ def summarize_records(day_str: str, records: list) -> dict:
     if not suggestions:
         suggestions.append("当日运行平稳，窗口切换与自动番茄钟节奏健康，继续保持。")
 
+    day_task_entries, day_auto_tag_stats = rhythm_memory.compute_day_task_segments(records)
+    task_time_bill = rhythm_memory.aggregate_task_time_bill(day_task_entries, limit=10)
+
     return {
         "date": day_str,
         "total_events": len(records),
@@ -283,6 +317,8 @@ def summarize_records(day_str: str, records: list) -> dict:
         "event_counts": dict(event_counts),
         "meeting_reasons": dict(meeting_reasons),
         "top_task_tags": task_tags.most_common(5),
+        "task_time_bill": task_time_bill,
+        "auto_tag_stats": day_auto_tag_stats,
         "top_window_apps": apps_targeted.most_common(5),
         "top_app_minutes": top_app_minutes,
         "local_suggestions": suggestions,
@@ -328,7 +364,12 @@ def requires_no_think_reasoning_effort(model: str) -> bool:
     return any(seg.startswith(("hy4", "hunyuan")) for seg in normalized.split("#") if seg)
 
 
-def build_openai_review_payload(summary: dict, model: str) -> dict:
+def build_openai_review_payload(summary: dict, model: str, rhythm_context: dict = None) -> dict:
+    user_data = dict(summary)
+    ctx = rhythm_context if rhythm_context is not None else summary.get("rhythm_memory_context")
+    if ctx:
+        user_data["rhythm_memory_context"] = ctx
+
     payload = {
         "model": model,
         "temperature": 0.3,
@@ -337,12 +378,13 @@ def build_openai_review_payload(summary: dict, model: str) -> dict:
             {
                 "role": "system",
                 "content": (
-                    "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON（含今日完整 45 分钟专注次数 completed_full_focus_cycles 等），输出完整、深入、具体可执行的中文晚间复盘："
-                    "先简明概括当日专注节奏、完整 45 分钟专注次数与关键异常（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
+                    "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON（含今日完整 45 分钟专注次数 completed_full_focus_cycles、"
+                    "按自动任务标签拆解的时间账单 task_time_bill，以及可选的跨天个人节律趋势 rhythm_memory_context），输出完整、深入、具体可执行的中文晚间复盘："
+                    "先简明概括当日专注节奏、完整 45 分钟专注次数、核心任务时间投入与跨天趋势对比（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
                     "（供用户确认后再执行，绝不自动改动代码）。结构清晰、直击重点、自然收尾，避免空泛套话。"
                 ),
             },
-            {"role": "user", "content": json.dumps(summary, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
         ],
     }
     if requires_no_think_reasoning_effort(model):
@@ -350,7 +392,7 @@ def build_openai_review_payload(summary: dict, model: str) -> dict:
     return payload
 
 
-def optional_openai_review(summary: dict, cfg: dict) -> tuple:
+def optional_openai_review(summary: dict, cfg: dict, rhythm_context: dict = None) -> tuple:
     model = (cfg.get("openAIModel") or "gpt-4o-mini").strip() or "gpt-4o-mini"
     started = time.monotonic()
     api_key = resolve_api_key(cfg)
@@ -364,7 +406,7 @@ def optional_openai_review(summary: dict, cfg: dict) -> tuple:
         }
 
     base = (cfg.get("openAIBaseURL") or "https://api.openai.com/v1").rstrip("/")
-    payload = build_openai_review_payload(summary, model)
+    payload = build_openai_review_payload(summary, model, rhythm_context=rhythm_context)
     req = urllib.request.Request(
         f"{base}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -480,11 +522,12 @@ def target_dates_to_process(
     return candidates
 
 
-def render_markdown(summary: dict, ai_text: str = None) -> str:
+def render_markdown(summary: dict, ai_text: str = None, rhythm_context: dict = None) -> str:
     ax_label = "已授权" if summary["ax_trusted"] is True else ("未授权 ⚠️" if summary["ax_trusted"] is False else "未知")
     app_stay_str = ", ".join(f"{name}({mins}m)" for name, mins in summary.get("top_app_minutes", [])) or "无"
     win_apps_str = ", ".join(f"{k}({v})" for k, v in summary.get("top_window_apps", [])) or "无"
     tags_str = ", ".join(f"{k}({v})" for k, v in summary.get("top_task_tags", [])) or "无"
+    ctx = rhythm_context if rhythm_context is not None else summary.get("rhythm_memory_context")
 
     md_lines = [
         f"# FreeWindowNext 日报与优化建议（{summary['date']}）",
@@ -499,12 +542,65 @@ def render_markdown(summary: dict, ai_text: str = None) -> str:
     ]
     if summary.get("meeting_reasons"):
         md_lines.append(f"- **开会暂停触发源**：`{json.dumps(summary['meeting_reasons'], ensure_ascii=False)}`")
+
+    md_lines.extend(["", "## 按自动任务标签拆解的时间账单"])
+    bill = summary.get("task_time_bill") or []
+    if bill:
+        md_lines.append("| 任务标签 | 专注时长（分钟） | 专注段数 | 占比 |")
+        md_lines.append("|---|---:|---:|---:|")
+        for row in bill:
+            md_lines.append(f"| {row['tag']} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |")
+    else:
+        md_lines.append("- 当日暂无可归类专注时长记录。")
+
+    if ctx:
+        md_lines.extend([
+            "",
+            f"## 跨天个人节律趋势参考（近 {ctx.get('window_days', 14)} 天 / {ctx.get('days_analyzed', 0)} 天有效日志）",
+            f"- **最佳深度专注时段**：{rhythm_memory.format_hour_list(ctx.get('best_focus_hours') or [])}",
+            f"- **高频打断时段**：{rhythm_memory.format_hour_list(ctx.get('target_high_interrupt_hours') or [])}",
+            f"- **易低头 / 久坐时段**：{rhythm_memory.format_hour_list(ctx.get('posture_risk_hours') or [])}",
+        ])
+        if ctx.get("morning_tip"):
+            md_lines.append(f"- **当前滚动早间策略**：{ctx['morning_tip']}")
+
     md_lines.extend(["", "## 待次日用户确认的优化建议（未自动改代码）"])
     for s in summary["local_suggestions"]:
         md_lines.append(f"- {s}")
     if ai_text:
         md_lines.extend(["", "## AI 补充建议", ai_text])
     return "\n".join(md_lines) + "\n"
+
+
+def refresh_rolling_rhythm_memory(
+    cfg: dict,
+    logs_dir: pathlib.Path = LOGS_DIR,
+    output_json: pathlib.Path = RHYTHM_MEMORY_FILE,
+    output_md: pathlib.Path = RHYTHM_MEMORY_MD_FILE,
+    end_date: datetime.date = None,
+    days: int = 14,
+) -> dict:
+    try:
+        res = rhythm_memory.refresh_rhythm_memory(
+            days=days,
+            end_date=end_date,
+            logs_dir=logs_dir,
+            output_json=output_json,
+            output_md=output_md,
+            dry_run=False,
+            cfg=cfg,
+        )
+        mem = res.get("memory") or {}
+        return {
+            "status": "ok",
+            "days_analyzed": mem.get("days_analyzed", 0),
+            "used_ai": bool(mem.get("used_ai")),
+            "morning_tip": mem.get("morning_tip", ""),
+            "output_json": str(output_json),
+            "output_md": str(output_md),
+        }
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
 
 
 def main(argv=None) -> int:
@@ -521,6 +617,7 @@ def main(argv=None) -> int:
 
     state_meta = load_state(STATE_FILE)
     cfg = load_config(CONFIG_FILE)
+    rhythm_context = load_rhythm_memory_context(RHYTHM_MEMORY_FILE)
     now_dt = datetime.datetime.now().astimezone()
     today = now_dt.date()
 
@@ -547,13 +644,15 @@ def main(argv=None) -> int:
 
         records = parse_jsonl(log_path)
         summary = summarize_records(ds, records)
-        ai_text, ai_meta = optional_openai_review(summary, cfg)
+        if rhythm_context:
+            summary["rhythm_memory_context"] = rhythm_context
+        ai_text, ai_meta = optional_openai_review(summary, cfg, rhythm_context=rhythm_context)
         summary["ai_review_used"] = bool(ai_meta.get("used_ai"))
         summary["ai_review_meta"] = ai_meta
         if ai_text:
             summary["ai_suggestions"] = ai_text
 
-        md_content = render_markdown(summary, ai_text=ai_text)
+        md_content = render_markdown(summary, ai_text=ai_text, rhythm_context=rhythm_context)
         md_path = REPORTS_DIR / f"{ds}.md"
         json_path = REPORTS_DIR / f"{ds}.json"
 
@@ -598,7 +697,22 @@ def main(argv=None) -> int:
     if state_changed and not args.dry_run:
         save_state(state_meta, STATE_FILE)
 
-    print(json.dumps({"status": "ok", "dry_run": args.dry_run, "generated": results}, ensure_ascii=False))
+    rhythm_refresh = None
+    if not args.dry_run and results:
+        rhythm_refresh = refresh_rolling_rhythm_memory(
+            cfg=cfg,
+            logs_dir=LOGS_DIR,
+            output_json=RHYTHM_MEMORY_FILE,
+            output_md=RHYTHM_MEMORY_MD_FILE,
+            end_date=today,
+        )
+
+    print(json.dumps({
+        "status": "ok",
+        "dry_run": args.dry_run,
+        "generated": results,
+        "rhythm_memory_refresh": rhythm_refresh,
+    }, ensure_ascii=False))
     return 0
 
 

@@ -163,6 +163,120 @@ class NightlyReviewTests(unittest.TestCase):
         self.assertEqual(captured["body"]["max_tokens"], nr.OPENAI_REVIEW_MAX_TOKENS)
         self.assertEqual(captured["body"]["reasoning_effort"], "no_think")
 
+    def test_task_time_bill_and_rhythm_context_in_prompt_and_markdown(self):
+        records = [
+            {
+                "ts": "2026-12-25T10:45:00+08:00",
+                "event": "break_started",
+                "task_tag": "常规专注",
+                "payload": {"work_elapsed_s": "2700", "app_seconds": json.dumps({"Cursor": 2400})},
+            },
+            {
+                "ts": "2026-12-25T10:45:02+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "摄像头功耗优化",
+                "payload": {"tag": "摄像头功耗优化", "duration_s": "2700", "source": "ai"},
+            },
+            {
+                "ts": "2026-12-25T15:30:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "文档评审",
+                "payload": {"tag": "文档评审", "duration_s": "1800", "source": "heuristic"},
+            },
+            {
+                "ts": "2026-12-25T15:30:05+08:00",
+                "event": "auto_reset_natural_break",
+                "task_tag": "常规专注",
+                "payload": {"work_elapsed_s": "1800"},
+            },
+        ]
+        summary = nr.summarize_records("2026-12-25", records)
+        self.assertEqual(len(summary["task_time_bill"]), 2)
+        self.assertEqual(summary["task_time_bill"][0]["tag"], "摄像头功耗优化")
+        self.assertEqual(summary["task_time_bill"][0]["minutes"], 45.0)
+        self.assertEqual(summary["task_time_bill"][1]["tag"], "文档评审")
+
+        with tempfile.TemporaryDirectory() as td:
+            mem_file = pathlib.Path(td) / "rhythm-memory.json"
+            mem_file.write_text(json.dumps({
+                "generated_at": "2026-12-24T21:35:00+08:00",
+                "window_days": 14,
+                "days_analyzed": 7,
+                "best_focus_hours": [9, 10],
+                "target_high_interrupt_hours": [14, 15],
+                "posture_risk_hours": [17],
+                "top_interrupt_sources": [{"source": "会议/占麦(mic_sustained)", "count": 4, "peak_hours": [14]}],
+                "project_time_bill": [{"tag": "摄像头功耗优化", "minutes": 180.0, "sessions": 4, "share_pct": 60.0}],
+                "morning_tip": "上午9-11点留给深度开发，14-16点静音IM减少切屏。",
+            }, ensure_ascii=False), encoding="utf-8")
+
+            ctx = nr.load_rhythm_memory_context(mem_file)
+            self.assertIsNotNone(ctx)
+            self.assertEqual(ctx["best_focus_hours"], [9, 10])
+
+            payload = nr.build_openai_review_payload(summary, "hy4", rhythm_context=ctx)
+            self.assertEqual(payload["max_tokens"], 65536)
+            self.assertEqual(nr.OPENAI_REVIEW_TIMEOUT_SECONDS, 45)
+            user_json = json.loads(payload["messages"][1]["content"])
+            self.assertIn("rhythm_memory_context", user_json)
+            self.assertEqual(user_json["rhythm_memory_context"]["target_high_interrupt_hours"], [14, 15])
+            self.assertIn("task_time_bill", user_json)
+
+            md = nr.render_markdown(summary, rhythm_context=ctx)
+            self.assertIn("## 按自动任务标签拆解的时间账单", md)
+            self.assertIn("| 摄像头功耗优化 | 45.0 | 1 | 60.0% |", md)
+            self.assertIn("| 文档评审 | 30.0 | 1 | 40.0% |", md)
+            self.assertIn("跨天个人节律趋势参考", md)
+            self.assertIn("上午9-11点留给深度开发", md)
+
+    def test_nightly_main_refreshes_rhythm_memory_only_when_not_dry_run(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            logs_dir = root / "logs"
+            reports_dir = root / "reports"
+            logs_dir.mkdir()
+            reports_dir.mkdir()
+            (logs_dir / "2026-12-25.jsonl").write_text(
+                json.dumps({
+                    "ts": "2026-12-25T10:45:00+08:00",
+                    "event": "break_started",
+                    "task_tag": "摄像头功耗优化",
+                    "payload": {"work_elapsed_s": "2700"},
+                }, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            cfg_file = root / "next-config.json"
+            cfg_file.write_text(json.dumps({"openAIModel": "hy4"}), encoding="utf-8")
+            state_file = reports_dir / ".processed_dates.json"
+            mem_json = root / "rhythm-memory.json"
+            mem_md = root / "rhythm-memory.md"
+
+            with mock.patch.object(nr, "LOGS_DIR", logs_dir), \
+                 mock.patch.object(nr, "REPORTS_DIR", reports_dir), \
+                 mock.patch.object(nr, "CONFIG_FILE", cfg_file), \
+                 mock.patch.object(nr, "STATE_FILE", state_file), \
+                 mock.patch.object(nr, "RHYTHM_MEMORY_FILE", mem_json), \
+                 mock.patch.object(nr, "RHYTHM_MEMORY_MD_FILE", mem_md), \
+                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False), \
+                 mock.patch.object(nr, "read_keychain_api_key_interactive_only", return_value=""), \
+                 mock.patch.object(nr.rhythm_memory, "read_keychain_api_key_interactive_only", return_value=""):
+                # Dry-run: must NOT write rhythm-memory files
+                rc_dry = nr.main(["--date", "2026-12-25", "--no-notify", "--dry-run"])
+                self.assertEqual(rc_dry, 0)
+                self.assertFalse(mem_json.exists())
+                self.assertFalse(mem_md.exists())
+
+                # Real run: must write report AND refresh rhythm-memory.{json,md}
+                rc_real = nr.main(["--date", "2026-12-25", "--no-notify"])
+                self.assertEqual(rc_real, 0)
+                self.assertTrue((reports_dir / "2026-12-25.md").exists())
+                self.assertTrue(mem_json.exists())
+                self.assertTrue(mem_md.exists())
+                mem_data = json.loads(mem_json.read_text(encoding="utf-8"))
+                self.assertEqual(mem_data["project_time_bill"][0]["tag"], "摄像头功耗优化")
+
 
 if __name__ == "__main__":
     unittest.main()

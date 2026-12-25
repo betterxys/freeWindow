@@ -598,5 +598,13 @@ check("DailyFocusStats threshold helper matches >= 2695s boundary",
 check("EventLogger.countFullFocusCycles recovers exact full 45m cycles across restarts and filters manual previews",
       focusLogger.countFullFocusCycles(for: focusDate) == 2)
 
+// --- AI-Native v2 test suites (Workstreams A-F) ---
+runFeatureTelemetryTests()
+runAutoTaskTaggerTests()
+runFlowStateTests()
+runBreakHandoffTests()
+runWorkspaceOrchestratorTests()
+runBusyIntentClassifierTests()
+
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

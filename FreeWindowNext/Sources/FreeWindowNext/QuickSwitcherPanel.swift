@@ -10,8 +10,80 @@ struct QuickSwitcherItem: Identifiable {
 }
 
 final class QuickSwitcherModel: ObservableObject {
+    var allItems: [QuickSwitcherItem] = []
+    @Published var query: String = "" {
+        didSet {
+            recomputeFilteredState()
+        }
+    }
     @Published var items: [QuickSwitcherItem] = []
     @Published var selectedIndex: Int = 0
+    @Published var isNaturalLanguageMode: Bool = false
+    @Published var naturalLanguageQuery: String = ""
+    @Published var isExecutingLayout: Bool = false
+    @Published var statusMessage: String? = nil
+    @Published var statusIsError: Bool = false
+
+    func reset(with sourceItems: [QuickSwitcherItem], initialSelectedIndex: Int) {
+        allItems = sourceItems
+        isExecutingLayout = false
+        statusMessage = nil
+        statusIsError = false
+        query = ""
+        items = sourceItems
+        isNaturalLanguageMode = false
+        naturalLanguageQuery = ""
+        if sourceItems.indices.contains(initialSelectedIndex) {
+            selectedIndex = initialSelectedIndex
+        } else {
+            selectedIndex = 0
+        }
+    }
+
+    private func recomputeFilteredState() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            items = allItems
+            isNaturalLanguageMode = false
+            naturalLanguageQuery = ""
+            if !items.indices.contains(selectedIndex) {
+                selectedIndex = items.isEmpty ? 0 : min(selectedIndex, items.count - 1)
+            }
+            return
+        }
+
+        if WorkspaceQuickSwitcherIntent.hasExplicitPrefix(trimmed) {
+            items = []
+            naturalLanguageQuery = WorkspaceQuickSwitcherIntent.normalizedNaturalLanguageQuery(trimmed)
+            isNaturalLanguageMode = !naturalLanguageQuery.isEmpty
+            selectedIndex = 0
+            return
+        }
+
+        let scored: [(index: Int, score: Int, item: QuickSwitcherItem)] = allItems.enumerated().compactMap { idx, item in
+            guard let s = WorkspaceQuickSwitcherIntent.fuzzyScore(
+                query: trimmed,
+                appName: item.handle.appName,
+                title: item.handle.title
+            ) else {
+                return nil
+            }
+            return (idx, s, item)
+        }.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.index < b.index
+        }
+
+        items = scored.map(\.item)
+        isNaturalLanguageMode = WorkspaceQuickSwitcherIntent.isNaturalLanguageLayoutQuery(
+            trimmed,
+            matchedWindowCount: items.count
+        )
+        naturalLanguageQuery = isNaturalLanguageMode
+            ? WorkspaceQuickSwitcherIntent.normalizedNaturalLanguageQuery(trimmed)
+            : ""
+        selectedIndex = 0
+    }
 }
 
 private struct QuickSwitcherView: View {
@@ -20,25 +92,115 @@ private struct QuickSwitcherView: View {
     let listHeight: CGFloat
     let panelHeight: CGFloat
     let onSelect: (QuickSwitcherItem) -> Void
+    let onExecuteNaturalLanguage: (String) -> Void
     let onDismiss: () -> Void
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("快速切窗（↑↓ 选择，Enter 聚焦，Esc 关闭）")
+                Text("快速切窗 / 双屏编排（↑↓ 选择，Enter 执行，Esc 关闭）")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.secondary)
                 Spacer()
-                Text("\(model.items.count) 个窗口")
+                Text("\(model.allItems.count) 个窗口")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
-            Divider()
-            if model.items.isEmpty {
-                Text("当前没有可切换的标准窗口")
+
+            HStack(spacing: 8) {
+                Image(systemName: model.isNaturalLanguageMode ? "sparkles" : "magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(model.isNaturalLanguageMode ? .accentColor : .secondary)
+                TextField("搜索窗口，或输入「> 左屏代码右屏文档」AI 双屏编排…", text: $model.query)
+                    .textFieldStyle(.plain)
                     .font(.system(size: 13))
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: listHeight, alignment: .center)
+                    .focused($searchFocused)
+                if !model.query.isEmpty {
+                    Button {
+                        model.query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.06))
+            .cornerRadius(8)
+
+            Divider()
+
+            if model.isNaturalLanguageMode {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text("AI 双屏编排")
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.25))
+                            .cornerRadius(4)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("执行：「\(model.naturalLanguageQuery)」")
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                            Text(model.isExecutingLayout ? "正在计算并移动双屏窗口…" : "回车一键编排在线窗口（本地快配 / AI 规划）")
+                                .font(.system(size: 11))
+                                .opacity(0.85)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if model.isExecutingLayout {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Text("↵")
+                                .font(.system(size: 12, weight: .bold))
+                                .opacity(0.85)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 52)
+                    .background(Color.accentColor)
+                    .foregroundColor(.white)
+                    .cornerRadius(9)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !model.isExecutingLayout {
+                            onExecuteNaturalLanguage(model.naturalLanguageQuery)
+                        }
+                    }
+
+                    if let status = model.statusMessage, !status.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: model.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(model.statusIsError ? .orange : .green)
+                            Text(status)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(model.statusIsError ? .orange : .secondary)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(height: listHeight, alignment: .top)
+            } else if model.items.isEmpty {
+                VStack(spacing: 6) {
+                    Text(WorkspaceQuickSwitcherIntent.hasExplicitPrefix(model.query)
+                         ? "继续输入双屏指令，例如：左屏代码右屏文档 / 写代码布局"
+                         : (model.query.isEmpty ? "当前没有可切换的标准窗口" : "未找到匹配窗口，输入「> 指令」可用 AI 双屏编排"))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, minHeight: listHeight, alignment: .center)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: true) {
@@ -92,6 +254,11 @@ private struct QuickSwitcherView: View {
         .background(.ultraThickMaterial)
         .cornerRadius(14)
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+        .onAppear {
+            DispatchQueue.main.async {
+                searchFocused = true
+            }
+        }
     }
 }
 
@@ -106,10 +273,12 @@ final class QuickSwitcherController {
     private var keyMonitor: Any?
     private var resignKeyObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
+    private var autoDismissWorkItem: DispatchWorkItem?
 
     var onOpened: ((Int) -> Void)?
     var onPicked: ((QuickSwitcherItem) -> Void)?
     var onCancelled: ((Int) -> Void)?
+    var onNaturalLanguageLayoutRequested: ((String) -> Void)?
 
     var isVisible: Bool { panel?.isVisible == true }
 
@@ -118,23 +287,47 @@ final class QuickSwitcherController {
             dismiss(cancelled: true)
             return
         }
-        model.items = items
+        let initialSelected: Int
         if items.count > 1,
            let fk = focusedKey,
            let curIdx = items.firstIndex(where: { $0.handle.identityKey == fk }) {
-            model.selectedIndex = (curIdx + 1) % items.count
+            initialSelected = (curIdx + 1) % items.count
         } else {
-            model.selectedIndex = items.count > 1 ? 1 : 0
+            initialSelected = items.count > 1 ? 1 : 0
         }
+        model.reset(with: items, initialSelectedIndex: initialSelected)
         showPanel()
         onOpened?(items.count)
     }
 
+    /// Updates lightweight status feedback inside the panel after natural-language layout finishes.
+    func updateNaturalLanguageStatus(
+        _ message: String,
+        isError: Bool = false,
+        autoDismissAfter: TimeInterval? = 1.1
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isVisible else { return }
+            self.model.isExecutingLayout = false
+            self.model.statusMessage = message
+            self.model.statusIsError = isError
+            self.autoDismissWorkItem?.cancel()
+            if !isError, let delay = autoDismissAfter {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.dismiss(cancelled: false)
+                }
+                self.autoDismissWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        }
+    }
+
     private func showPanel() {
-        let layout = WindowGeometry.quickSwitcherLayout(itemCount: model.items.count)
+        let layout = WindowGeometry.quickSwitcherLayout(itemCount: max(2, model.allItems.count))
+        let searchBarExtraHeight: CGFloat = 46
         let panelWidth = CGFloat(layout.panelWidth)
         let listHeight = CGFloat(layout.listHeight)
-        let panelHeight = CGFloat(layout.panelHeight)
+        let panelHeight = CGFloat(layout.panelHeight) + searchBarExtraHeight
 
         let contentView = QuickSwitcherView(
             model: model,
@@ -142,6 +335,7 @@ final class QuickSwitcherController {
             listHeight: listHeight,
             panelHeight: panelHeight,
             onSelect: { [weak self] item in self?.pick(item) },
+            onExecuteNaturalLanguage: { [weak self] query in self?.triggerNaturalLanguageLayout(query) },
             onDismiss: { [weak self] in self?.dismiss(cancelled: true) }
         )
         let hosting = NSHostingController(rootView: contentView)
@@ -177,7 +371,7 @@ final class QuickSwitcherController {
             queue: .main
         ) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            self.dismiss(cancelled: true)
+            self.dismiss(cancelled: !self.model.isExecutingLayout)
         }
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -185,11 +379,14 @@ final class QuickSwitcherController {
             queue: .main
         ) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            self.dismiss(cancelled: true)
+            self.dismiss(cancelled: !self.model.isExecutingLayout)
         }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isVisible else { return event }
+            if let textView = NSApp.keyWindow?.firstResponder as? NSTextView, textView.hasMarkedText() {
+                return event
+            }
             switch event.keyCode {
             case 53: // Esc
                 self.dismiss(cancelled: true)
@@ -205,8 +402,16 @@ final class QuickSwitcherController {
                 }
                 return nil
             case 36, 76: // Return / Enter
+                if self.model.isNaturalLanguageMode {
+                    if !self.model.isExecutingLayout {
+                        self.triggerNaturalLanguageLayout(self.model.naturalLanguageQuery)
+                    }
+                    return nil
+                }
                 if self.model.items.indices.contains(self.model.selectedIndex) {
                     self.pick(self.model.items[self.model.selectedIndex])
+                } else if WorkspaceQuickSwitcherIntent.hasExplicitPrefix(self.model.query) {
+                    return nil
                 } else {
                     self.dismiss(cancelled: true)
                 }
@@ -220,6 +425,20 @@ final class QuickSwitcherController {
         p.makeKeyAndOrderFront(nil)
     }
 
+    private func triggerNaturalLanguageLayout(_ query: String) {
+        let cleaned = WorkspaceQuickSwitcherIntent.normalizedNaturalLanguageQuery(query)
+        guard !cleaned.isEmpty else { return }
+        autoDismissWorkItem?.cancel()
+        model.isExecutingLayout = true
+        model.statusIsError = false
+        model.statusMessage = "正在编排：「\(cleaned)」…"
+        if let handler = onNaturalLanguageLayoutRequested {
+            handler(cleaned)
+        } else {
+            updateNaturalLanguageStatus("双屏编排能力尚未接线", isError: true, autoDismissAfter: nil)
+        }
+    }
+
     private func pick(_ item: QuickSwitcherItem) {
         dismiss(cancelled: false)
         item.handle.focusAndRaise()
@@ -228,7 +447,9 @@ final class QuickSwitcherController {
 
     func dismiss(cancelled: Bool = false) {
         let wasVisible = isVisible
-        let count = model.items.count
+        let count = model.allItems.count
+        autoDismissWorkItem?.cancel()
+        autoDismissWorkItem = nil
         if let obs = resignKeyObserver {
             NotificationCenter.default.removeObserver(obs)
             resignKeyObserver = nil

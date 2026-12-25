@@ -19,6 +19,8 @@ final class PetHUDModel: ObservableObject {
     @Published var taskTag: String = "常规专注"
     @Published var bubbleText: String? = nil
     @Published var showWarningSnooze: Bool = false
+    @Published var resumeHandoffCard: ResumeHandoffCard? = nil
+    @Published var sceneNudge: WorkspaceSceneNudge? = nil
     @Published var manualDND: Bool = false
     @Published var todayFullFocusCycles: Int = 0
 }
@@ -160,6 +162,10 @@ private struct PetHUDView: View {
     let panelWidth: CGFloat
     let panelHeight: CGFloat
     let onSnooze15m: () -> Void
+    let onResumeHandoffTapped: (ResumeHandoffCard) -> Void
+    let onResumeHandoffDismissed: (ResumeHandoffCard) -> Void
+    let onSceneNudgeAccepted: (WorkspaceSceneNudge) -> Void
+    let onSceneNudgeDismissed: (WorkspaceSceneNudge) -> Void
 
     private var petColor: Color {
         switch model.mood {
@@ -232,6 +238,138 @@ private struct PetHUDView: View {
                 .background(Color(red: 0.92, green: 0.48, blue: 0.12).opacity(0.96))
                 .cornerRadius(12)
                 .shadow(color: Color.black.opacity(0.28), radius: 6, y: 2)
+            } else if let card = model.resumeHandoffCard {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.uturn.forward.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(red: 0.30, green: 0.88, blue: 0.70))
+                        Text("回来接着做")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.76, green: 0.94, blue: 0.88))
+                        Spacer(minLength: 4)
+                        Button(action: { onResumeHandoffDismissed(card) }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(.white.opacity(0.55))
+                                .padding(3)
+                        }
+                        .buttonStyle(.plain)
+                        .help("关闭接续提示")
+                    }
+
+                    Button(action: { onResumeHandoffTapped(card) }) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text(card.headline)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.white.opacity(0.95))
+                                .lineLimit(3)
+                                .lineSpacing(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.forward.app.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(card.targetAppName.isEmpty ? "回到原窗口" : "回到 \(card.targetAppName)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color(red: 0.24, green: 0.86, blue: 0.65))
+                            .foregroundColor(Color(red: 0.05, green: 0.14, blue: 0.12))
+                            .cornerRadius(7)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .frame(maxWidth: panelWidth - 16, alignment: .leading)
+                .background(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.12, blue: 0.19).opacity(0.96),
+                            Color(red: 0.11, green: 0.17, blue: 0.25).opacity(0.96)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .cornerRadius(13)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13)
+                        .stroke(Color(red: 0.24, green: 0.86, blue: 0.65).opacity(0.55), lineWidth: 1.0)
+                )
+                .shadow(color: Color.black.opacity(0.32), radius: 7, y: 3)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let nudge = model.sceneNudge {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "rectangle.split.2x1.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.42, green: 0.76, blue: 1.0))
+                        Text("双屏归位建议")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color(red: 0.78, green: 0.89, blue: 1.0))
+                        Spacer(minLength: 4)
+                        Button(action: { onSceneNudgeDismissed(nudge) }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(.white.opacity(0.55))
+                                .padding(3)
+                        }
+                        .buttonStyle(.plain)
+                        .help("暂不归位")
+                    }
+
+                    Text(nudge.message)
+                        .font(.system(size: 11.2, weight: .medium))
+                        .foregroundColor(.white.opacity(0.94))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button(action: { onSceneNudgeAccepted(nudge) }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("一键归位「\(nudge.preset.name)」")
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color(red: 0.36, green: 0.72, blue: 1.0))
+                        .foregroundColor(Color(red: 0.04, green: 0.11, blue: 0.18))
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .frame(maxWidth: panelWidth - 16, alignment: .leading)
+                .background(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.11, blue: 0.18).opacity(0.96),
+                            Color(red: 0.10, green: 0.15, blue: 0.24).opacity(0.96)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .cornerRadius(13)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13)
+                        .stroke(Color(red: 0.36, green: 0.72, blue: 1.0).opacity(0.50), lineWidth: 1.0)
+                )
+                .shadow(color: Color.black.opacity(0.30), radius: 6, y: 2)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             // High-contrast clock-style Pomodoro pet capsule (guaranteed fixed width & height)
@@ -361,10 +499,12 @@ final class PetHUDController: NSObject {
     private var panel: NonActivatingPetPanel?
     private var hostingView: DraggablePetHostingView?
     private var bubbleTimer: Timer?
+    private var handoffTimer: Timer?
+    private var sceneNudgeTimer: Timer?
     private var moveObserver: NSObjectProtocol?
     private var moveSaveWorkItem: DispatchWorkItem?
     private var isHiddenState: Bool = false
-    private var isExpanded: Bool = false
+    private var lastPanelSize: CGSize = .zero
 
     private var compactSize: CGSize {
         let m = WindowGeometry.petHUDLayout(expanded: false)
@@ -377,10 +517,32 @@ final class PetHUDController: NSObject {
     }
 
     private var currentPanelSize: CGSize {
-        isExpanded ? expandedSize : compactSize
+        let hasBubble = (model.bubbleText != nil)
+        let hasSnooze = model.showWarningSnooze
+        let hasHandoff = (model.resumeHandoffCard != nil && !hasSnooze)
+        let hasSceneNudge = (model.sceneNudge != nil && !hasSnooze && !hasHandoff)
+
+        if hasHandoff {
+            let width = max(expandedSize.width, 268)
+            let height = max(expandedSize.height, hasBubble ? 264 : 216)
+            return CGSize(width: width, height: height)
+        }
+        if hasSceneNudge {
+            let width = max(expandedSize.width, 264)
+            let height = max(expandedSize.height, hasBubble ? 248 : 202)
+            return CGSize(width: width, height: height)
+        }
+        if hasBubble || hasSnooze {
+            return expandedSize
+        }
+        return compactSize
     }
 
     var onSnooze15m: (() -> Void)?
+    var onResumeHandoffTapped: ((ResumeHandoffCard) -> Void)?
+    var onResumeHandoffDismissed: ((ResumeHandoffCard, String) -> Void)?
+    var onSceneNudgeAccepted: ((WorkspaceSceneNudge) -> Void)?
+    var onSceneNudgeDismissed: ((WorkspaceSceneNudge, String) -> Void)?
     var onToggleDND: (() -> Void)?
     var onOpenTagEditor: (() -> Void)?
     var onOpenPreferences: (() -> Void)?
@@ -393,8 +555,8 @@ final class PetHUDController: NSObject {
             }
             return
         }
-        isExpanded = (model.bubbleText != nil || model.showWarningSnooze)
         let size = currentPanelSize
+        lastPanelSize = size
         let view = makeView(size: size)
         let hosting = DraggablePetHostingView(rootView: view)
         hosting.sizingOptions = []
@@ -402,8 +564,12 @@ final class PetHUDController: NSObject {
         hosting.autoresizingMask = [.width, .height]
         hosting.shouldPassClickToSwiftUI = { [weak self] localPoint in
             guard let self else { return false }
-            // Bottom 96pt is the clock capsule + cycle badge (always draggable); upper area contains interactive Snooze button.
-            return self.model.showWarningSnooze && localPoint.y > 96
+            // Bottom 96pt is the clock capsule + cycle badge (always draggable);
+            // upper area contains interactive Snooze, Resume Handoff, or Scene Nudge card actions.
+            let hasInteractiveUpperCard = self.model.showWarningSnooze
+                || self.model.resumeHandoffCard != nil
+                || self.model.sceneNudge != nil
+            return hasInteractiveUpperCard && localPoint.y > 96
         }
         hosting.buildContextMenu = { [weak self] in
             self?.makeContextMenu() ?? NSMenu()
@@ -448,15 +614,16 @@ final class PetHUDController: NSObject {
         self.panel = p
     }
 
-    /// Keep panel tight around the clock capsule when idle, and expand upward seamlessly when showing bubble/snooze.
+    /// Keep panel tight around the clock capsule when idle, and expand upward seamlessly when showing bubble/snooze/handoff.
     func syncPanelLayoutIfNeeded() {
         guard let panel, let hostingView else { return }
-        let wantExpanded = (model.bubbleText != nil || model.showWarningSnooze)
-        guard wantExpanded != isExpanded else { return }
-        isExpanded = wantExpanded
         let newSize = currentPanelSize
+        guard abs(newSize.width - lastPanelSize.width) > 0.5 || abs(newSize.height - lastPanelSize.height) > 0.5 else {
+            return
+        }
+        lastPanelSize = newSize
         let oldFrame = panel.frame
-        // Anchor bottom-right corner so the clock capsule never jumps when bubble appears/disappears
+        // Anchor bottom-right corner so the clock capsule never jumps when cards appear/disappear
         let newOrigin = CGPoint(
             x: oldFrame.maxX - newSize.width,
             y: oldFrame.minY
@@ -472,8 +639,40 @@ final class PetHUDController: NSObject {
             model: model,
             panelWidth: size.width,
             panelHeight: size.height,
-            onSnooze15m: { [weak self] in self?.onSnooze15m?() }
+            onSnooze15m: { [weak self] in self?.onSnooze15m?() },
+            onResumeHandoffTapped: { [weak self] card in
+                self?.handleResumeHandoffTapped(card)
+            },
+            onResumeHandoffDismissed: { [weak self] card in
+                self?.dismissResumeHandoff(reason: "dismissed", notify: true, expectedCard: card)
+            },
+            onSceneNudgeAccepted: { [weak self] nudge in
+                self?.handleSceneNudgeAccepted(nudge)
+            },
+            onSceneNudgeDismissed: { [weak self] nudge in
+                self?.dismissSceneNudge(reason: "dismissed", notify: true, expectedNudge: nudge)
+            }
         )
+    }
+
+    private func handleSceneNudgeAccepted(_ nudge: WorkspaceSceneNudge) {
+        sceneNudgeTimer?.invalidate()
+        sceneNudgeTimer = nil
+        withAnimation(.easeInOut(duration: 0.2)) {
+            model.sceneNudge = nil
+        }
+        syncPanelLayoutIfNeeded()
+        onSceneNudgeAccepted?(nudge)
+    }
+
+    private func handleResumeHandoffTapped(_ card: ResumeHandoffCard) {
+        handoffTimer?.invalidate()
+        handoffTimer = nil
+        withAnimation(.easeInOut(duration: 0.2)) {
+            model.resumeHandoffCard = nil
+        }
+        syncPanelLayoutIfNeeded()
+        onResumeHandoffTapped?(card)
     }
 
     private func makeContextMenu() -> NSMenu {
@@ -564,6 +763,81 @@ final class PetHUDController: NSObject {
             guard let self else { return }
             self.model.bubbleText = nil
             self.syncPanelLayoutIfNeeded()
+        }
+    }
+
+    func showResumeHandoff(
+        _ card: ResumeHandoffCard,
+        duration: TimeInterval = BreakContextHandoffService.defaultAutoFadeSeconds
+    ) {
+        handoffTimer?.invalidate()
+        handoffTimer = nil
+        withAnimation(.easeInOut(duration: 0.22)) {
+            model.resumeHandoffCard = card
+        }
+        syncPanelLayoutIfNeeded()
+
+        let fadeDuration = max(1.0, duration)
+        let timer = Timer(timeInterval: fadeDuration, repeats: false) { [weak self] _ in
+            self?.dismissResumeHandoff(reason: "auto_faded", notify: true, expectedCard: card)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        handoffTimer = timer
+    }
+
+    func dismissResumeHandoff(
+        reason: String = "dismissed",
+        notify: Bool = true,
+        expectedCard: ResumeHandoffCard? = nil
+    ) {
+        handoffTimer?.invalidate()
+        handoffTimer = nil
+        guard let active = model.resumeHandoffCard else { return }
+        if let expectedCard, active != expectedCard {
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            model.resumeHandoffCard = nil
+        }
+        syncPanelLayoutIfNeeded()
+        if notify {
+            onResumeHandoffDismissed?(active, reason)
+        }
+    }
+
+    func showSceneNudge(_ nudge: WorkspaceSceneNudge, duration: TimeInterval = 16.0) {
+        sceneNudgeTimer?.invalidate()
+        sceneNudgeTimer = nil
+        withAnimation(.easeInOut(duration: 0.22)) {
+            model.sceneNudge = nudge
+        }
+        syncPanelLayoutIfNeeded()
+
+        let fadeDuration = max(2.0, duration)
+        let timer = Timer(timeInterval: fadeDuration, repeats: false) { [weak self] _ in
+            self?.dismissSceneNudge(reason: "timeout", notify: true, expectedNudge: nudge)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sceneNudgeTimer = timer
+    }
+
+    func dismissSceneNudge(
+        reason: String = "dismissed",
+        notify: Bool = true,
+        expectedNudge: WorkspaceSceneNudge? = nil
+    ) {
+        sceneNudgeTimer?.invalidate()
+        sceneNudgeTimer = nil
+        guard let active = model.sceneNudge else { return }
+        if let expectedNudge, active != expectedNudge {
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            model.sceneNudge = nil
+        }
+        syncPanelLayoutIfNeeded()
+        if notify {
+            onSceneNudgeDismissed?(active, reason)
         }
     }
 }
