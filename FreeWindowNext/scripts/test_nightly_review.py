@@ -92,9 +92,51 @@ class NightlyReviewTests(unittest.TestCase):
             payload = nr.build_openai_review_payload(sample, model)
             self.assertEqual(payload.get("reasoning_effort"), "no_think", msg=model)
             self.assertEqual(payload["model"], model)
+            self.assertEqual(payload["max_tokens"], nr.OPENAI_REVIEW_MAX_TOKENS)
+            self.assertGreaterEqual(payload["max_tokens"], 2048)
         for model in ("gpt-4o-mini", "deepseek-v4-flash", "claude-sonnet-4.6", "tones#gemini-4-hydrogen"):
             payload = nr.build_openai_review_payload(sample, model)
             self.assertNotIn("reasoning_effort", payload, msg=model)
+            self.assertGreaterEqual(payload["max_tokens"], 2048)
+
+    def test_optional_openai_review_timeout_and_finish_reason(self):
+        from unittest import mock
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"finish_reason": "stop", "message": {"content": "完整中文复盘建议。"}}]
+                }).encode("utf-8")
+
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["timeout"] = timeout
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            text, meta = nr.optional_openai_review(
+                {"date": "2026-12-25"},
+                {"openAIApiKey": "test-key", "openAIBaseURL": "https://tokenlink.woa.com/openapi/v1", "openAIModel": "hy4"},
+            )
+
+        self.assertEqual(text, "完整中文复盘建议。")
+        self.assertTrue(meta["used_ai"])
+        self.assertEqual(meta["http_status"], 200)
+        self.assertEqual(meta["finish_reason"], "stop")
+        self.assertEqual(captured["timeout"], nr.OPENAI_REVIEW_TIMEOUT_SECONDS)
+        self.assertGreaterEqual(captured["timeout"], 15)
+        self.assertEqual(captured["body"]["max_tokens"], nr.OPENAI_REVIEW_MAX_TOKENS)
+        self.assertEqual(captured["body"]["reasoning_effort"], "no_think")
 
 
 if __name__ == "__main__":

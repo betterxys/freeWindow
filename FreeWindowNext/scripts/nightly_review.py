@@ -311,6 +311,10 @@ def resolve_api_key(cfg: dict) -> str:
     )
 
 
+OPENAI_REVIEW_MAX_TOKENS = 2048
+OPENAI_REVIEW_TIMEOUT_SECONDS = 30
+
+
 def requires_no_think_reasoning_effort(model: str) -> bool:
     normalized = (model or "").strip().lower()
     if not normalized:
@@ -322,11 +326,15 @@ def build_openai_review_payload(summary: dict, model: str) -> dict:
     payload = {
         "model": model,
         "temperature": 0.3,
-        "max_tokens": 220,
+        "max_tokens": OPENAI_REVIEW_MAX_TOKENS,
         "messages": [
             {
                 "role": "system",
-                "content": "你是 FreeWindow 本地日报分析师。基于以下脱敏统计 JSON，给出 3 条以内具体可行的次日优化建议（供用户确认后再执行，绝不自动改动代码）。",
+                "content": (
+                    "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON，输出完整、深入、具体可执行的中文晚间复盘："
+                    "先简明概括当日专注节奏与关键异常（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
+                    "（供用户确认后再执行，绝不自动改动代码）。结构清晰、直击重点、自然收尾，避免空泛套话。"
+                ),
             },
             {"role": "user", "content": json.dumps(summary, ensure_ascii=False)},
         ],
@@ -358,14 +366,30 @@ def optional_openai_review(summary: dict, cfg: dict) -> tuple:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=OPENAI_REVIEW_TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", 200)
             data = json.loads(resp.read().decode("utf-8"))
-            text = data["choices"][0]["message"]["content"].strip()
+            first_choice = data["choices"][0]
+            finish_reason = first_choice.get("finish_reason")
+            text = (first_choice["message"].get("content") or "").strip()
             ms = int((time.monotonic() - started) * 1000)
             if not text:
-                return None, {"used_ai": False, "latency_ms": ms, "http_status": status, "error_kind": "empty_content", "model": model}
-            return text, {"used_ai": True, "latency_ms": ms, "http_status": status, "error_kind": None, "model": model}
+                return None, {
+                    "used_ai": False,
+                    "latency_ms": ms,
+                    "http_status": status,
+                    "finish_reason": finish_reason,
+                    "error_kind": "empty_content",
+                    "model": model,
+                }
+            return text, {
+                "used_ai": True,
+                "latency_ms": ms,
+                "http_status": status,
+                "finish_reason": finish_reason,
+                "error_kind": None,
+                "model": model,
+            }
     except urllib.error.HTTPError as e:
         ms = int((time.monotonic() - started) * 1000)
         kind = "http_auth" if e.code in (401, 403) else ("http_rate_limit" if e.code == 429 else f"http_{e.code}")
@@ -538,6 +562,8 @@ def main(argv=None) -> int:
             }
             if ai_meta.get("http_status") is not None:
                 telemetry_payload["http_status"] = str(ai_meta["http_status"])
+            if ai_meta.get("finish_reason"):
+                telemetry_payload["finish_reason"] = str(ai_meta["finish_reason"])
             if ai_meta.get("error_kind"):
                 telemetry_payload["error_kind"] = str(ai_meta["error_kind"])
             append_jsonl_event("openai_advice_result", telemetry_payload, logs_dir=LOGS_DIR)
