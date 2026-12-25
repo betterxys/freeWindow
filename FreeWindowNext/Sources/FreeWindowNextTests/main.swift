@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FreeWindowNextCore
 
@@ -355,6 +356,68 @@ check("MeetingSignalDebouncer mic + visible dedicated meeting window triggers im
 let dShare = micDeb3.evaluate(now: 3001.0, rawMicActive: false, hasVisibleDedicatedMeetingWindow: false, screenShareActive: true, frontmostMeetingActive: false)
 check("MeetingSignalDebouncer screen share triggers immediately even without mic",
       dShare.isMeetingActive && dShare.shouldReleaseCameraImmediately && dShare.reason == "screen_share")
+
+// --- MainMenuBuilder: Standard Edit / Window / App menu for .accessory app ⌘V/⌘C/⌘X/⌘A/⌘Z ---
+let stdMenu = MainMenuBuilder.buildStandardMainMenu()
+let allMenuItems = stdMenu.items.compactMap(\.submenu).flatMap(\.items)
+func hasMenuItem(action: Selector, key: String, modifiers: NSEvent.ModifierFlags) -> Bool {
+    allMenuItems.contains {
+        $0.action == action
+        && $0.keyEquivalent == key
+        && $0.keyEquivalentModifierMask == modifiers
+    }
+}
+check("MainMenuBuilder includes standard Edit shortcuts (⌘Z/⇧⌘Z/⌘X/⌘C/⌘V/⌘A)",
+      hasMenuItem(action: Selector(("undo:")), key: "z", modifiers: [.command])
+      && hasMenuItem(action: Selector(("redo:")), key: "z", modifiers: [.command, .shift])
+      && hasMenuItem(action: #selector(NSText.cut(_:)), key: "x", modifiers: [.command])
+      && hasMenuItem(action: #selector(NSText.copy(_:)), key: "c", modifiers: [.command])
+      && hasMenuItem(action: #selector(NSText.paste(_:)), key: "v", modifiers: [.command])
+      && hasMenuItem(action: #selector(NSText.selectAll(_:)), key: "a", modifiers: [.command]))
+check("MainMenuBuilder includes Window ⌘W and App ⌘Q shortcuts",
+      hasMenuItem(action: #selector(NSWindow.performClose(_:)), key: "w", modifiers: [.command])
+      && hasMenuItem(action: #selector(NSApplication.terminate(_:)), key: "q", modifiers: [.command]))
+
+// Verify real AppKit performKeyEquivalent dispatch for ⌘V -> paste: and ⌘A -> selectAll:
+// via NSApplication's responder chain without popping any window or touching NSPasteboard.general
+final class EditActionProbeDelegate: NSObject, NSApplicationDelegate {
+    var receivedPaste = false
+    var receivedSelectAll = false
+    @objc func paste(_ sender: Any?) { receivedPaste = true }
+    @objc func selectAll(_ sender: Any?) { receivedSelectAll = true }
+}
+let testApp = NSApplication.shared
+let probeDelegate = EditActionProbeDelegate()
+testApp.delegate = probeDelegate
+testApp.mainMenu = stdMenu
+let cmdVEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [.command],
+    timestamp: 0,
+    windowNumber: 0,
+    context: nil,
+    characters: "v",
+    charactersIgnoringModifiers: "v",
+    isARepeat: false,
+    keyCode: 9
+)!
+let cmdAEvent = NSEvent.keyEvent(
+    with: .keyDown,
+    location: .zero,
+    modifierFlags: [.command],
+    timestamp: 0,
+    windowNumber: 0,
+    context: nil,
+    characters: "a",
+    charactersIgnoringModifiers: "a",
+    isARepeat: false,
+    keyCode: 0
+)!
+let pasteHandled = stdMenu.performKeyEquivalent(with: cmdVEvent)
+let selectAllHandled = stdMenu.performKeyEquivalent(with: cmdAEvent)
+check("MainMenuBuilder dispatches ⌘V and ⌘A via AppKit responder chain",
+      pasteHandled && probeDelegate.receivedPaste && selectAllHandled && probeDelegate.receivedSelectAll)
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

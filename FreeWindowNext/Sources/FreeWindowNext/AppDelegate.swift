@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = MainMenuBuilder.buildStandardMainMenu()
         logger.rotateOldLogs()
         _ = engine.resetDailyCyclesIfNeeded(dayKey: dayKeyFormatter.string(from: Date()))
         stats.taskTag = config.currentTaskTag
@@ -524,6 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openPreferences() {
+        config = AppConfigStore.load()
         let currentTrusted = AccessibilityService.shared.isTrusted
         updateAXTrustIfChanged(currentTrusted)
 
@@ -579,6 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.contentViewController = NSHostingController(rootView: view)
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
+            w.orderFrontRegardless()
             return
         }
 
@@ -594,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.isReleasedWhenClosed = false
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
+        w.orderFrontRegardless()
         prefsWindow = w
     }
 
