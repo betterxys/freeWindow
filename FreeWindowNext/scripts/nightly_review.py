@@ -311,8 +311,8 @@ def resolve_api_key(cfg: dict) -> str:
     )
 
 
-OPENAI_REVIEW_MAX_TOKENS = 2048
-OPENAI_REVIEW_TIMEOUT_SECONDS = 30
+OPENAI_REVIEW_MAX_TOKENS = 65536
+OPENAI_REVIEW_TIMEOUT_SECONDS = 45
 
 
 def requires_no_think_reasoning_effort(model: str) -> bool:

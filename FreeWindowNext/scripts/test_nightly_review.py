@@ -93,11 +93,11 @@ class NightlyReviewTests(unittest.TestCase):
             self.assertEqual(payload.get("reasoning_effort"), "no_think", msg=model)
             self.assertEqual(payload["model"], model)
             self.assertEqual(payload["max_tokens"], nr.OPENAI_REVIEW_MAX_TOKENS)
-            self.assertGreaterEqual(payload["max_tokens"], 2048)
+            self.assertEqual(payload["max_tokens"], 65536)
         for model in ("gpt-4o-mini", "deepseek-v4-flash", "claude-sonnet-4.6", "tones#gemini-4-hydrogen"):
             payload = nr.build_openai_review_payload(sample, model)
             self.assertNotIn("reasoning_effort", payload, msg=model)
-            self.assertGreaterEqual(payload["max_tokens"], 2048)
+            self.assertEqual(payload["max_tokens"], 65536)
 
     def test_optional_openai_review_timeout_and_finish_reason(self):
         from unittest import mock
