@@ -5,12 +5,18 @@ import Foundation
 public struct TaskSegmentSnapshot: Codable, Equatable {
     public let appSeconds: [String: Int]
     public let windowTitleKeywords: [String]
+    public let weightedTitleKeywords: [String: Int]
+    public let workspaceNames: [String]
+    public let memoryHubCandidates: [MemoryHubTaskCandidate]
     public let durationSeconds: Int
     public let fallbackTaskTag: String
 
     public init(
         appSeconds: [String: Int],
         windowTitleKeywords: [String] = [],
+        weightedTitleKeywords: [String: Int] = [:],
+        workspaceNames: [String] = [],
+        memoryHubCandidates: [MemoryHubTaskCandidate] = [],
         durationSeconds: Int,
         fallbackTaskTag: String = "常规专注"
     ) {
@@ -20,7 +26,32 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
             cleanedApps[safeApp, default: 0] += secs
         }
         self.appSeconds = cleanedApps
-        self.windowTitleKeywords = Self.extractSanitizedKeywords(from: windowTitleKeywords)
+
+        if !weightedTitleKeywords.isEmpty {
+            let extracted = Self.extractWeightedKeywords(from: weightedTitleKeywords)
+            self.weightedTitleKeywords = extracted.weights
+            self.windowTitleKeywords = extracted.ordered
+        } else {
+            let ordered = Self.extractSanitizedKeywords(from: windowTitleKeywords)
+            self.windowTitleKeywords = ordered
+            var unitWeights: [String: Int] = [:]
+            for kw in ordered {
+                unitWeights[kw] = 1
+            }
+            self.weightedTitleKeywords = unitWeights
+        }
+
+        var cleanedWorkspaces: [String] = []
+        var seenWS: Set<String> = []
+        for rawWS in workspaceNames {
+            if let safe = WorkspaceContextExtractor.sanitizeWorkspaceToken(rawWS),
+               seenWS.insert(safe.lowercased()).inserted {
+                cleanedWorkspaces.append(safe)
+                if cleanedWorkspaces.count >= 5 { break }
+            }
+        }
+        self.workspaceNames = cleanedWorkspaces
+        self.memoryHubCandidates = Array(memoryHubCandidates.prefix(30))
         self.durationSeconds = max(0, durationSeconds)
         self.fallbackTaskTag = PhaseStats.sanitizeTaskTag(fallbackTaskTag)
     }
@@ -34,6 +65,25 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
         TaskSegmentSnapshot(
             appSeconds: appSeconds,
             windowTitleKeywords: rawWindowTitles,
+            durationSeconds: durationSeconds,
+            fallbackTaskTag: fallbackTaskTag
+        )
+    }
+
+    public static func fromWeightedSamples(
+        appSeconds: [String: Int],
+        titleWeights: [String: Int],
+        workspaceNames: [String] = [],
+        durationSeconds: Int,
+        fallbackTaskTag: String = "常规专注",
+        memoryHubCandidates: [MemoryHubTaskCandidate] = []
+    ) -> TaskSegmentSnapshot {
+        TaskSegmentSnapshot(
+            appSeconds: appSeconds,
+            windowTitleKeywords: [],
+            weightedTitleKeywords: titleWeights,
+            workspaceNames: workspaceNames,
+            memoryHubCandidates: memoryHubCandidates,
             durationSeconds: durationSeconds,
             fallbackTaskTag: fallbackTaskTag
         )
@@ -74,11 +124,22 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
             .map { "\($0.name): \($0.minutes)m" }
             .joined(separator: ", ")
         let keywordsLine = windowTitleKeywords.prefix(8).joined(separator: " / ")
-        return """
-        专注时长: \(mins)分钟
-        应用分布: \(appsLine.isEmpty ? "无" : appsLine)
-        脱敏标题关键词: \(keywordsLine.isEmpty ? "无" : keywordsLine)
-        """
+        var lines: [String] = [
+            "专注时长: \(mins)分钟",
+            "应用分布: \(appsLine.isEmpty ? "无" : appsLine)",
+        ]
+        if !workspaceNames.isEmpty {
+            lines.append("脱敏工作区/仓库名: \(workspaceNames.prefix(4).joined(separator: ", "))")
+        }
+        lines.append("脱敏标题关键词(按停留权重排序): \(keywordsLine.isEmpty ? "无" : keywordsLine)")
+        if !memoryHubCandidates.isEmpty {
+            let candidateLines = memoryHubCandidates
+                .prefix(20)
+                .map { "- \($0.promptLine())" }
+                .joined(separator: "\n")
+            lines.append("权威活跃任务候选(优先匹配其中之一，确实无关则留空task_id):\n\(candidateLines)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Strictly redacts secrets, URLs, emails, local home directory paths, and long numeric IDs.
@@ -152,6 +213,45 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
         }
         return results
     }
+    public static func extractWeightedKeywords(
+        from titleWeights: [String: Int],
+        maxKeywords: Int = 10,
+        maxKeywordLength: Int = 20
+    ) -> (ordered: [String], weights: [String: Int]) {
+        var scoreByLower: [String: Int] = [:]
+        var displayByLower: [String: String] = [:]
+
+        for (rawTitle, rawWeight) in titleWeights where rawWeight > 0 {
+            let kws = extractSanitizedKeywords(
+                from: [rawTitle],
+                maxKeywords: 8,
+                maxKeywordLength: maxKeywordLength
+            )
+            for kw in kws {
+                let lower = kw.lowercased()
+                scoreByLower[lower, default: 0] += rawWeight
+                if displayByLower[lower] == nil {
+                    displayByLower[lower] = kw
+                }
+            }
+        }
+
+        let ranked = scoreByLower
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return (displayByLower[lhs.key] ?? lhs.key) < (displayByLower[rhs.key] ?? rhs.key)
+            }
+            .prefix(maxKeywords)
+
+        var ordered: [String] = []
+        var weights: [String: Int] = [:]
+        for (lower, score) in ranked {
+            let display = displayByLower[lower] ?? lower
+            ordered.append(display)
+            weights[display] = score
+        }
+        return (ordered, weights)
+    }
 }
 
 public struct AutoTaskTagResult: Equatable {
@@ -162,6 +262,10 @@ public struct AutoTaskTagResult: Equatable {
     public let httpStatus: Int?
     public let errorKind: String?
     public let model: String
+    public let canonicalTaskID: String?
+    public let canonicalTaskTitle: String?
+    public let canonicalProject: String?
+    public let tagMatchSource: String
 
     public init(
         tag: String,
@@ -170,7 +274,11 @@ public struct AutoTaskTagResult: Equatable {
         latencyMs: Int,
         httpStatus: Int? = nil,
         errorKind: String? = nil,
-        model: String
+        model: String,
+        canonicalTaskID: String? = nil,
+        canonicalTaskTitle: String? = nil,
+        canonicalProject: String? = nil,
+        tagMatchSource: String? = nil
     ) {
         self.tag = tag
         self.usedAI = usedAI
@@ -179,6 +287,16 @@ public struct AutoTaskTagResult: Equatable {
         self.httpStatus = httpStatus
         self.errorKind = errorKind
         self.model = model
+        self.canonicalTaskID = canonicalTaskID
+        self.canonicalTaskTitle = canonicalTaskTitle
+        self.canonicalProject = canonicalProject
+        if let explicit = tagMatchSource, !explicit.isEmpty {
+            self.tagMatchSource = explicit
+        } else if canonicalTaskID != nil {
+            self.tagMatchSource = usedAI ? "memory_hub_ai" : "memory_hub_heuristic"
+        } else {
+            self.tagMatchSource = usedAI ? "free_text_ai" : "heuristic"
+        }
     }
 
     /// Standard payload for `auto_task_tagged` JSONL event.
@@ -186,12 +304,22 @@ public struct AutoTaskTagResult: Equatable {
         var dict: [String: String] = [
             "tag": tag,
             "source": source,
+            "tag_match_source": tagMatchSource,
             "used_ai": usedAI ? "true" : "false",
             "duration_s": String(snapshot.durationSeconds),
             "latency_ms": String(latencyMs),
             "model": model,
             "app_seconds": snapshot.compactAppSecondsJSON(),
         ]
+        if let canonicalTaskID, !canonicalTaskID.isEmpty {
+            dict["canonical_task_id"] = canonicalTaskID
+        }
+        if let canonicalTaskTitle, !canonicalTaskTitle.isEmpty {
+            dict["canonical_task_title"] = canonicalTaskTitle
+        }
+        if let canonicalProject, !canonicalProject.isEmpty {
+            dict["canonical_project"] = canonicalProject
+        }
         if let httpStatus {
             dict["http_status"] = String(httpStatus)
         }
@@ -203,16 +331,32 @@ public struct AutoTaskTagResult: Equatable {
 
     /// Standard payload for `feature_exposed` telemetry event.
     public func telemetryPayload(trigger: String = "focus_segment_end") -> [String: String] {
-        [
+        var ctx = "source=\(source);tag=\(tag);used_ai=\(usedAI ? "true" : "false");match=\(tagMatchSource)"
+        if let canonicalTaskID, !canonicalTaskID.isEmpty {
+            ctx += ";canonical_id=\(canonicalTaskID)"
+        }
+        return [
             "feature": "auto_task_tagger",
             "trigger": trigger,
-            "context": "source=\(source);tag=\(tag);used_ai=\(usedAI ? "true" : "false")",
+            "context": ctx,
         ]
     }
 }
 
+public struct HeuristicTagOutcome: Equatable {
+    public let tag: String
+    public let canonicalTask: MemoryHubTaskCandidate?
+    public let matchSource: String
+
+    public init(tag: String, canonicalTask: MemoryHubTaskCandidate? = nil, matchSource: String = "heuristic") {
+        self.tag = tag
+        self.canonicalTask = canonicalTask
+        self.matchSource = matchSource
+    }
+}
+
 /// Zero-input automatic task tagger backed by OpenAIChatRequestBuilder (<=8s hard timeout, hy4 no_think)
-/// with deterministic local heuristic fallback so tagging never fails or returns empty.
+/// with Memory Hub canonical task alignment and deterministic local heuristic fallback.
 public enum AutoTaskTagger {
     public static let maxTagLength = 12
     public static let defaultTimeoutSeconds: TimeInterval = 8.0
@@ -220,16 +364,20 @@ public enum AutoTaskTagger {
     public static let systemPrompt =
         "你是极简中文任务打标器。根据脱敏的应用时长和窗口标题关键词，只输出1个具体简洁的中文任务标签（2到12字，如：摄像头功耗优化、文档评审、双屏布局调试）。不要引号、不要解释、不要句号、不要输出「常规专注」。"
 
+    public static let canonicalAwareSystemPrompt =
+        "你是极简中文任务归类与打标器。根据脱敏的应用时长、工作区/仓库名、按停留权重排序的标题关键词，以及权威活跃任务候选列表，优先将本段工作对齐到最贴切的候选任务 ID；若确实不属于任何候选任务，则 task_id 填 null 并输出 1 个具体简洁的中文标签（2到12字，不要输出「常规专注」）。只输出合法 JSON：{\"tag\":\"<=12字中文显示名\",\"task_id\":\"候选ID或null\"}，不要解释、不要 Markdown 代码块。"
+
     public static func buildTagRequestPayload(
         snapshot: TaskSegmentSnapshot,
         model: String
     ) -> [String: Any] {
-        OpenAIChatRequestBuilder.buildAdvicePayload(
+        let hasCandidates = !snapshot.memoryHubCandidates.isEmpty
+        return OpenAIChatRequestBuilder.buildAdvicePayload(
             model: model,
-            systemPrompt: systemPrompt,
+            systemPrompt: hasCandidates ? canonicalAwareSystemPrompt : systemPrompt,
             userContent: snapshot.sanitizedPromptSummary(),
             temperature: 0.2,
-            maxTokens: 48
+            maxTokens: hasCandidates ? 96 : 48
         )
     }
 
@@ -311,9 +459,91 @@ public enum AutoTaskTagger {
         return parseTagResponse(trimmed, fallback: fallback)
     }
 
-    /// Deterministic local heuristic tagger. Guaranteed non-empty and <= 12 characters.
+    public static func parseCanonicalTagFromCompletionJSON(
+        _ data: Data,
+        snapshot: TaskSegmentSnapshot,
+        fallback: HeuristicTagOutcome
+    ) -> HeuristicTagOutcome? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let msg = first["message"] as? [String: Any],
+              let content = msg["content"] as? String else {
+            return nil
+        }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return parseCanonicalTagResponse(trimmed, candidates: snapshot.memoryHubCandidates, fallback: fallback)
+    }
+
+    public static func parseCanonicalTagResponse(
+        _ rawContent: String,
+        candidates: [MemoryHubTaskCandidate],
+        fallback: HeuristicTagOutcome
+    ) -> HeuristicTagOutcome {
+        let stripped = stripMarkdownFence(rawContent)
+        var parsedJSONObj: [String: Any]?
+        if let d = stripped.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            parsedJSONObj = obj
+        } else if let s = stripped.firstIndex(of: "{"),
+                  let e = stripped.lastIndex(of: "}"),
+                  s < e,
+                  let d = String(stripped[s...e]).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            parsedJSONObj = obj
+        }
+
+        if let obj = parsedJSONObj {
+            let rawID = (obj["task_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let matched = (!rawID.isEmpty && rawID.lowercased() != "null" && rawID.lowercased() != "none")
+                ? MemoryHubTaskMatcher.findByID(rawID, in: candidates)
+                : nil
+            let rawTag = (obj["tag"] as? String) ?? ""
+            if let matched {
+                let displayTag = parseTagResponse(rawTag, fallback: matched.compactDisplayTag(maxLength: maxTagLength))
+                return HeuristicTagOutcome(tag: displayTag, canonicalTask: matched, matchSource: "memory_hub_ai")
+            }
+            let tag = parseTagResponse(rawTag, fallback: fallback.tag)
+            return HeuristicTagOutcome(tag: tag, canonicalTask: nil, matchSource: "free_text_ai")
+        }
+
+        // Plain-text response compatibility (non-JSON model output)
+        let parsedTag = parseTagResponse(stripped, fallback: fallback.tag)
+        if !candidates.isEmpty,
+           let direct = MemoryHubTaskMatcher.findByID(parsedTag, in: candidates) {
+            return HeuristicTagOutcome(
+                tag: direct.compactDisplayTag(maxLength: maxTagLength),
+                canonicalTask: direct,
+                matchSource: "memory_hub_ai"
+            )
+        }
+        return HeuristicTagOutcome(tag: parsedTag, canonicalTask: nil, matchSource: "free_text_ai")
+    }
+
+    /// Deterministic local heuristic tagger with Memory Hub canonical alignment first.
+    /// Guaranteed non-empty and <= 12 characters.
     public static func heuristicTag(for snapshot: TaskSegmentSnapshot) -> String {
-        let joinedKeywords = snapshot.windowTitleKeywords.joined(separator: " ")
+        heuristicTagOutcome(for: snapshot).tag
+    }
+
+    public static func heuristicTagOutcome(for snapshot: TaskSegmentSnapshot) -> HeuristicTagOutcome {
+        // 0. Priority: align to an active Memory Hub canonical task via workspace/aliases/weighted keywords
+        if !snapshot.memoryHubCandidates.isEmpty,
+           let matched = MemoryHubTaskMatcher.match(
+               candidates: snapshot.memoryHubCandidates,
+               workspaceNames: snapshot.workspaceNames,
+               weightedKeywords: snapshot.weightedTitleKeywords,
+               fallbackKeywords: snapshot.windowTitleKeywords
+           ) {
+            return HeuristicTagOutcome(
+                tag: matched.candidate.compactDisplayTag(maxLength: maxTagLength),
+                canonicalTask: matched.candidate,
+                matchSource: "memory_hub_heuristic"
+            )
+        }
+
+        let joinedKeywords = (snapshot.workspaceNames + snapshot.windowTitleKeywords).joined(separator: " ")
         let joinedLower = joinedKeywords.lowercased()
         let topAppName = snapshot.topApps(limit: 1).first?.name ?? ""
         let topAppLower = topAppName.lowercased()
@@ -335,62 +565,75 @@ public enum AutoTaskTagger {
         ]
         for rule in domainRules {
             if rule.patterns.contains(where: { combinedLower.contains($0) }) {
-                return clipToMaxLength(rule.tag)
+                return HeuristicTagOutcome(tag: clipToMaxLength(rule.tag), matchSource: "heuristic")
             }
         }
 
         // 2. If there is a concise Chinese keyword in sanitized window titles, promote it cleanly
         if let chineseKeyword = firstMeaningfulChineseKeyword(in: snapshot.windowTitleKeywords) {
-            return clipToMaxLength(chineseKeyword)
+            return HeuristicTagOutcome(tag: clipToMaxLength(chineseKeyword), matchSource: "heuristic")
         }
 
-        // 3. Classify by dominant application
+        // 3. Classify by dominant application (prefer sanitized workspace/repo name when present)
         if isIDEApp(topAppLower) {
+            if let ws = snapshot.workspaceNames.first {
+                let candidate = "\(ws)开发"
+                if candidate.count <= maxTagLength {
+                    return HeuristicTagOutcome(tag: candidate, matchSource: "heuristic")
+                }
+                return HeuristicTagOutcome(tag: clipToMaxLength(ws), matchSource: "heuristic")
+            }
             if let proj = firstProjectKeyword(in: snapshot.windowTitleKeywords) {
                 let candidate = "\(proj)开发"
                 if candidate.count <= maxTagLength {
-                    return candidate
+                    return HeuristicTagOutcome(tag: candidate, matchSource: "heuristic")
                 }
             }
-            return "代码开发调试"
+            return HeuristicTagOutcome(tag: "代码开发调试", matchSource: "heuristic")
         }
         if isTerminalApp(topAppLower) {
-            return "终端脚本调试"
+            if let ws = snapshot.workspaceNames.first {
+                let candidate = "\(ws)调试"
+                if candidate.count <= maxTagLength {
+                    return HeuristicTagOutcome(tag: candidate, matchSource: "heuristic")
+                }
+            }
+            return HeuristicTagOutcome(tag: "终端脚本调试", matchSource: "heuristic")
         }
         if isDocsApp(topAppLower) {
-            return "文档撰写整理"
+            return HeuristicTagOutcome(tag: "文档撰写整理", matchSource: "heuristic")
         }
         if isSpreadsheetOrSlidesApp(topAppLower) {
-            return "表格与汇报制作"
+            return HeuristicTagOutcome(tag: "表格与汇报制作", matchSource: "heuristic")
         }
         if isDesignApp(topAppLower) {
-            return "界面视觉设计"
+            return HeuristicTagOutcome(tag: "界面视觉设计", matchSource: "heuristic")
         }
         if isMeetingApp(topAppLower) {
-            return "会议沟通协作"
+            return HeuristicTagOutcome(tag: "会议沟通协作", matchSource: "heuristic")
         }
         if isIMApp(topAppLower) {
-            return "沟通协作跟进"
+            return HeuristicTagOutcome(tag: "沟通协作跟进", matchSource: "heuristic")
         }
         if isReaderApp(topAppLower) {
-            return "资料研读整理"
+            return HeuristicTagOutcome(tag: "资料研读整理", matchSource: "heuristic")
         }
         if isBrowserApp(topAppLower) {
             if combinedLower.contains("github") || combinedLower.contains("gitlab") || combinedLower.contains("commit") {
-                return "代码仓库查阅"
+                return HeuristicTagOutcome(tag: "代码仓库查阅", matchSource: "heuristic")
             }
             if combinedLower.contains("doc") || combinedLower.contains("guide") || combinedLower.contains("api") {
-                return "技术文档查阅"
+                return HeuristicTagOutcome(tag: "技术文档查阅", matchSource: "heuristic")
             }
-            return "资料调研阅读"
+            return HeuristicTagOutcome(tag: "资料调研阅读", matchSource: "heuristic")
         }
 
         // 4. Safe fallback guaranteed non-empty and <= 12 chars
         let fallback = normalizeFallback(snapshot.fallbackTaskTag)
         if fallback != "常规专注" {
-            return fallback
+            return HeuristicTagOutcome(tag: fallback, matchSource: "heuristic")
         }
-        return topAppName.isEmpty ? "深度专注工作" : "常规专注"
+        return HeuristicTagOutcome(tag: topAppName.isEmpty ? "深度专注工作" : "常规专注", matchSource: "heuristic")
     }
 
     public static func tagSegment(
@@ -428,19 +671,23 @@ public enum AutoTaskTagger {
     ) {
         let effectiveModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gpt-4o-mini" : model
         let clampedTimeout = min(defaultTimeoutSeconds, max(1.0, timeoutSeconds))
-        let fallbackTag = heuristicTag(for: snapshot)
+        let fallbackOutcome = heuristicTagOutcome(for: snapshot)
         let startedAt = Date()
 
         func finishFallback(httpStatus: Int? = nil, errorKind: String) {
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
             let result = AutoTaskTagResult(
-                tag: fallbackTag,
+                tag: fallbackOutcome.tag,
                 usedAI: false,
                 source: "heuristic",
                 latencyMs: ms,
                 httpStatus: httpStatus,
                 errorKind: errorKind,
-                model: effectiveModel
+                model: effectiveModel,
+                canonicalTaskID: fallbackOutcome.canonicalTask?.id,
+                canonicalTaskTitle: fallbackOutcome.canonicalTask?.title,
+                canonicalProject: fallbackOutcome.canonicalTask?.project,
+                tagMatchSource: fallbackOutcome.matchSource
             )
             callbackQueue.async { completion(result) }
         }
@@ -476,9 +723,10 @@ public enum AutoTaskTagger {
         if let provided = session {
             activeSession = provided
         } else {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = clampedTimeout
-            cfg.timeoutIntervalForResource = clampedTimeout
+            let cfg = DirectHTTPPolicy.makeSessionConfiguration(
+                timeout: clampedTimeout,
+                bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: url)
+            )
             activeSession = URLSession(configuration: cfg)
         }
 
@@ -509,25 +757,42 @@ public enum AutoTaskTagger {
                 return
             }
             guard let data,
-                  let parsed = parseTagFromCompletionJSON(data, fallback: fallbackTag) else {
+                  let parsed = parseCanonicalTagFromCompletionJSON(data, snapshot: snapshot, fallback: fallbackOutcome) else {
                 finishFallback(httpStatus: http.statusCode, errorKind: "parse_or_empty")
                 return
             }
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
             let result = AutoTaskTagResult(
-                tag: parsed,
+                tag: parsed.tag,
                 usedAI: true,
                 source: "ai",
                 latencyMs: ms,
                 httpStatus: http.statusCode,
                 errorKind: nil,
-                model: effectiveModel
+                model: effectiveModel,
+                canonicalTaskID: parsed.canonicalTask?.id,
+                canonicalTaskTitle: parsed.canonicalTask?.title,
+                canonicalProject: parsed.canonicalTask?.project,
+                tagMatchSource: parsed.matchSource
             )
             callbackQueue.async { completion(result) }
         }.resume()
     }
 
     // MARK: - Private helpers
+
+    private static func stripMarkdownFence(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            if let newlineIdx = s.firstIndex(of: "\n") {
+                s = String(s[s.index(after: newlineIdx)...])
+            }
+            if s.hasSuffix("```") {
+                s = String(s.dropLast(3))
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private static func normalizeFallback(_ raw: String) -> String {
         let safe = PhaseStats.sanitizeTaskTag(raw)

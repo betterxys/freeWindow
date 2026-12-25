@@ -19,12 +19,19 @@ import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import memory_integrations  # noqa: E402
 
 BASE_DIR = pathlib.Path.home() / ".freewindow"
 LOGS_DIR = BASE_DIR / "logs"
@@ -210,12 +217,20 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
     pending_auto_duration_s: int = 0
     pending_auto_hour: Optional[int] = None
     pending_auto_consumed: bool = False
+    pending_canonical_id: Optional[str] = None
+    pending_canonical_title: Optional[str] = None
+    pending_canonical_project: Optional[str] = None
+    pending_match_source: Optional[str] = None
 
     max_mid_elapsed = 0
     max_mid_tag = "常规专注"
     max_mid_ts: Optional[datetime.datetime] = None
     max_mid_hour: Optional[int] = None
     max_mid_auto = False
+    max_mid_canonical_id: Optional[str] = None
+    max_mid_canonical_title: Optional[str] = None
+    max_mid_canonical_project: Optional[str] = None
+    max_mid_match_source: Optional[str] = None
 
     manual_overrides = 0
     auto_tag_events = 0
@@ -235,6 +250,10 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
             auto_tag_events += 1
             tag = (payload.get("tag") or raw_tag).strip() or "常规专注"
             dur = max(0, _safe_int(payload.get("duration_s") or payload.get("work_elapsed_s"), 0))
+            cid = (payload.get("canonical_task_id") or "").strip() or None
+            ctitle = (payload.get("canonical_task_title") or "").strip() or None
+            cproj = (payload.get("canonical_project") or "").strip() or None
+            msrc = (payload.get("tag_match_source") or "").strip() or None
             reattributed = False
             if entries and not entries[-1]["auto_tagged"]:
                 last = entries[-1]
@@ -247,6 +266,14 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                 if close_in_time or close_in_dur:
                     last["tag"] = tag
                     last["auto_tagged"] = True
+                    if cid:
+                        last["canonical_task_id"] = cid
+                    if ctitle:
+                        last["canonical_task_title"] = ctitle
+                    if cproj:
+                        last["canonical_project"] = cproj
+                    if msrc:
+                        last["tag_match_source"] = msrc
                     reattributed = True
             if not reattributed:
                 # Flush previous unconsumed standalone auto_task_tagged if any
@@ -257,27 +284,47 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                         "ts": pending_auto_ts,
                         "hour": pending_auto_hour,
                         "auto_tagged": True,
+                        "canonical_task_id": pending_canonical_id,
+                        "canonical_task_title": pending_canonical_title,
+                        "canonical_project": pending_canonical_project,
+                        "tag_match_source": pending_match_source,
                     })
                 pending_auto_tag = tag
                 pending_auto_ts = dt
                 pending_auto_duration_s = dur
                 pending_auto_hour = hour
                 pending_auto_consumed = False
+                pending_canonical_id = cid
+                pending_canonical_title = ctitle
+                pending_canonical_project = cproj
+                pending_match_source = msrc
                 if max_mid_elapsed > 0:
                     max_mid_tag = tag
                     max_mid_auto = True
+                    max_mid_canonical_id = cid
+                    max_mid_canonical_title = ctitle
+                    max_mid_canonical_project = cproj
+                    max_mid_match_source = msrc
             continue
 
         elapsed = max(0, _safe_int(payload.get("work_elapsed_s"), 0))
         if ev in CYCLE_CLOSING_EVENTS:
             if elapsed > 0:
                 explicit_auto = (payload.get("auto_tag") or "").strip()
+                entry_cid = (payload.get("canonical_task_id") or "").strip() or None
+                entry_ctitle = (payload.get("canonical_task_title") or "").strip() or None
+                entry_cproj = (payload.get("canonical_project") or "").strip() or None
+                entry_msrc = (payload.get("tag_match_source") or "").strip() or None
                 if explicit_auto:
                     chosen_tag = explicit_auto
                     is_auto = True
                 elif pending_auto_tag and not pending_auto_consumed:
                     chosen_tag = pending_auto_tag
                     is_auto = True
+                    entry_cid = entry_cid or pending_canonical_id
+                    entry_ctitle = entry_ctitle or pending_canonical_title
+                    entry_cproj = entry_cproj or pending_canonical_project
+                    entry_msrc = entry_msrc or pending_match_source
                     pending_auto_consumed = True
                 else:
                     chosen_tag = raw_tag
@@ -288,21 +335,37 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                     "ts": dt,
                     "hour": hour,
                     "auto_tagged": is_auto,
+                    "canonical_task_id": entry_cid,
+                    "canonical_task_title": entry_ctitle,
+                    "canonical_project": entry_cproj,
+                    "tag_match_source": entry_msrc,
                 })
             max_mid_elapsed = 0
             max_mid_tag = "常规专注"
             max_mid_ts = None
             max_mid_hour = None
             max_mid_auto = False
+            max_mid_canonical_id = None
+            max_mid_canonical_title = None
+            max_mid_canonical_project = None
+            max_mid_match_source = None
         else:
             if elapsed > max_mid_elapsed:
                 max_mid_elapsed = elapsed
                 if pending_auto_tag and not pending_auto_consumed:
                     max_mid_tag = pending_auto_tag
                     max_mid_auto = True
+                    max_mid_canonical_id = pending_canonical_id
+                    max_mid_canonical_title = pending_canonical_title
+                    max_mid_canonical_project = pending_canonical_project
+                    max_mid_match_source = pending_match_source
                 else:
                     max_mid_tag = raw_tag
                     max_mid_auto = False
+                    max_mid_canonical_id = (payload.get("canonical_task_id") or "").strip() or None
+                    max_mid_canonical_title = (payload.get("canonical_task_title") or "").strip() or None
+                    max_mid_canonical_project = (payload.get("canonical_project") or "").strip() or None
+                    max_mid_match_source = (payload.get("tag_match_source") or "").strip() or None
                 max_mid_ts = dt
                 max_mid_hour = hour
 
@@ -313,6 +376,10 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
             "ts": max_mid_ts,
             "hour": max_mid_hour,
             "auto_tagged": max_mid_auto,
+            "canonical_task_id": max_mid_canonical_id,
+            "canonical_task_title": max_mid_canonical_title,
+            "canonical_project": max_mid_canonical_project,
+            "tag_match_source": max_mid_match_source,
         })
         if pending_auto_tag and not pending_auto_consumed and max_mid_tag == pending_auto_tag:
             pending_auto_consumed = True
@@ -324,43 +391,114 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
             "ts": pending_auto_ts,
             "hour": pending_auto_hour,
             "auto_tagged": True,
+            "canonical_task_id": pending_canonical_id,
+            "canonical_task_title": pending_canonical_title,
+            "canonical_project": pending_canonical_project,
+            "tag_match_source": pending_match_source,
         })
 
     stats = {
         "total_segments": len(entries),
         "auto_tagged_segments": sum(1 for e in entries if e["auto_tagged"]),
         "non_default_segments": sum(1 for e in entries if e["tag"] != "常规专注"),
+        "canonical_matched_segments": sum(1 for e in entries if e.get("canonical_task_id")),
         "auto_tag_events": auto_tag_events,
         "manual_overrides": manual_overrides,
     }
     return entries, stats
 
 
-def aggregate_task_time_bill(entries: List[dict], limit: int = 12) -> List[dict]:
-    secs_by_tag: Dict[str, int] = collections.defaultdict(int)
-    sessions_by_tag: Dict[str, int] = collections.defaultdict(int)
+def aggregate_task_time_bill(
+    entries: List[dict],
+    limit: int = 12,
+    task_index: Optional[Dict[str, dict]] = None,
+) -> List[dict]:
+    """
+    Aggregates focus seconds preferring canonical_task_id (resolved against Memory Hub task_index
+    for authoritative title & project), falling back to the automatic tag when unmatched.
+    """
+    idx = task_index or {}
+    alias_to_id: Dict[str, str] = {}
+    for tid, meta in idx.items():
+        alias_to_id[tid.lower()] = tid
+        title_l = str(meta.get("title") or "").strip().lower()
+        if title_l:
+            alias_to_id[title_l] = tid
+        for a in meta.get("aliases") or []:
+            al = str(a).strip().lower()
+            if al:
+                alias_to_id[al] = tid
+
+    buckets: Dict[Tuple[str, str], dict] = {}
+    total_secs = 0
+
     for e in entries:
         sec = max(0, _safe_int(e.get("seconds"), 0))
         if sec <= 0:
             continue
-        tag = (e.get("tag") or "").strip() or "常规专注"
-        secs_by_tag[tag] += sec
-        sessions_by_tag[tag] += 1
+        total_secs += sec
 
-    total_secs = sum(secs_by_tag.values())
+        raw_tag = (e.get("tag") or "").strip() or "常规专注"
+        cid = (e.get("canonical_task_id") or "").strip() or None
+        if not cid and raw_tag.lower() in alias_to_id:
+            cid = alias_to_id[raw_tag.lower()]
+
+        if cid:
+            key = ("canonical", cid)
+            mh = idx.get(cid)
+            display_tag = (
+                (mh.get("title") if mh else None)
+                or (e.get("canonical_task_title") or "").strip()
+                or raw_tag
+            )
+            project = (
+                (mh.get("project") if mh else None)
+                or (e.get("canonical_project") or "").strip()
+                or None
+            )
+            if key not in buckets:
+                buckets[key] = {
+                    "tag": display_tag,
+                    "seconds": 0,
+                    "sessions": 0,
+                    "canonical_task_id": cid,
+                    "canonical_project": project,
+                    "source": "memory_hub",
+                }
+            buckets[key]["seconds"] += sec
+            buckets[key]["sessions"] += 1
+        else:
+            key = ("tag", raw_tag)
+            if key not in buckets:
+                buckets[key] = {
+                    "tag": raw_tag,
+                    "seconds": 0,
+                    "sessions": 0,
+                    "canonical_task_id": None,
+                    "canonical_project": None,
+                    "source": "auto_tag",
+                }
+            buckets[key]["seconds"] += sec
+            buckets[key]["sessions"] += 1
+
     if total_secs <= 0:
         return []
 
-    ranked = sorted(secs_by_tag.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
-    return [
-        {
-            "tag": tag,
-            "minutes": round(secs / 60.0, 1),
-            "sessions": sessions_by_tag[tag],
-            "share_pct": round(secs * 100.0 / total_secs, 1),
+    ranked = sorted(buckets.values(), key=lambda b: (-b["seconds"], b["tag"]))[:limit]
+    bill: List[dict] = []
+    for b in ranked:
+        row: dict = {
+            "tag": b["tag"],
+            "minutes": round(b["seconds"] / 60.0, 1),
+            "sessions": b["sessions"],
+            "share_pct": round(b["seconds"] * 100.0 / total_secs, 1),
         }
-        for tag, secs in ranked
-    ]
+        if b["canonical_task_id"]:
+            row["canonical_task_id"] = b["canonical_task_id"]
+        if b["canonical_project"]:
+            row["canonical_project"] = b["canonical_project"]
+        bill.append(row)
+    return bill
 
 
 def format_hour_slot(hour: int) -> str:
@@ -397,10 +535,13 @@ def aggregate_rhythm_window(
     logs_dir: pathlib.Path = LOGS_DIR,
     days: int = 14,
     end_date: Optional[datetime.date] = None,
+    memory_hub_tasks_file: Optional[pathlib.Path] = None,
 ) -> dict:
     window_days = max(1, min(90, int(days)))
     ref_end = end_date or datetime.datetime.now().astimezone().date()
     ref_start = ref_end - datetime.timedelta(days=window_days - 1)
+    task_index = memory_integrations.load_memory_hub_task_index(tasks_file=memory_hub_tasks_file)
+    active_tasks_count = len(memory_integrations.load_memory_hub_tasks(tasks_file=memory_hub_tasks_file))
 
     hour_focus_seconds: Dict[int, float] = collections.defaultdict(float)
     hour_full_cycles: Dict[int, int] = collections.defaultdict(int)
@@ -420,6 +561,7 @@ def aggregate_rhythm_window(
         "total_segments": 0,
         "auto_tagged_segments": 0,
         "non_default_segments": 0,
+        "canonical_matched_segments": 0,
         "auto_tag_events": 0,
         "manual_overrides": 0,
     }
@@ -573,8 +715,8 @@ def aggregate_rhythm_window(
     posture_candidates.sort(key=lambda t: (-t[0], -t[1], t[2]))
     posture_risk_hours = sorted(t[2] for t in posture_candidates[:3])
 
-    # 4) Real project time bill
-    project_time_bill = aggregate_task_time_bill(all_task_entries, limit=12)
+    # 4) Real project time bill (canonical Memory Hub tasks prioritized)
+    project_time_bill = aggregate_task_time_bill(all_task_entries, limit=12, task_index=task_index)
 
     top_app_minutes = [
         [name, round(secs / 60.0, 1)]
@@ -590,10 +732,12 @@ def aggregate_rhythm_window(
     total_seg = agg_auto_stats["total_segments"]
     coverage_pct = round(agg_auto_stats["non_default_segments"] * 100.0 / total_seg, 1) if total_seg > 0 else 0.0
     override_pct = round(agg_auto_stats["manual_overrides"] * 100.0 / total_seg, 1) if total_seg > 0 else 0.0
+    canonical_pct = round(agg_auto_stats["canonical_matched_segments"] * 100.0 / total_seg, 1) if total_seg > 0 else 0.0
     auto_tag_stats = {
         **agg_auto_stats,
         "coverage_pct": coverage_pct,
         "override_rate_pct": override_pct,
+        "canonical_coverage_pct": canonical_pct,
     }
 
     return {
@@ -617,6 +761,7 @@ def aggregate_rhythm_window(
         "top_app_minutes": top_app_minutes,
         "im_app_minutes": im_app_minutes,
         "auto_tag_stats": auto_tag_stats,
+        "memory_hub_active_tasks_count": active_tasks_count,
     }
 
 
@@ -861,12 +1006,12 @@ def synthesize_rhythm_insights(stats: dict, cfg: dict, no_ai: bool = False) -> T
         ms = int((time.monotonic() - started) * 1000)
         kind = "http_auth" if e.code in (401, 403) else ("http_rate_limit" if e.code == 429 else f"http_{e.code}")
         return fallback, {"used_ai": False, "latency_ms": ms, "http_status": e.code, "error_kind": kind, "model": model}
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         ms = int((time.monotonic() - started) * 1000)
         return fallback, {"used_ai": False, "latency_ms": ms, "http_status": None, "error_kind": "timeout", "model": model}
     except urllib.error.URLError as e:
         ms = int((time.monotonic() - started) * 1000)
-        kind = "timeout" if isinstance(e.reason, TimeoutError) else "network_error"
+        kind = "timeout" if isinstance(e.reason, (TimeoutError, socket.timeout)) else "network_error"
         return fallback, {"used_ai": False, "latency_ms": ms, "http_status": None, "error_kind": kind, "model": model}
     except Exception:
         ms = int((time.monotonic() - started) * 1000)
@@ -921,13 +1066,16 @@ def render_rhythm_markdown(memory: dict) -> str:
         lines.append("| 任务标签 | 专注时长（分钟） | 专注段数 | 占比 |")
         lines.append("|---|---:|---:|---:|")
         for row in bill:
-            lines.append(f"| {row['tag']} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |")
+            label = row["tag"]
+            if row.get("canonical_project"):
+                label = f"{label}（{row['canonical_project']}）"
+            lines.append(f"| {label} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |")
     else:
         lines.append("- 暂无可归类专注时长记录")
 
     auto_stats = memory.get("auto_tag_stats") or {}
     lines.extend([
-        f"- 自动打标覆盖率：{auto_stats.get('coverage_pct', 0)}%（非默认标签 {auto_stats.get('non_default_segments', 0)}/{auto_stats.get('total_segments', 0)} 段，人工覆写率 {auto_stats.get('override_rate_pct', 0)}%）",
+        f"- 自动打标覆盖率：{auto_stats.get('coverage_pct', 0)}%（非默认标签 {auto_stats.get('non_default_segments', 0)}/{auto_stats.get('total_segments', 0)} 段，权威任务对齐 {auto_stats.get('canonical_coverage_pct', 0)}%，人工覆写率 {auto_stats.get('override_rate_pct', 0)}%）",
         "",
         "## 5. 跨天节律洞察与次日安排",
     ])
@@ -949,10 +1097,16 @@ def refresh_rhythm_memory(
     dry_run: bool = False,
     no_ai: bool = False,
     cfg: Optional[dict] = None,
+    memory_hub_tasks_file: Optional[pathlib.Path] = None,
 ) -> dict:
     now_local = datetime.datetime.now().astimezone()
     effective_cfg = cfg if cfg is not None else load_config(config_file)
-    stats = aggregate_rhythm_window(logs_dir=logs_dir, days=days, end_date=end_date)
+    stats = aggregate_rhythm_window(
+        logs_dir=logs_dir,
+        days=days,
+        end_date=end_date,
+        memory_hub_tasks_file=memory_hub_tasks_file,
+    )
     synthesized, ai_meta = synthesize_rhythm_insights(stats, effective_cfg, no_ai=no_ai)
 
     memory = {

@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import pathlib
+import socket
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import memory_integrations  # noqa: E402
 import rhythm_memory  # noqa: E402
 
 BASE_DIR = pathlib.Path.home() / ".freewindow"
@@ -212,7 +214,11 @@ def _parse_app_seconds(raw) -> dict:
     return {}
 
 
-def summarize_records(day_str: str, records: list) -> dict:
+def summarize_records(
+    day_str: str,
+    records: list,
+    memory_hub_tasks_file: pathlib.Path = None,
+) -> dict:
     event_counts = collections.Counter()
     task_tags = collections.Counter()
     apps_targeted = collections.Counter()
@@ -302,8 +308,9 @@ def summarize_records(day_str: str, records: list) -> dict:
     if not suggestions:
         suggestions.append("当日运行平稳，窗口切换与自动番茄钟节奏健康，继续保持。")
 
+    task_index = memory_integrations.load_memory_hub_task_index(tasks_file=memory_hub_tasks_file)
     day_task_entries, day_auto_tag_stats = rhythm_memory.compute_day_task_segments(records)
-    task_time_bill = rhythm_memory.aggregate_task_time_bill(day_task_entries, limit=10)
+    task_time_bill = rhythm_memory.aggregate_task_time_bill(day_task_entries, limit=10, task_index=task_index)
 
     return {
         "date": day_str,
@@ -364,11 +371,111 @@ def requires_no_think_reasoning_effort(model: str) -> bool:
     return any(seg.startswith(("hy4", "hunyuan")) for seg in normalized.split("#") if seg)
 
 
-def build_openai_review_payload(summary: dict, model: str, rhythm_context: dict = None) -> dict:
+def collect_hindsight_review_context(
+    summary: dict,
+    cfg: dict,
+    max_queries: int = 2,
+    timeout: float = None,
+    env: dict = None,
+    config_paths: list = None,
+    opener_factory=None,
+) -> tuple:
+    """
+    Issues at most 1-2 read-only Hindsight REST recalls for today's top tasks/projects.
+    Hard timeout defaults to 2.5s; any network/timeout/auth failure silently degrades.
+    Returns (hindsight_context_list, sanitized_meta).
+    """
+    bill = summary.get("task_time_bill") or []
+    queries = []
+    seen_topics = set()
+    for row in bill:
+        tag = str(row.get("tag") or "").strip()
+        proj = str(row.get("canonical_project") or "").strip()
+        if not tag or tag == "常规专注":
+            continue
+        topic = f"{proj} {tag}".strip() if (proj and proj.lower() not in tag.lower()) else tag
+        if topic.lower() in seen_topics:
+            continue
+        seen_topics.add(topic.lower())
+        queries.append((topic, f"{topic} 近期进展 下一步 阻塞"))
+        if len(queries) >= max(1, int(max_queries)):
+            break
+
+    if not queries:
+        for app_name, mins in (summary.get("top_app_minutes") or [])[:2]:
+            if mins >= 10 and app_name and app_name.lower() in ("cursor", "xcode", "code", "visual studio code", "terminal", "iterm2", "ghostty"):
+                queries.append((app_name, f"{app_name} 项目 近期进展 下一步"))
+                break
+
+    if not queries:
+        return [], {
+            "hindsight_used": False,
+            "hindsight_latency_ms": 0,
+            "hindsight_hits": 0,
+            "hindsight_queries": 0,
+            "hindsight_http_status": None,
+            "hindsight_error_kind": "no_query_topics",
+        }
+
+    context_entries = []
+    total_latency_ms = 0
+    total_hits = 0
+    last_http_status = None
+    last_error_kind = None
+
+    for topic, q in queries:
+        snippets, meta = memory_integrations.recall_hindsight(
+            query=q,
+            cfg=cfg,
+            timeout=timeout,
+            max_tokens=400,
+            max_snippets=2,
+            budget="low",
+            env=env,
+            config_paths=config_paths,
+            opener_factory=opener_factory,
+        )
+        total_latency_ms += int(meta.get("hindsight_latency_ms") or 0)
+        if meta.get("hindsight_http_status") is not None:
+            last_http_status = meta["hindsight_http_status"]
+        if snippets:
+            total_hits += len(snippets)
+            context_entries.append({
+                "topic": memory_integrations.sanitize_text(topic, max_len=48),
+                "snippets": snippets,
+            })
+        else:
+            err = meta.get("hindsight_error_kind")
+            if err:
+                last_error_kind = err
+            # If the endpoint is disabled, unreachable, unauthorized, or timed out on first query,
+            # avoid stacking extra latency on a second query.
+            if err in ("disabled", "timeout", "network_error", "http_auth"):
+                break
+
+    return context_entries, {
+        "hindsight_used": total_hits > 0,
+        "hindsight_latency_ms": total_latency_ms,
+        "hindsight_hits": total_hits,
+        "hindsight_queries": len(queries),
+        "hindsight_http_status": last_http_status,
+        "hindsight_error_kind": None if total_hits > 0 else last_error_kind,
+    }
+
+
+def build_openai_review_payload(
+    summary: dict,
+    model: str,
+    rhythm_context: dict = None,
+    hindsight_context: list = None,
+) -> dict:
     user_data = dict(summary)
     ctx = rhythm_context if rhythm_context is not None else summary.get("rhythm_memory_context")
     if ctx:
         user_data["rhythm_memory_context"] = ctx
+    hs_ctx = hindsight_context if hindsight_context is not None else summary.get("hindsight_context")
+    if hs_ctx:
+        user_data["hindsight_context"] = hs_ctx
 
     payload = {
         "model": model,
@@ -379,8 +486,9 @@ def build_openai_review_payload(summary: dict, model: str, rhythm_context: dict 
                 "role": "system",
                 "content": (
                     "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON（含今日完整 45 分钟专注次数 completed_full_focus_cycles、"
-                    "按自动任务标签拆解的时间账单 task_time_bill，以及可选的跨天个人节律趋势 rhythm_memory_context），输出完整、深入、具体可执行的中文晚间复盘："
-                    "先简明概括当日专注节奏、完整 45 分钟专注次数、核心任务时间投入与跨天趋势对比（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
+                    "按权威任务/自动标签拆解的时间账单 task_time_bill、可选的跨天个人节律趋势 rhythm_memory_context，以及可选的近期业务进展摘要 hindsight_context），"
+                    "输出完整、深入、具体可执行的中文晚间复盘："
+                    "先简明概括当日专注节奏、完整 45 分钟专注次数、核心任务时间投入与业务进展/跨天趋势对比（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
                     "（供用户确认后再执行，绝不自动改动代码）。结构清晰、直击重点、自然收尾，避免空泛套话。"
                 ),
             },
@@ -392,7 +500,12 @@ def build_openai_review_payload(summary: dict, model: str, rhythm_context: dict 
     return payload
 
 
-def optional_openai_review(summary: dict, cfg: dict, rhythm_context: dict = None) -> tuple:
+def optional_openai_review(
+    summary: dict,
+    cfg: dict,
+    rhythm_context: dict = None,
+    hindsight_context: list = None,
+) -> tuple:
     model = (cfg.get("openAIModel") or "gpt-4o-mini").strip() or "gpt-4o-mini"
     started = time.monotonic()
     api_key = resolve_api_key(cfg)
@@ -406,7 +519,12 @@ def optional_openai_review(summary: dict, cfg: dict, rhythm_context: dict = None
         }
 
     base = (cfg.get("openAIBaseURL") or "https://api.openai.com/v1").rstrip("/")
-    payload = build_openai_review_payload(summary, model, rhythm_context=rhythm_context)
+    payload = build_openai_review_payload(
+        summary,
+        model,
+        rhythm_context=rhythm_context,
+        hindsight_context=hindsight_context,
+    )
     req = urllib.request.Request(
         f"{base}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -414,7 +532,8 @@ def optional_openai_review(summary: dict, cfg: dict, rhythm_context: dict = None
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=OPENAI_REVIEW_TIMEOUT_SECONDS) as resp:
+        # Explicitly bypass system/env proxies for *.woa.com and 127.0.0.1 via ProxyHandler({})
+        with memory_integrations.open_url_with_proxy_policy(req, timeout=OPENAI_REVIEW_TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", 200)
             data = json.loads(resp.read().decode("utf-8"))
             first_choice = data["choices"][0]
@@ -442,12 +561,12 @@ def optional_openai_review(summary: dict, cfg: dict, rhythm_context: dict = None
         ms = int((time.monotonic() - started) * 1000)
         kind = "http_auth" if e.code in (401, 403) else ("http_rate_limit" if e.code == 429 else f"http_{e.code}")
         return None, {"used_ai": False, "latency_ms": ms, "http_status": e.code, "error_kind": kind, "model": model}
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         ms = int((time.monotonic() - started) * 1000)
         return None, {"used_ai": False, "latency_ms": ms, "http_status": None, "error_kind": "timeout", "model": model}
     except urllib.error.URLError as e:
         ms = int((time.monotonic() - started) * 1000)
-        kind = "timeout" if isinstance(e.reason, TimeoutError) else "network_error"
+        kind = "timeout" if isinstance(e.reason, (TimeoutError, socket.timeout)) else "network_error"
         return None, {"used_ai": False, "latency_ms": ms, "http_status": None, "error_kind": kind, "model": model}
     except Exception:
         ms = int((time.monotonic() - started) * 1000)
@@ -549,7 +668,10 @@ def render_markdown(summary: dict, ai_text: str = None, rhythm_context: dict = N
         md_lines.append("| 任务标签 | 专注时长（分钟） | 专注段数 | 占比 |")
         md_lines.append("|---|---:|---:|---:|")
         for row in bill:
-            md_lines.append(f"| {row['tag']} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |")
+            label = row["tag"]
+            if row.get("canonical_project"):
+                label = f"{label}（{row['canonical_project']}）"
+            md_lines.append(f"| {label} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |")
     else:
         md_lines.append("- 当日暂无可归类专注时长记录。")
 
@@ -646,7 +768,14 @@ def main(argv=None) -> int:
         summary = summarize_records(ds, records)
         if rhythm_context:
             summary["rhythm_memory_context"] = rhythm_context
-        ai_text, ai_meta = optional_openai_review(summary, cfg, rhythm_context=rhythm_context)
+        hindsight_context, hindsight_meta = collect_hindsight_review_context(summary, cfg)
+        summary["hindsight_meta"] = hindsight_meta
+        ai_text, ai_meta = optional_openai_review(
+            summary,
+            cfg,
+            rhythm_context=rhythm_context,
+            hindsight_context=hindsight_context,
+        )
         summary["ai_review_used"] = bool(ai_meta.get("used_ai"))
         summary["ai_review_meta"] = ai_meta
         if ai_text:
@@ -665,7 +794,12 @@ def main(argv=None) -> int:
                 "model": str(ai_meta.get("model", "")),
                 "caller": "nightly_review",
                 "target_date": ds,
+                "hindsight_used": str(bool(hindsight_meta.get("hindsight_used"))).lower(),
+                "hindsight_latency_ms": str(hindsight_meta.get("hindsight_latency_ms", 0)),
+                "hindsight_hits": str(hindsight_meta.get("hindsight_hits", 0)),
             }
+            if hindsight_meta.get("hindsight_error_kind"):
+                telemetry_payload["hindsight_error_kind"] = str(hindsight_meta["hindsight_error_kind"])
             if ai_meta.get("http_status") is not None:
                 telemetry_payload["http_status"] = str(ai_meta["http_status"])
             if ai_meta.get("finish_reason"):

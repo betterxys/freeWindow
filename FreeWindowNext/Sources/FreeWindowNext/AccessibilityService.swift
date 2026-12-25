@@ -112,6 +112,29 @@ final class AccessibilityService {
         return titleObj as? String
     }
 
+    /// Lightweight read-only AXDocument lookup for extracting a sanitized workspace/repo name in memory (raw path is never logged or sent).
+    func focusedWindowDocumentPath(for pid: pid_t) -> String? {
+        guard isTrusted else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        var winObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winObj) == .success,
+              let winObj,
+              let winEl = Self.asAXUIElement(winObj) else {
+            return nil
+        }
+        var docObj: AnyObject?
+        guard AXUIElementCopyAttributeValue(winEl, kAXDocumentAttribute as CFString, &docObj) == .success else {
+            return nil
+        }
+        if let str = docObj as? String, !str.isEmpty {
+            return str
+        }
+        if let url = docObj as? URL {
+            return url.absoluteString
+        }
+        return nil
+    }
+
     /// Enumerates visible standard windows sorted by real front-to-back CGWindowList Z-order.
     func visibleStandardWindows() -> [AXWindowHandle] {
         guard isTrusted else { return [] }

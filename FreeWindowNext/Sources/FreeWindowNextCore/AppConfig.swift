@@ -15,6 +15,10 @@ public struct AppConfig: Codable, Equatable {
     public var postureBaseline: PostureBaseline?
     public var petOriginX: Double?
     public var petOriginY: Double?
+    /// Optional Hindsight standard REST recall overrides (nil preserves defaults/env without polluting next-config.json).
+    public var hindsightBaseURL: String?
+    public var hindsightBank: String?
+    public var hindsightRecallEnabled: Bool?
 
     public init(
         openAIBaseURL: String = "https://api.openai.com/v1",
@@ -29,7 +33,10 @@ public struct AppConfig: Codable, Equatable {
         currentTaskTag: String = "常规专注",
         postureBaseline: PostureBaseline? = nil,
         petOriginX: Double? = nil,
-        petOriginY: Double? = nil
+        petOriginY: Double? = nil,
+        hindsightBaseURL: String? = nil,
+        hindsightBank: String? = nil,
+        hindsightRecallEnabled: Bool? = nil
     ) {
         self.openAIBaseURL = openAIBaseURL
         self.openAIModel = openAIModel
@@ -44,6 +51,9 @@ public struct AppConfig: Codable, Equatable {
         self.postureBaseline = postureBaseline
         self.petOriginX = petOriginX
         self.petOriginY = petOriginY
+        self.hindsightBaseURL = hindsightBaseURL
+        self.hindsightBank = hindsightBank
+        self.hindsightRecallEnabled = hindsightRecallEnabled
     }
 
     public func toPomodoroSettings() -> AutoPomodoroSettings {

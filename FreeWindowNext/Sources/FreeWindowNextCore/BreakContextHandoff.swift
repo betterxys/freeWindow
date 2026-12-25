@@ -113,6 +113,9 @@ public struct PreBreakContextSnapshot: Codable, Equatable {
     public let recentAppTrail: [AppTrailEntry]
     public let taskTag: String
     public var optionalUserNote: String?
+    public let workspaceName: String?
+    public let matchedTask: MemoryHubTaskCandidate?
+    public var hindsightSnippets: [String]
     public let capturedAt: Date
 
     public init(
@@ -122,6 +125,9 @@ public struct PreBreakContextSnapshot: Codable, Equatable {
         recentAppTrail: [AppTrailEntry] = [],
         taskTag: String = "常规专注",
         optionalUserNote: String? = nil,
+        workspaceName: String? = nil,
+        matchedTask: MemoryHubTaskCandidate? = nil,
+        hindsightSnippets: [String] = [],
         capturedAt: Date = Date()
     ) {
         let trimmedApp = primaryAppName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -135,6 +141,13 @@ public struct PreBreakContextSnapshot: Codable, Equatable {
         )
         self.taskTag = PhaseStats.sanitizeTaskTag(taskTag)
         self.optionalUserNote = BreakContextSanitizer.sanitizeOptionalNote(optionalUserNote)
+        self.workspaceName = workspaceName.flatMap { WorkspaceContextExtractor.sanitizeWorkspaceToken($0) }
+        self.matchedTask = matchedTask
+        self.hindsightSnippets = hindsightSnippets
+            .map { BreakContextSanitizer.sanitizeWindowTitle($0, maxLength: 120) }
+            .filter { !$0.isEmpty }
+            .prefix(3)
+            .map { $0 }
         self.capturedAt = capturedAt
     }
 
@@ -142,6 +155,42 @@ public struct PreBreakContextSnapshot: Codable, Equatable {
         var copy = self
         copy.optionalUserNote = BreakContextSanitizer.sanitizeOptionalNote(rawNote)
         return copy
+    }
+
+    public func withHindsightSnippets(_ rawSnippets: [String]) -> PreBreakContextSnapshot {
+        var copy = self
+        copy.hindsightSnippets = rawSnippets
+            .map { BreakContextSanitizer.sanitizeWindowTitle($0, maxLength: 120) }
+            .filter { !$0.isEmpty }
+            .prefix(3)
+            .map { $0 }
+        return copy
+    }
+
+    /// Builds a concise, sanitized semantic query for read-only Hindsight recall.
+    public func buildHindsightRecallQuery() -> String {
+        var parts: [String] = []
+        if let task = matchedTask {
+            if !task.title.isEmpty { parts.append(task.title) }
+            if !task.project.isEmpty { parts.append(task.project) }
+        }
+        if let ws = workspaceName, !ws.isEmpty {
+            parts.append(ws)
+        }
+        if !taskTag.isEmpty && taskTag != "常规专注" {
+            parts.append(taskTag)
+        }
+        let appDisplay = effectiveTargetAppName
+        let cleanTitle = BreakContextSanitizer.stripAppSuffix(title: sanitizedWindowTitle, appName: appDisplay)
+        if !cleanTitle.isEmpty {
+            parts.append(BreakContextSanitizer.truncate(cleanTitle, maxLength: 48))
+        }
+        if parts.isEmpty && !appDisplay.isEmpty {
+            parts.append(appDisplay)
+        }
+        var seen: Set<String> = []
+        let deduped = parts.filter { seen.insert($0.lowercased()).inserted }
+        return BreakContextSanitizer.truncate(deduped.joined(separator: " "), maxLength: 120)
     }
 
     public var effectiveTargetAppName: String {
@@ -176,6 +225,23 @@ public struct PreBreakContextSnapshot: Codable, Equatable {
             "当前任务标签: \(taskTag)",
             "近5分钟主要应用轨迹: \(trailLine.isEmpty ? "无" : trailLine)"
         ]
+        if let ws = workspaceName, !ws.isEmpty {
+            lines.append("工作区/仓库名: \(ws)")
+        }
+        if let task = matchedTask {
+            var taskDesc = task.title
+            if !task.project.isEmpty {
+                taskDesc = "[\(task.project)] \(taskDesc)"
+            }
+            lines.append("权威活跃任务: \(taskDesc)")
+            if let next = task.nextStep, !next.isEmpty {
+                lines.append("任务下一步(来自MemoryHub): \(next)")
+            }
+        }
+        if !hindsightSnippets.isEmpty {
+            let joined = hindsightSnippets.prefix(3).joined(separator: "；")
+            lines.append("近期相关记忆背景(脱敏摘要): \(BreakContextSanitizer.truncate(joined, maxLength: 280))")
+        }
         if let note = optionalUserNote, !note.isEmpty {
             lines.append("用户手动备忘(最高优先级，回来直接接这件事): \(note)")
         } else {
@@ -221,6 +287,10 @@ public struct HandoffRefinementResult: Equatable {
     public let httpStatus: Int?
     public let errorKind: String?
     public let model: String
+    public let hindsightUsed: Bool
+    public let hindsightLatencyMs: Int
+    public let hindsightHits: Int
+    public let hindsightErrorKind: String?
 
     public init(
         card: ResumeHandoffCard,
@@ -228,7 +298,11 @@ public struct HandoffRefinementResult: Equatable {
         latencyMs: Int,
         httpStatus: Int? = nil,
         errorKind: String? = nil,
-        model: String
+        model: String,
+        hindsightUsed: Bool = false,
+        hindsightLatencyMs: Int = 0,
+        hindsightHits: Int = 0,
+        hindsightErrorKind: String? = nil
     ) {
         self.card = card
         self.usedAI = usedAI
@@ -236,6 +310,32 @@ public struct HandoffRefinementResult: Equatable {
         self.httpStatus = httpStatus
         self.errorKind = errorKind
         self.model = model
+        self.hindsightUsed = hindsightUsed
+        self.hindsightLatencyMs = hindsightLatencyMs
+        self.hindsightHits = hindsightHits
+        self.hindsightErrorKind = hindsightErrorKind
+    }
+
+    /// Sanitized telemetry payload safe for JSONL logs (never includes recall text or secrets).
+    public func sanitizedLogPayload() -> [String: String] {
+        var dict: [String: String] = [
+            "used_ai": usedAI ? "true" : "false",
+            "latency_ms": String(latencyMs),
+            "model": model,
+            "hindsight_used": hindsightUsed ? "true" : "false",
+            "hindsight_latency_ms": String(hindsightLatencyMs),
+            "hindsight_hits": String(hindsightHits),
+        ]
+        if let httpStatus {
+            dict["http_status"] = String(httpStatus)
+        }
+        if let errorKind, !errorKind.isEmpty {
+            dict["error_kind"] = errorKind
+        }
+        if let hindsightErrorKind, !hindsightErrorKind.isEmpty {
+            dict["hindsight_error_kind"] = hindsightErrorKind
+        }
+        return dict
     }
 }
 
@@ -463,6 +563,7 @@ public final class BreakContextHandoffService {
     public let outcomeTracker: HandoffOutcomeTracker
     private let transport: HTTPTransport
     private let envKeyProvider: () -> String?
+    private let hindsightClient: HindsightRecallClient?
     private let stateLock = NSLock()
 
     private var currentSnapshot: PreBreakContextSnapshot?
@@ -473,10 +574,12 @@ public final class BreakContextHandoffService {
     public init(
         outcomeTracker: HandoffOutcomeTracker = HandoffOutcomeTracker(),
         envKeyProvider: (() -> String?)? = nil,
+        hindsightClient: HindsightRecallClient? = nil,
         transport: HTTPTransport? = nil
     ) {
         self.outcomeTracker = outcomeTracker
         self.envKeyProvider = envKeyProvider ?? { ProcessInfo.processInfo.environment["OPENAI_API_KEY"] }
+        self.hindsightClient = hindsightClient
         self.transport = transport ?? Self.defaultHTTPTransport
     }
 
@@ -486,9 +589,10 @@ public final class BreakContextHandoffService {
         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void
     ) {
         let clamped = max(0.5, min(maxTimeoutSeconds, timeout))
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = clamped
-        cfg.timeoutIntervalForResource = clamped
+        let cfg = DirectHTTPPolicy.makeSessionConfiguration(
+            timeout: clamped,
+            bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: request.url)
+        )
         let session = URLSession(configuration: cfg)
         session.dataTask(with: request) { data, response, error in
             defer { session.finishTasksAndInvalidate() }
@@ -605,7 +709,8 @@ public final class BreakContextHandoffService {
         stateLock.unlock()
     }
 
-    /// One-shot asynchronous refinement with <= 8s hard timeout and automatic local fallback.
+    /// One-shot asynchronous refinement with optional read-only Hindsight recall (<=2.5s),
+    /// <= 8s hard timeout on LLM refinement, and automatic local fallback.
     public func refineCard(
         snapshot: PreBreakContextSnapshot,
         config: AppConfig,
@@ -614,11 +719,56 @@ public final class BreakContextHandoffService {
         now: Date = Date(),
         completion: @escaping (HandoffRefinementResult) -> Void
     ) {
+        if let hsClient = hindsightClient, snapshot.hindsightSnippets.isEmpty {
+            let recallQuery = snapshot.buildHindsightRecallQuery()
+            if !recallQuery.isEmpty {
+                hsClient.recall(query: recallQuery) { [weak self] outcome in
+                    guard let self else { return }
+                    let enriched = outcome.used && !outcome.snippets.isEmpty
+                        ? snapshot.withHindsightSnippets(outcome.snippets)
+                        : snapshot
+                    self.performLLMRefinement(
+                        snapshot: enriched,
+                        config: config,
+                        apiKey: apiKey,
+                        timeoutSeconds: timeoutSeconds,
+                        now: now,
+                        hindsightOutcome: outcome,
+                        completion: completion
+                    )
+                }
+                return
+            }
+        }
+        performLLMRefinement(
+            snapshot: snapshot,
+            config: config,
+            apiKey: apiKey,
+            timeoutSeconds: timeoutSeconds,
+            now: now,
+            hindsightOutcome: nil,
+            completion: completion
+        )
+    }
+
+    private func performLLMRefinement(
+        snapshot: PreBreakContextSnapshot,
+        config: AppConfig,
+        apiKey: String?,
+        timeoutSeconds: TimeInterval,
+        now: Date,
+        hindsightOutcome: HindsightRecallOutcome?,
+        completion: @escaping (HandoffRefinementResult) -> Void
+    ) {
         let model = config.openAIModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "gpt-4o-mini"
             : config.openAIModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let startedAt = Date()
         let clampedTimeout = max(0.5, min(Self.maxTimeoutSeconds, timeoutSeconds))
+        let hsUsed = hindsightOutcome?.used ?? !snapshot.hindsightSnippets.isEmpty
+        let hsLatency = hindsightOutcome?.latencyMs ?? 0
+        let hsHits = hindsightOutcome?.hits ?? snapshot.hindsightSnippets.count
+        let hsError = hindsightOutcome?.errorKind
 
         func finishFallback(httpStatus: Int? = nil, errorKind: String) {
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
@@ -630,7 +780,11 @@ public final class BreakContextHandoffService {
                     latencyMs: ms,
                     httpStatus: httpStatus,
                     errorKind: errorKind,
-                    model: model
+                    model: model,
+                    hindsightUsed: hsUsed,
+                    hindsightLatencyMs: hsLatency,
+                    hindsightHits: hsHits,
+                    hindsightErrorKind: hsError
                 )
             )
         }
@@ -705,7 +859,11 @@ public final class BreakContextHandoffService {
                     latencyMs: ms,
                     httpStatus: http.statusCode,
                     errorKind: nil,
-                    model: model
+                    model: model,
+                    hindsightUsed: hsUsed,
+                    hindsightLatencyMs: hsLatency,
+                    hindsightHits: hsHits,
+                    hindsightErrorKind: hsError
                 )
             )
         }
@@ -780,6 +938,10 @@ public final class BreakContextHandoffService {
 
         if let note = snapshot.optionalUserNote, !note.isEmpty {
             headline = buildUserNoteHeadline(snapshot: snapshot, note: note)
+        } else if let task = snapshot.matchedTask, let next = task.nextStep, !next.isEmpty {
+            let shortTask = BreakContextSanitizer.truncate(task.compactDisplayTag(maxLength: 14), maxLength: 14)
+            let shortNext = BreakContextSanitizer.truncate(next, maxLength: 28)
+            headline = "休息前推进「\(shortTask)」，回来直接：\(shortNext)"
         } else {
             let cleanTitle = BreakContextSanitizer.stripAppSuffix(
                 title: snapshot.sanitizedWindowTitle,

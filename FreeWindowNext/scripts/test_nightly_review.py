@@ -143,12 +143,18 @@ class NightlyReviewTests(unittest.TestCase):
 
         captured = {}
 
-        def fake_urlopen(req, timeout=None):
-            captured["timeout"] = timeout
-            captured["body"] = json.loads(req.data.decode("utf-8"))
-            return FakeResp()
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured["timeout"] = timeout
+                captured["url"] = req.full_url
+                captured["body"] = json.loads(req.data.decode("utf-8"))
+                return FakeResp()
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        def fake_build_opener(*handlers):
+            captured["handlers"] = handlers
+            return FakeOpener()
+
+        with mock.patch("urllib.request.build_opener", side_effect=fake_build_opener):
             text, meta = nr.optional_openai_review(
                 {"date": "2026-12-25"},
                 {"openAIApiKey": "test-key", "openAIBaseURL": "https://tokenlink.woa.com/openapi/v1", "openAIModel": "hy4"},
@@ -162,6 +168,8 @@ class NightlyReviewTests(unittest.TestCase):
         self.assertGreaterEqual(captured["timeout"], 15)
         self.assertEqual(captured["body"]["max_tokens"], nr.OPENAI_REVIEW_MAX_TOKENS)
         self.assertEqual(captured["body"]["reasoning_effort"], "no_think")
+        self.assertEqual(len(captured["handlers"]), 1)
+        self.assertEqual(captured["handlers"][0].proxies, {})
 
     def test_task_time_bill_and_rhythm_context_in_prompt_and_markdown(self):
         records = [
@@ -259,7 +267,7 @@ class NightlyReviewTests(unittest.TestCase):
                  mock.patch.object(nr, "STATE_FILE", state_file), \
                  mock.patch.object(nr, "RHYTHM_MEMORY_FILE", mem_json), \
                  mock.patch.object(nr, "RHYTHM_MEMORY_MD_FILE", mem_md), \
-                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False), \
+                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": "", "HINDSIGHT_DISABLED": "1"}, clear=False), \
                  mock.patch.object(nr, "read_keychain_api_key_interactive_only", return_value=""), \
                  mock.patch.object(nr.rhythm_memory, "read_keychain_api_key_interactive_only", return_value=""):
                 # Dry-run: must NOT write rhythm-memory files

@@ -13,7 +13,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let powerMonitor = PowerSourceMonitor()
     private let thrashDetector = CrossScreenThrashDetector()
     private let flowDetector = FlowStateDetector()
-    private let handoffService = BreakContextHandoffService()
+    private let memoryHubLoader = MemoryHubContextLoader()
+    private lazy var hindsightClient = HindsightRecallClient(configProvider: { [weak self] in
+        HindsightClientConfig.resolve(appConfig: self?.config)
+    })
+    private lazy var handoffService = BreakContextHandoffService(hindsightClient: hindsightClient)
     private let rhythmMemoryStore = RhythmMemoryStore()
     private let workspaceOrchestrator = WorkspaceOrchestrator()
     private lazy var engine = AutoPomodoroEngine(settings: config.toPomodoroSettings())
@@ -35,8 +39,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // AI-Native v2 lightweight runtime context (strictly sanitized, never raw secrets)
     private var recentTrailSamples: [(ts: TimeInterval, appName: String, bundleID: String)] = []
     private var phaseSanitizedTitles: [String] = []
+    private var phaseTitleWeights: [String: Int] = [:]
+    private var phaseWorkspaceWeights: [String: Int] = [:]
     private var lastTitleSampleAt: TimeInterval = 0
     private var preBreakCachedSnapshot: PreBreakContextSnapshot?
+    private var lastMatchedTask: MemoryHubTaskCandidate?
     private var lastBreakStartedFromFlowGraceAt: TimeInterval?
     private var lastLoggedBusyIntent: BusyIntent = .idle
     private var lastAutoTagInfo: (tag: String, taggedAt: TimeInterval)?
@@ -602,6 +609,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let preBreakSnap = capturePreBreakContextSnapshot(live: live)
                 let segmentAppSeconds = stats.appSeconds
                 let segmentTitles = phaseSanitizedTitles
+                let segmentTitleWeights = phaseTitleWeights
+                let segmentWorkspaces = rankedPhaseWorkspaces()
                 camera.stopImmediately()
                 pet.dismissSceneNudge(reason: "dismissed", notify: false)
                 overlay.present(stats: stats, isLongBreak: isLong, remainingText: formatClock(dur), config: config)
@@ -609,11 +618,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     snapshot: preBreakSnap,
                     config: config,
                     apiKey: OpenAIAdvisorClient.resolveAPIKey(config: config)
-                )
+                ) { [weak self] result in
+                    guard let self else { return }
+                    DispatchQueue.main.async {
+                        self.logger.log(
+                            event: "break_handoff_refined",
+                            taskTag: self.config.currentTaskTag,
+                            payload: result.sanitizedLogPayload()
+                        )
+                    }
+                }
                 if actualElapsed >= 300 {
                     runAutoTaskTaggingAsync(
                         appSeconds: segmentAppSeconds,
                         sanitizedTitles: segmentTitles,
+                        titleWeights: segmentTitleWeights,
+                        workspaceNames: segmentWorkspaces,
                         durationSeconds: actualElapsed,
                         trigger: "break_started"
                     )
@@ -694,12 +714,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let appJson = stats.compactAppSecondsJSON()
                 let segmentAppSeconds = stats.appSeconds
                 let segmentTitles = phaseSanitizedTitles
+                let segmentTitleWeights = phaseTitleWeights
+                let segmentWorkspaces = rankedPhaseWorkspaces()
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
                 if prevElapsed >= 300 {
                     runAutoTaskTaggingAsync(
                         appSeconds: segmentAppSeconds,
                         sanitizedTitles: segmentTitles,
+                        titleWeights: segmentTitleWeights,
+                        workspaceNames: segmentWorkspaces,
                         durationSeconds: prevElapsed,
                         trigger: "natural_break_reset"
                     )
@@ -747,8 +771,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func resetPhaseStats() {
         stats = PhaseStats(taskTag: config.currentTaskTag, focusMinutes: config.workMinutes)
         phaseSanitizedTitles.removeAll()
+        phaseTitleWeights.removeAll()
+        phaseWorkspaceWeights.removeAll()
         recentTrailSamples.removeAll()
         lastTitleSampleAt = 0
+    }
+
+    private func rankedPhaseWorkspaces(limit: Int = 5) -> [String] {
+        phaseWorkspaceWeights
+            .filter { $0.value > 0 }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map(\.key)
     }
 
     private func handleFlowAssessmentSideEffects(_ assessment: FlowAssessment) {
@@ -803,14 +840,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            AccessibilityService.shared.isTrusted,
            (nowWall - lastTitleSampleAt) >= 10.0 {
             lastTitleSampleAt = nowWall
-            if let rawTitle = AccessibilityService.shared.focusedWindowTitle(for: pid) {
+            let rawTitle = AccessibilityService.shared.focusedWindowTitle(for: pid)
+            let docPath = AccessibilityService.shared.focusedWindowDocumentPath(for: pid)
+            if let rawTitle {
                 let sanitized = BreakContextSanitizer.sanitizeWindowTitle(rawTitle)
-                if !sanitized.isEmpty && phaseSanitizedTitles.last != sanitized {
-                    phaseSanitizedTitles.append(sanitized)
-                    if phaseSanitizedTitles.count > 24 {
-                        phaseSanitizedTitles.removeFirst(phaseSanitizedTitles.count - 24)
+                if !sanitized.isEmpty {
+                    phaseTitleWeights[sanitized, default: 0] += 10
+                    if phaseTitleWeights.count > 48 {
+                        if let lowest = phaseTitleWeights.min(by: { $0.value < $1.value })?.key {
+                            phaseTitleWeights.removeValue(forKey: lowest)
+                        }
+                    }
+                    if phaseSanitizedTitles.last != sanitized {
+                        phaseSanitizedTitles.append(sanitized)
+                        if phaseSanitizedTitles.count > 24 {
+                            phaseSanitizedTitles.removeFirst(phaseSanitizedTitles.count - 24)
+                        }
                     }
                 }
+            }
+            if let ws = WorkspaceContextExtractor.extractWorkspaceName(
+                appName: appName,
+                windowTitle: rawTitle,
+                documentPath: docPath
+            ) {
+                phaseWorkspaceWeights[ws, default: 0] += 10
             }
         }
     }
@@ -848,6 +902,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let focusedTitle: String? = (frontApp != nil && AccessibilityService.shared.isTrusted)
             ? AccessibilityService.shared.focusedWindowTitle(for: frontApp!.processIdentifier)
             : phaseSanitizedTitles.last
+        let docPath: String? = (frontApp != nil && AccessibilityService.shared.isTrusted)
+            ? AccessibilityService.shared.focusedWindowDocumentPath(for: frontApp!.processIdentifier)
+            : nil
+        let currentWorkspace = WorkspaceContextExtractor.extractWorkspaceName(
+            appName: frontName,
+            windowTitle: focusedTitle,
+            documentPath: docPath
+        ) ?? rankedPhaseWorkspaces(limit: 1).first
+
+        let activeCandidates = memoryHubLoader.loadActiveTasks()
+        var mergedWorkspaces = rankedPhaseWorkspaces(limit: 4)
+        if let currentWorkspace, !mergedWorkspaces.contains(currentWorkspace) {
+            mergedWorkspaces.insert(currentWorkspace, at: 0)
+        }
+        var liveWeights = phaseTitleWeights
+        if let focusedTitle {
+            let safeFocused = BreakContextSanitizer.sanitizeWindowTitle(focusedTitle)
+            if !safeFocused.isEmpty {
+                liveWeights[safeFocused, default: 0] += 20
+            }
+        }
+        let matchedCandidate: MemoryHubTaskCandidate? =
+            MemoryHubTaskMatcher.match(
+                candidates: activeCandidates,
+                workspaceNames: mergedWorkspaces,
+                weightedKeywords: liveWeights,
+                fallbackKeywords: [config.currentTaskTag]
+            )?.candidate
+            ?? lastMatchedTask
 
         return PreBreakContextSnapshot(
             primaryAppName: frontName,
@@ -856,6 +939,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recentAppTrail: buildRecentAppTrail(nowWall: nowWall),
             taskTag: config.currentTaskTag,
             optionalUserNote: overlay.currentOptionalNote,
+            workspaceName: currentWorkspace,
+            matchedTask: matchedCandidate,
             capturedAt: nowDate
         )
     }
@@ -863,15 +948,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runAutoTaskTaggingAsync(
         appSeconds: [String: Int],
         sanitizedTitles: [String],
+        titleWeights: [String: Int],
+        workspaceNames: [String],
         durationSeconds: Int,
         trigger: String
     ) {
-        let snapshot = TaskSegmentSnapshot.fromRawWindowTitles(
-            appSeconds: appSeconds,
-            rawWindowTitles: sanitizedTitles,
-            durationSeconds: durationSeconds,
-            fallbackTaskTag: config.currentTaskTag
-        )
+        let activeCandidates = memoryHubLoader.loadActiveTasks()
+        let snapshot: TaskSegmentSnapshot
+        if !titleWeights.isEmpty {
+            snapshot = TaskSegmentSnapshot.fromWeightedSamples(
+                appSeconds: appSeconds,
+                titleWeights: titleWeights,
+                workspaceNames: workspaceNames,
+                durationSeconds: durationSeconds,
+                fallbackTaskTag: config.currentTaskTag,
+                memoryHubCandidates: activeCandidates
+            )
+        } else {
+            snapshot = TaskSegmentSnapshot(
+                appSeconds: appSeconds,
+                windowTitleKeywords: sanitizedTitles,
+                workspaceNames: workspaceNames,
+                memoryHubCandidates: activeCandidates,
+                durationSeconds: durationSeconds,
+                fallbackTaskTag: config.currentTaskTag
+            )
+        }
         let apiKey = OpenAIAdvisorClient.resolveAPIKey(config: config)
         let cfgCopy = config
         AutoTaskTagger.tagSegment(
@@ -880,6 +982,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             apiKey: apiKey
         ) { [weak self] result in
             guard let self else { return }
+            if let matchedID = result.canonicalTaskID,
+               let cand = MemoryHubTaskMatcher.findByID(matchedID, in: activeCandidates) {
+                self.lastMatchedTask = cand
+            }
             self.logger.log(
                 event: "auto_task_tagged",
                 taskTag: result.tag,
@@ -889,7 +995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .exposed(
                     feature: .autoTaskTagger,
                     trigger: trigger,
-                    context: "source=\(result.source);tag=\(result.tag);used_ai=\(result.usedAI)"
+                    context: result.telemetryPayload(trigger: trigger)["context"] ?? "source=\(result.source);tag=\(result.tag)"
                 ),
                 taskTag: result.tag
             )

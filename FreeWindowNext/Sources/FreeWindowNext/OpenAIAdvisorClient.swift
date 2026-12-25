@@ -124,9 +124,10 @@ final class OpenAIAdvisorClient {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.httpBody = httpBody
 
-        let sessionCfg = URLSessionConfiguration.ephemeral
-        sessionCfg.timeoutIntervalForRequest = min(8.0, timeoutSeconds)
-        sessionCfg.timeoutIntervalForResource = min(8.0, timeoutSeconds)
+        let sessionCfg = DirectHTTPPolicy.makeSessionConfiguration(
+            timeout: min(8.0, timeoutSeconds),
+            bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: url)
+        )
         let session = URLSession(configuration: sessionCfg)
 
         session.dataTask(with: req) { data, response, error in
