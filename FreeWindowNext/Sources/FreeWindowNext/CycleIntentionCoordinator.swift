@@ -63,6 +63,7 @@ final class CycleIntentionCoordinator {
 
     var isEnabled: Bool { stateMachine.config.enabled }
     var isOverlayPresented: Bool { overlayController.isVisible || stateMachine.isOverlayPresented }
+    var lastExternalDismissUptime: TimeInterval? { overlayController.lastExternalDismissAt }
     var isAwaitingOrStandby: Bool { stateMachine.isAwaitingOrStandby }
     var lockedIntention: LockedCycleIntention? { stateMachine.lockedIntention }
     var hasActiveUserLockedFocus: Bool { stateMachine.lockedIntention?.hasConcreteFocus ?? false }
@@ -430,6 +431,29 @@ final class CycleIntentionCoordinator {
 
     func dismissOverlayImmediately() {
         overlayController.dismiss()
+    }
+
+    /// Smoothly dismisses the currently open task board overlay via toggle (e.g. PetHUD double-click),
+    /// restoring any previously locked focus intact.
+    func dismissOverlayByToggle(nowDate: Date = Date()) {
+        if stateMachine.isOverlayPresented {
+            let hour = Calendar.current.component(.hour, from: nowDate)
+            let actions = stateMachine.dismissOverlayByToggle(
+                at: nowDate.timeIntervalSince1970,
+                hour: hour,
+                fallbackTaskTag: fallbackTaskTagProvider(),
+                feedbackStore: feedbackStore
+            )
+            if !actions.isEmpty {
+                apply(actions)
+                onGateVisibilityChanged?()
+                return
+            }
+        }
+        if overlayController.isVisible {
+            overlayController.dismiss()
+            onGateVisibilityChanged?()
+        }
     }
 
     // MARK: - Private Decision & Candidate Pipeline

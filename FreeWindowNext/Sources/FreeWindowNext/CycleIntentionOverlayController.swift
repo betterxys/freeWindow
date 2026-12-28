@@ -1352,6 +1352,9 @@ final class CycleIntentionOverlayController {
     private var undoRemainingTime: TimeInterval = 0
     private var lastUndoTickDate: Date?
     private weak var previouslyActiveApp: NSRunningApplication?
+    private var visibilityAnimationToken: UInt64 = 0
+    private var isDismissing: Bool = false
+    private(set) var lastExternalDismissAt: TimeInterval?
 
     var onSelectionConfirmed: (([String], [String], Bool) -> Void)?
     var onPromoteAndStart: ((IntentionCandidate, Bool) -> Void)?
@@ -1368,7 +1371,7 @@ final class CycleIntentionOverlayController {
     var onDeleteRuleRequested: ((DeterministicTaskRule) -> Void)?
 
     var isVisible: Bool {
-        panel?.isVisible ?? false
+        (panel?.isVisible ?? false) && !isDismissing
     }
 
     var rememberWorkspaceRuleChecked: Bool {
@@ -1569,10 +1572,17 @@ final class CycleIntentionOverlayController {
         }
     }
 
-    func dismiss() {
+    func dismiss(external: Bool = false) {
         clearUndoBanner(shouldResize: false)
         removeKeyMonitor()
-        guard let panel, panel.isVisible else { return }
+        guard let panel, panel.isVisible, !isDismissing else { return }
+
+        visibilityAnimationToken &+= 1
+        let token = visibilityAnimationToken
+        isDismissing = true
+        if external {
+            lastExternalDismissAt = ProcessInfo.processInfo.systemUptime
+        }
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let duration: TimeInterval = reduceMotion ? 0.10 : 0.12
@@ -1583,11 +1593,15 @@ final class CycleIntentionOverlayController {
             ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0.0
-        }, completionHandler: { [weak panel] in
-            panel?.orderOut(nil)
-            panel?.alphaValue = 1.0
-            if let app = returnApp, !app.isTerminated {
-                app.activate(options: [])
+        }, completionHandler: { [weak self, weak panel] in
+            DispatchQueue.main.async {
+                guard let self, self.visibilityAnimationToken == token else { return }
+                self.isDismissing = false
+                panel?.orderOut(nil)
+                panel?.alphaValue = 1.0
+                if let app = returnApp, !app.isTerminated {
+                    app.activate(options: [])
+                }
             }
         })
     }
@@ -1647,6 +1661,8 @@ final class CycleIntentionOverlayController {
     // MARK: - Presentation & Deterministic Sizing
 
     private func presentPanel(_ panel: KeyableIntentionPanel, on screen: NSScreen, animateEntrance: Bool) {
+        visibilityAnimationToken &+= 1
+        isDismissing = false
         let targetFrame = computeTargetFrame(on: screen)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 

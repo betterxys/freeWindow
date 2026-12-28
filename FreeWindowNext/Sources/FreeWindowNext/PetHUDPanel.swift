@@ -743,6 +743,7 @@ private final class NonActivatingHoverPanel: NSPanel {
 private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
     var shouldPassClickToSwiftUI: ((NSPoint) -> Bool)?
     var onCapsuleTapped: (() -> Void)?
+    var onCapsuleDoubleClicked: (() -> Void)?
     var buildContextMenu: (() -> NSMenu)?
     var onMainCardHoverChanged: ((Bool) -> Void)?
     var onInteractionStarted: (() -> Void)?
@@ -751,6 +752,7 @@ private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
 
     private var hoverTrackingArea: NSTrackingArea?
     private var isHoveringMainCard: Bool = false
+    private let clickClassifier = PetHUDClickGestureClassifier()
 
     override var mouseDownCanMoveWindow: Bool { true }
 
@@ -816,22 +818,44 @@ private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
         onInteractionStarted?()
 
         let pt = convert(event.locationInWindow, from: nil)
-        if shouldPassClickToSwiftUI?(pt) == true {
+        let hitUpperCard = shouldPassClickToSwiftUI?(pt) == true
+        let screenPoint = window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+        let action = clickClassifier.classifyMouseDown(
+            isPrimaryLeftButton: event.type == .leftMouseDown && event.buttonNumber == 0,
+            isControlModified: event.modifierFlags.contains(.control),
+            clickCount: event.clickCount,
+            isUpperInteractiveCardHit: hitUpperCard,
+            screenX: Double(screenPoint.x),
+            screenY: Double(screenPoint.y)
+        )
+
+        switch action {
+        case .passToUpperCard:
             super.mouseDown(with: event)
             return
-        }
-        onDragStateChanged?(true)
-        defer { onDragStateChanged?(false) }
-        let startOrigin = window?.frame.origin ?? .zero
-        window?.performDrag(with: event)
-        let endOrigin = window?.frame.origin ?? .zero
-        if hypot(endOrigin.x - startOrigin.x, endOrigin.y - startOrigin.y) < 2.0 {
-            onCapsuleTapped?()
+        case .doubleClickToggleTaskBoard:
+            onCapsuleDoubleClicked?()
+            return
+        case .ignore:
+            return
+        case .startDrag:
+            onDragStateChanged?(true)
+            defer { onDragStateChanged?(false) }
+            let startOrigin = window?.frame.origin ?? .zero
+            window?.performDrag(with: event)
+            let endOrigin = window?.frame.origin ?? .zero
+            if clickClassifier.completeDrag(
+                deltaX: Double(endOrigin.x - startOrigin.x),
+                deltaY: Double(endOrigin.y - startOrigin.y)
+            ) {
+                onCapsuleTapped?()
+            }
         }
     }
 
     override func rightMouseDown(with event: NSEvent) {
         isHoveringMainCard = false
+        clickClassifier.reset()
         onInteractionStarted?()
 
         if let menu = buildContextMenu?() {
@@ -881,8 +905,14 @@ final class PetHUDController: NSObject {
     var onToggleDND: (() -> Void)?
     var onOpenTagEditor: (() -> Void)?
     var onOpenCycleIntention: (() -> Void)?
+    var onDismissCycleIntention: (() -> Void)?
+    var isCycleIntentionOverlayVisible: (() -> Bool)?
+    var lastOverlayExternalDismissAt: (() -> TimeInterval?)?
+    var shouldSuppressHoverPopover: (() -> Bool)?
     var onOpenPreferences: (() -> Void)?
     var onPositionChanged: ((CGPoint) -> Void)?
+
+    private var lastOpenedOverlayBySingleTapAt: TimeInterval?
 
     deinit {
         bubbleTimer?.invalidate()
@@ -1048,7 +1078,15 @@ final class PetHUDController: NSObject {
         }
         hosting.onCapsuleTapped = { [weak self] in
             guard let self, self.model.isAwaitingIntention else { return }
+            if self.isCycleIntentionOverlayVisible?() == true {
+                return
+            }
+            self.hideHoverPopover(animated: false)
+            self.lastOpenedOverlayBySingleTapAt = ProcessInfo.processInfo.systemUptime
             self.onOpenCycleIntention?()
+        }
+        hosting.onCapsuleDoubleClicked = { [weak self] in
+            self?.handleCapsuleDoubleClicked()
         }
         hosting.buildContextMenu = { [weak self] in
             self?.makeContextMenu() ?? NSMenu()
@@ -1231,6 +1269,28 @@ final class PetHUDController: NSObject {
         onOpenCycleIntention?()
     }
 
+    private func handleCapsuleDoubleClicked() {
+        hideHoverPopover(animated: false)
+        hostingView?.resetHoverState()
+        let now = ProcessInfo.processInfo.systemUptime
+        let decision = PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+            isOverlayCurrentlyPresented: isCycleIntentionOverlayVisible?() ?? false,
+            now: now,
+            lastOpenedByPetSingleTapAt: lastOpenedOverlayBySingleTapAt,
+            lastDismissedExternallyAt: lastOverlayExternalDismissAt?()
+        )
+        switch decision {
+        case .open:
+            lastOpenedOverlayBySingleTapAt = nil
+            onOpenCycleIntention?()
+        case .dismiss:
+            lastOpenedOverlayBySingleTapAt = nil
+            onDismissCycleIntention?()
+        case .keepOpenFromRecentSingleTap, .ignoreRecentDismissFlicker:
+            break
+        }
+    }
+
     @objc private func handleOpenTagEditor() {
         hideHoverPopover(animated: false)
         onOpenTagEditor?()
@@ -1408,6 +1468,10 @@ final class PetHUDController: NSObject {
 
     /// Refreshes hover popover text and position when live countdown/metadata updates during hover.
     func refreshHoverPopoverIfVisible() {
+        if shouldSuppressHoverPopover?() == true {
+            hideHoverPopover(animated: false)
+            return
+        }
         guard isHoverPopoverVisible,
               let panel,
               panel.isVisible,
@@ -1428,6 +1492,10 @@ final class PetHUDController: NSObject {
 
         guard hovering else {
             hideHoverPopover(animated: true)
+            return
+        }
+        if shouldSuppressHoverPopover?() == true {
+            hideHoverPopover(animated: false)
             return
         }
         guard !isHiddenState, !isDraggingPanel, panel?.isVisible == true else {
@@ -1579,6 +1647,7 @@ final class PetHUDController: NSObject {
     private func presentHoverPopoverIfStillHovering() {
         guard !isHiddenState,
               !isDraggingPanel,
+              shouldSuppressHoverPopover?() != true,
               panel?.isVisible == true,
               isMouseCurrentlyOverMainCard() else {
             return

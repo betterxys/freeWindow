@@ -258,6 +258,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet.onToggleDND = { [weak self] in self?.toggleDND() }
         pet.onOpenTagEditor = { [weak self] in self?.promptTaskTag() }
         pet.onOpenCycleIntention = { [weak self] in self?.openCycleIntentionOverlayManually() }
+        pet.onDismissCycleIntention = { [weak self] in self?.cycleIntention.dismissOverlayByToggle() }
+        pet.isCycleIntentionOverlayVisible = { [weak self] in self?.cycleIntention.isOverlayPresented ?? false }
+        pet.lastOverlayExternalDismissAt = { [weak self] in self?.cycleIntention.lastExternalDismissUptime }
+        pet.shouldSuppressHoverPopover = { [weak self] in self?.cycleIntention.isOverlayPresented ?? false }
         pet.onOpenPreferences = { [weak self] in self?.openPreferences() }
         pet.onPositionChanged = { [weak self] pt in
             guard let self else { return }
@@ -444,6 +448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         cycleIntention.onGateVisibilityChanged = { [weak self] in
             guard let self else { return }
+            if self.cycleIntention.isOverlayPresented {
+                self.pet.hideHoverPopover(animated: false)
+            }
             self.refreshUI(meetingActive: self.lastLiveSignals.isMeetingActive, nowWall: Date().timeIntervalSince1970)
         }
         cycleIntention.beginNewCycle(trigger: "app_launch")
@@ -467,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openCycleIntentionOverlayManually() {
+        pet.hideHoverPopover(animated: false)
         let nowDate = Date()
         let onAC = powerMonitor.refresh()
         let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep

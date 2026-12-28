@@ -154,6 +154,7 @@ public final class CycleIntentionStateMachine {
     public private(set) var state: CycleIntentionGateState
     public private(set) var currentOverlayMode: ProactiveOverlayMode?
     public private(set) var lastLockedIntention: LockedCycleIntention?
+    private var suspendedLockedIntention: LockedCycleIntention?
     private var lastInteractionAt: TimeInterval = 0
     private var sawIdleAfterTimeoutDismiss: Bool = false
     private var pendingNewCycleTrigger: String = "fresh_cycle"
@@ -210,6 +211,10 @@ public final class CycleIntentionStateMachine {
             lastLockedIntention = nil
             cleared = true
         }
+        if matches(suspendedLockedIntention) {
+            suspendedLockedIntention = nil
+            cleared = true
+        }
         if case .locked(let current) = state, matches(current) {
             state = config.enabled ? .idle : .disabled
             cleared = true
@@ -223,8 +228,15 @@ public final class CycleIntentionStateMachine {
         previousLastLocked: LockedCycleIntention?
     ) {
         self.lastLockedIntention = previousLastLocked
-        if let previousLocked, case .idle = state {
-            self.state = .locked(previousLocked)
+        if let previousLocked {
+            switch state {
+            case .idle:
+                self.state = .locked(previousLocked)
+            case .awaitingSelection:
+                self.suspendedLockedIntention = previousLocked
+            default:
+                break
+            }
         }
     }
 
@@ -290,12 +302,14 @@ public final class CycleIntentionStateMachine {
         config.enabled = enabled
         if !enabled {
             let wasShown = isOverlayPresented
+            suspendedLockedIntention = nil
             state = .disabled
             if wasShown {
                 return [.dismissOverlay(reason: "disabled_by_user")]
             }
             return []
         } else {
+            suspendedLockedIntention = nil
             state = .idle
             pendingNewCycleTrigger = "enabled_by_user"
             return []
@@ -307,6 +321,7 @@ public final class CycleIntentionStateMachine {
         if case .locked(let existing) = state, existing.hasConcreteFocus {
             lastLockedIntention = existing
         }
+        suspendedLockedIntention = nil
         pendingNewCycleTrigger = trigger
         sawIdleAfterTimeoutDismiss = false
         currentOverlayMode = nil
@@ -341,6 +356,7 @@ public final class CycleIntentionStateMachine {
         )
         state = .locked(locked)
         lastLockedIntention = locked
+        suspendedLockedIntention = nil
         currentOverlayMode = nil
         let taskTag = locked.primaryTaskTag ?? PhaseStats.sanitizeTaskTag(fallbackTaskTag)
         return [
@@ -460,7 +476,7 @@ public final class CycleIntentionStateMachine {
         }
     }
 
-    /// Manually opens the Morning Priority & Order Planner anytime (from PetHUD menu, MenuBar, QuickSwitcher, or hotkey).
+    /// Manually opens the Morning Priority & Order Planner anytime (from PetHUD double-click/menu, MenuBar, QuickSwitcher, or hotkey).
     @discardableResult
     public func requestMorningPlannerManually(
         signals: CycleIntentionTickSignals,
@@ -471,6 +487,9 @@ public final class CycleIntentionStateMachine {
         guard !signals.isBreakOverlayPresented && !signals.isScreenAsleepOrLocked else {
             return []
         }
+        if case .locked(let existing) = state {
+            suspendedLockedIntention = existing
+        }
         currentOverlayMode = .morningPlanner(rhythmTip: rhythmTip)
         return presentSelectionOverlay(
             now: signals.now,
@@ -478,6 +497,34 @@ public final class CycleIntentionStateMachine {
             trigger: "manual_morning_planner",
             fallbackTaskTag: fallbackTaskTag,
             candidates: candidates
+        )
+    }
+
+    /// Smoothly dismisses an open task board overlay via toggle (e.g. second PetHUD double-click).
+    /// Restores the previously locked focus intact when opened mid-cycle; falls back to skip semantics on an unlocked fresh cycle.
+    @discardableResult
+    public func dismissOverlayByToggle(
+        at now: TimeInterval,
+        hour: Int,
+        fallbackTaskTag: String = "常规专注",
+        feedbackStore: IntentionFeedbackStore? = nil
+    ) -> [CycleIntentionAction] {
+        guard case .awaitingSelection = state else {
+            return []
+        }
+        if let restored = suspendedLockedIntention {
+            suspendedLockedIntention = nil
+            currentOverlayMode = nil
+            state = .locked(restored)
+            return [.dismissOverlay(reason: "manual_toggle_close")]
+        }
+        currentOverlayMode = nil
+        return skipSelection(
+            reason: "manual_toggle_close",
+            at: now,
+            hour: hour,
+            fallbackTaskTag: fallbackTaskTag,
+            feedbackStore: feedbackStore
         )
     }
 
@@ -654,6 +701,7 @@ public final class CycleIntentionStateMachine {
         )
         state = .locked(locked)
         lastLockedIntention = locked
+        suspendedLockedIntention = nil
         feedbackStore?.recordSelection(selected: picked, shown: candidates, hour: hour, now: Date(timeIntervalSince1970: now))
 
         let taskTag = locked.primaryTaskTag ?? PhaseStats.sanitizeTaskTag(fallbackTaskTag)
@@ -700,6 +748,7 @@ public final class CycleIntentionStateMachine {
             lockedAt: now
         )
         state = .locked(locked)
+        suspendedLockedIntention = nil
         feedbackStore?.recordRejection(shown: candidates, customGoal: cleanedGoal, hour: hour, now: Date(timeIntervalSince1970: now))
 
         let customLabel = locked.primaryTaskTag ?? ""
@@ -742,6 +791,7 @@ public final class CycleIntentionStateMachine {
             lockedAt: now
         )
         state = .locked(locked)
+        suspendedLockedIntention = nil
         feedbackStore?.recordSkip(shown: candidates, now: Date(timeIntervalSince1970: now))
 
         return [

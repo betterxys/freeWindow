@@ -585,3 +585,125 @@ public enum PetHUDHoverLayout {
         return bestArea > 0 ? best : primaryFrame
     }
 }
+
+/// Primary mouse-down routing decision for `DraggablePetHostingView`.
+public enum PetHUDPrimaryClickAction: Equatable {
+    case passToUpperCard
+    case startDrag
+    case doubleClickToggleTaskBoard
+    case ignore
+}
+
+/// Pure, testable classifier separating primary-button double-click from single-tap and drag
+/// so repositioning PetHUD never misfires the task board toggle.
+public final class PetHUDClickGestureClassifier {
+    public static let dragDistanceThreshold: Double = 2.0
+    public static let doubleClickMaxDrift: Double = 8.0
+
+    private var lastPrimaryInteractionWasDrag: Bool = false
+    private var pendingTapScreenPoint: (x: Double, y: Double)?
+    private var lastTapScreenPoint: (x: Double, y: Double)?
+
+    public init() {}
+
+    public func reset() {
+        lastPrimaryInteractionWasDrag = false
+        pendingTapScreenPoint = nil
+        lastTapScreenPoint = nil
+    }
+
+    public func classifyMouseDown(
+        isPrimaryLeftButton: Bool,
+        isControlModified: Bool,
+        clickCount: Int,
+        isUpperInteractiveCardHit: Bool,
+        screenX: Double,
+        screenY: Double
+    ) -> PetHUDPrimaryClickAction {
+        guard isPrimaryLeftButton, !isControlModified else {
+            return .ignore
+        }
+        if isUpperInteractiveCardHit {
+            reset()
+            return .passToUpperCard
+        }
+        if clickCount == 2 {
+            guard !lastPrimaryInteractionWasDrag else {
+                lastPrimaryInteractionWasDrag = false
+                pendingTapScreenPoint = (screenX, screenY)
+                return .startDrag
+            }
+            if let prev = lastTapScreenPoint {
+                let drift = hypot(screenX - prev.x, screenY - prev.y)
+                if drift > Self.doubleClickMaxDrift {
+                    lastTapScreenPoint = nil
+                    pendingTapScreenPoint = (screenX, screenY)
+                    return .startDrag
+                }
+            }
+            lastTapScreenPoint = nil
+            pendingTapScreenPoint = nil
+            return .doubleClickToggleTaskBoard
+        }
+        if clickCount == 1 {
+            lastPrimaryInteractionWasDrag = false
+            pendingTapScreenPoint = (screenX, screenY)
+            return .startDrag
+        }
+        return .ignore
+    }
+
+    /// Finalizes a primary mouse drag/click sequence and returns `true` only when movement stayed
+    /// strictly below `dragDistanceThreshold` (a genuine single tap, not a drag).
+    @discardableResult
+    public func completeDrag(deltaX: Double, deltaY: Double) -> Bool {
+        let moved = hypot(deltaX, deltaY) >= Self.dragDistanceThreshold
+        lastPrimaryInteractionWasDrag = moved
+        if moved {
+            lastTapScreenPoint = nil
+            pendingTapScreenPoint = nil
+            return false
+        }
+        lastTapScreenPoint = pendingTapScreenPoint
+        pendingTapScreenPoint = nil
+        return true
+    }
+}
+
+public enum PetHUDTaskBoardToggleDecision: Equatable {
+    case open
+    case dismiss
+    case keepOpenFromRecentSingleTap
+    case ignoreRecentDismissFlicker
+}
+
+/// Pure anti-flicker toggle policy for double-clicking PetHUD to open/dismiss the task board overlay.
+public enum PetHUDTaskBoardTogglePolicy {
+    public static let defaultSingleTapOpenGuardSeconds: TimeInterval = 0.45
+    public static let defaultExternalDismissGuardSeconds: TimeInterval = 0.30
+
+    public static func decideDoubleClickToggle(
+        isOverlayCurrentlyPresented: Bool,
+        now: TimeInterval,
+        lastOpenedByPetSingleTapAt: TimeInterval?,
+        lastDismissedExternallyAt: TimeInterval?,
+        singleTapGuardSeconds: TimeInterval = defaultSingleTapOpenGuardSeconds,
+        externalDismissGuardSeconds: TimeInterval = defaultExternalDismissGuardSeconds
+    ) -> PetHUDTaskBoardToggleDecision {
+        if isOverlayCurrentlyPresented {
+            if let openedAt = lastOpenedByPetSingleTapAt,
+               now >= openedAt,
+               (now - openedAt) <= singleTapGuardSeconds {
+                return .keepOpenFromRecentSingleTap
+            }
+            return .dismiss
+        }
+        if let dismissedAt = lastDismissedExternallyAt,
+           now >= dismissedAt,
+           (now - dismissedAt) <= externalDismissGuardSeconds {
+            return .ignoreRecentDismissFlicker
+        }
+        return .open
+    }
+}
+

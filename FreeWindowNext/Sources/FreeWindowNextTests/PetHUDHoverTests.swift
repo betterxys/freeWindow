@@ -248,4 +248,181 @@ func runPetHUDHoverTests() {
           && widenedRightOrigin.y == oldRightFrame.y
           && widenedLeftOrigin.x >= mainScreen.x
           && widenedLeftOrigin.x + 300 <= mainScreen.maxX)
+
+    // 6. PetHUD primary double-click vs drag / single-tap / upper-card / non-left-button classification
+    let classifier = PetHUDClickGestureClassifier()
+    let tap1 = classifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 1,
+        isUpperInteractiveCardHit: false,
+        screenX: 1200,
+        screenY: 160
+    )
+    let tap1WasClick = classifier.completeDrag(deltaX: 0.5, deltaY: -0.5)
+    let tap2 = classifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 2,
+        isUpperInteractiveCardHit: false,
+        screenX: 1202,
+        screenY: 161
+    )
+    let tap3 = classifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 3,
+        isUpperInteractiveCardHit: false,
+        screenX: 1202,
+        screenY: 161
+    )
+    check("PetHUD double-click recognizes primary left clickCount==2 after stationary tap and ignores triple-click",
+          tap1 == .startDrag && tap1WasClick && tap2 == .doubleClickToggleTaskBoard && tap3 == .ignore)
+
+    // Dragging the pet must never misfire single-tap or a rapid follow-up clickCount==2
+    let dragClassifier = PetHUDClickGestureClassifier()
+    let dragStart = dragClassifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 1,
+        isUpperInteractiveCardHit: false,
+        screenX: 1000,
+        screenY: 200
+    )
+    let dragWasTap = dragClassifier.completeDrag(deltaX: 28.0, deltaY: -12.0)
+    let immediateSecondDown = dragClassifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 2,
+        isUpperInteractiveCardHit: false,
+        screenX: 1028,
+        screenY: 188
+    )
+    check("PetHUD drag suppresses tap and prevents follow-up clickCount==2 from misfiring double-click",
+          dragStart == .startDrag && !dragWasTap && immediateSecondDown == .startDrag)
+
+    // Large spatial drift between click 1 and click 2 falls back to drag rather than double-click
+    let driftClassifier = PetHUDClickGestureClassifier()
+    _ = driftClassifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 1,
+        isUpperInteractiveCardHit: false,
+        screenX: 500,
+        screenY: 200
+    )
+    _ = driftClassifier.completeDrag(deltaX: 0, deltaY: 0)
+    let driftedSecond = driftClassifier.classifyMouseDown(
+        isPrimaryLeftButton: true,
+        isControlModified: false,
+        clickCount: 2,
+        isUpperInteractiveCardHit: false,
+        screenX: 530,
+        screenY: 200
+    )
+    check("PetHUD clickCount==2 with excessive pointer drift falls back to drag instead of double-click",
+          driftedSecond == .startDrag)
+
+    // Non-primary button, Ctrl+click, and upper interactive cards never trigger double-click
+    let guardClassifier = PetHUDClickGestureClassifier()
+    check("PetHUD ignores secondary/Ctrl clicks and passes upper-card clicks straight to SwiftUI",
+          guardClassifier.classifyMouseDown(
+              isPrimaryLeftButton: false, isControlModified: false, clickCount: 2,
+              isUpperInteractiveCardHit: false, screenX: 100, screenY: 100
+          ) == .ignore
+          && guardClassifier.classifyMouseDown(
+              isPrimaryLeftButton: true, isControlModified: true, clickCount: 2,
+              isUpperInteractiveCardHit: false, screenX: 100, screenY: 100
+          ) == .ignore
+          && guardClassifier.classifyMouseDown(
+              isPrimaryLeftButton: true, isControlModified: false, clickCount: 2,
+              isUpperInteractiveCardHit: true, screenX: 100, screenY: 100
+          ) == .passToUpperCard)
+
+    // 7. Anti-flicker toggle policy (open / dismiss / awaiting-intention single-tap guard / recent external dismiss guard)
+    check("PetHUDTaskBoardTogglePolicy toggles cleanly and blocks single-tap/resign-dismiss flicker",
+          PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+              isOverlayCurrentlyPresented: false, now: 100.0,
+              lastOpenedByPetSingleTapAt: nil, lastDismissedExternallyAt: nil
+          ) == .open
+          && PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+              isOverlayCurrentlyPresented: true, now: 100.0,
+              lastOpenedByPetSingleTapAt: nil, lastDismissedExternallyAt: nil
+          ) == .dismiss
+          && PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+              isOverlayCurrentlyPresented: true, now: 100.20,
+              lastOpenedByPetSingleTapAt: 100.0, lastDismissedExternallyAt: nil
+          ) == .keepOpenFromRecentSingleTap
+          && PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+              isOverlayCurrentlyPresented: true, now: 100.80,
+              lastOpenedByPetSingleTapAt: 100.0, lastDismissedExternallyAt: nil
+          ) == .dismiss
+          && PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+              isOverlayCurrentlyPresented: false, now: 200.15,
+              lastOpenedByPetSingleTapAt: nil, lastDismissedExternallyAt: 200.0
+          ) == .ignoreRecentDismissFlicker
+          && PetHUDTaskBoardTogglePolicy.decideDoubleClickToggle(
+              isOverlayCurrentlyPresented: false, now: 200.50,
+              lastOpenedByPetSingleTapAt: nil, lastDismissedExternallyAt: 200.0
+          ) == .open)
+
+    // 8. State machine toggle dismiss preserves mid-cycle locked focus intact and never resurrects archived focus
+    let toggleSM = CycleIntentionStateMachine(config: CycleIntentionGateConfig(enabled: true))
+    let focusCand = IntentionCandidate(
+        id: "t-focus",
+        taskID: "t-focus",
+        title: "核心检索回归核验",
+        shortLabel: "核心检索回归",
+        reason: "今日清单",
+        nextStep: "核对召回",
+        project: "Search",
+        priority: "P0",
+        aliases: ["search"],
+        source: .memoryHub,
+        score: 100.0
+    )
+    _ = toggleSM.autoContinueSilently(candidate: focusCand, at: 1000.0, trigger: "test")
+    let manualSignals = CycleIntentionTickSignals(now: 1200.0, pomodoroPhase: .working, workElapsed: 200.0)
+    let openActions = toggleSM.requestMorningPlannerManually(
+        signals: manualSignals,
+        candidates: [focusCand],
+        rhythmTip: nil,
+        fallbackTaskTag: "核心检索回归"
+    )
+    let closeActions = toggleSM.dismissOverlayByToggle(at: 1205.0, hour: 11, fallbackTaskTag: "核心检索回归")
+    check("CycleIntentionStateMachine toggle dismiss mid-cycle restores locked focus without skip side effects",
+          openActions.contains(where: { if case .presentOverlay = $0 { return true }; return false })
+          && closeActions == [.dismissOverlay(reason: "manual_toggle_close")]
+          && toggleSM.lockedIntention?.selectedCandidates.first?.id == "t-focus"
+          && !toggleSM.isOverlayPresented)
+
+    // If user archives the locked focus while overlay is open, toggle dismiss must NOT restore the archived task
+    _ = toggleSM.requestMorningPlannerManually(
+        signals: CycleIntentionTickSignals(now: 1300.0, pomodoroPhase: .working, workElapsed: 300.0),
+        candidates: [focusCand],
+        rhythmTip: nil,
+        fallbackTaskTag: "核心检索回归"
+    )
+    let cleared = toggleSM.clearLockedFocusIfMatching(taskID: "t-focus", title: focusCand.title, shortLabel: focusCand.shortLabel)
+    let closeAfterArchive = toggleSM.dismissOverlayByToggle(at: 1305.0, hour: 11, fallbackTaskTag: "常规专注")
+    check("CycleIntentionStateMachine toggle dismiss does not resurrect focus archived while overlay was open",
+          cleared
+          && toggleSM.lockedIntention?.selectedCandidates.isEmpty == true
+          && toggleSM.lockedIntention?.decisionKind == .skipped
+          && closeAfterArchive.contains(.dismissOverlay(reason: "skipped")))
+
+    // Fresh unlocked cycle toggle dismiss smoothly unlocks Pomodoro via skip semantics
+    let freshSM = CycleIntentionStateMachine(config: CycleIntentionGateConfig(enabled: true))
+    let freshSignals = CycleIntentionTickSignals(now: 2000.0, pomodoroPhase: .working, workElapsed: 0.0)
+    _ = freshSM.requestMorningPlannerManually(
+        signals: freshSignals,
+        candidates: [focusCand],
+        rhythmTip: nil,
+        fallbackTaskTag: "常规专注"
+    )
+    let freshClose = freshSM.dismissOverlayByToggle(at: 2003.0, hour: 10, fallbackTaskTag: "常规专注")
+    check("CycleIntentionStateMachine toggle dismiss on fresh unlocked cycle unlocks Pomodoro cleanly",
+          !freshSM.isOverlayPresented
+          && !freshSM.shouldPausePomodoroTick(workElapsed: 0.0, pomodoroPhase: .working)
+          && freshClose.contains(.dismissOverlay(reason: "skipped")))
 }
