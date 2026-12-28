@@ -733,18 +733,14 @@ private struct CycleIntentionOverlayView: View {
                             .accessibilityLabel("加入今日清单「\(candidate.title)」")
                         }
 
-                        // Single-line spacious Chinese/English system typography (14.5pt)
+                        // Single-line two-part compact typography (Direction B):
+                        // - Recommendations always render as <=5-unit primary title + secondary short description.
+                        // - Formal todos render the same two-part hierarchy when formatted as `短标题：短介绍`,
+                        //   or single clean primary title for custom freeform entries.
                         // Selection, double-click inline edit, and formal-list drag live strictly on this
                         // content area so leading & trailing action buttons never have clicks swallowed.
                         HStack(spacing: 6) {
-                            Text(candidate.title)
-                                .font(.system(
-                                    size: OverlayDirectionBLayout.rowFontSize,
-                                    weight: isFocused ? .medium : .regular
-                                ))
-                                .foregroundColor(isFormalSection ? palette.primaryText : palette.primaryText.opacity(0.92))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                            candidateTitleLabel(for: candidate, isFormalSection: isFormalSection, isFocused: isFocused)
 
                             if isPinned && isFormalSection {
                                 Image(systemName: "pin.fill")
@@ -952,11 +948,79 @@ private struct CycleIntentionOverlayView: View {
         }
     }
 
+    @ViewBuilder
+    private func candidateTitleLabel(
+        for candidate: IntentionCandidate,
+        isFormalSection: Bool,
+        isFocused: Bool
+    ) -> some View {
+        let twoPart: (title: String, summary: String)? = {
+            if !isFormalSection {
+                let compact = candidate.compactSummary
+                return (compact.title, compact.summary)
+            }
+            if let dt = candidate.displayTitle, !dt.isEmpty {
+                return (dt, candidate.displaySummary ?? "")
+            }
+            return nil
+        }()
+
+        if let parts = twoPart {
+            if parts.summary.isEmpty {
+                Text(parts.title)
+                    .font(.system(
+                        size: OverlayDirectionBLayout.rowFontSize,
+                        weight: .medium
+                    ))
+                    .foregroundColor(palette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                HStack(spacing: 0) {
+                    Text(parts.title)
+                        .font(.system(
+                            size: OverlayDirectionBLayout.rowFontSize,
+                            weight: .medium
+                        ))
+                        .foregroundColor(palette.primaryText)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Text("：")
+                        .font(.system(
+                            size: OverlayDirectionBLayout.rowFontSize - 0.5,
+                            weight: .regular
+                        ))
+                        .foregroundColor(palette.tertiaryText)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Text(parts.summary)
+                        .font(.system(
+                            size: OverlayDirectionBLayout.rowFontSize - 0.5,
+                            weight: isFocused ? .medium : .regular
+                        ))
+                        .foregroundColor(palette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        } else {
+            Text(candidate.title)
+                .font(.system(
+                    size: OverlayDirectionBLayout.rowFontSize,
+                    weight: isFocused ? .medium : .regular
+                ))
+                .foregroundColor(palette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
     private func beginInlineEdit(for candidate: IntentionCandidate) {
         onUserInteraction()
         model.isAddingTask = false
         model.editingCandidateID = candidate.id
-        model.editingTitleText = candidate.title
+        model.editingTitleText = candidate.isFormalTodo ? candidate.title : candidate.formattedCompactLine
         model.editingNextStepText = candidate.nextStep ?? ""
         DispatchQueue.main.async {
             editTitleFocused = true
@@ -973,7 +1037,8 @@ private struct CycleIntentionOverlayView: View {
     }
 
     private func rowTooltip(for candidate: IntentionCandidate) -> String {
-        var parts: [String] = [candidate.title]
+        let fullTitle = candidate.canonicalOriginalTitle
+        var parts: [String] = [fullTitle]
         if let project = candidate.project, !project.isEmpty {
             parts.append("项目：\(project)")
         }

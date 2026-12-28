@@ -109,6 +109,8 @@ final class QuickSwitcherModel: ObservableObject {
             guard !qLower.isEmpty else { return [] }
             return allTasks.filter { task in
                 task.title.lowercased().contains(qLower)
+                    || task.compactTitle.lowercased().contains(qLower)
+                    || task.compactSummary.lowercased().contains(qLower)
                     || task.project.lowercased().contains(qLower)
                     || task.nextStep.lowercased().contains(qLower)
                     || task.status.badgeText.lowercased().contains(qLower)

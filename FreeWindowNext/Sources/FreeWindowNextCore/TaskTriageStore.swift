@@ -174,6 +174,8 @@ public struct DailyTaskPlan: Codable, Equatable, Sendable {
 public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public var title: String
+    /// Original un-summarized title preserved when promoted from a long candidate recommendation.
+    public var originalTitle: String?
     public var project: String
     public var priority: String
     public var nextStep: String
@@ -188,6 +190,7 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
     public init(
         id: String,
         title: String,
+        originalTitle: String? = nil,
         project: String = "",
         priority: String = "P1",
         nextStep: String = "",
@@ -200,6 +203,8 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
         let nowISO = ISO8601DateFormatter().string(from: Date())
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.title = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let cleanedOrig = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.originalTitle = (cleanedOrig?.isEmpty == false) ? String(cleanedOrig!.prefix(120)) : nil
         self.project = String(project.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
         self.priority = priority.trimmingCharacters(in: .whitespacesAndNewlines)
         self.nextStep = String(nextStep.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
@@ -212,6 +217,10 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
 
     public func toIntentionCandidate(score: Double = 100.0) -> IntentionCandidate {
         let candSource: IntentionCandidateSource = source == "custom" ? .custom : .memoryHub
+        var aliasList = [title]
+        if let orig = originalTitle, !orig.isEmpty, orig != title {
+            aliasList.append(orig)
+        }
         return IntentionCandidate(
             id: id,
             taskID: originTaskID ?? id,
@@ -221,10 +230,11 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
             nextStep: nextStep.isEmpty ? nil : nextStep,
             project: project.isEmpty ? nil : project,
             priority: priority.isEmpty ? nil : priority,
-            aliases: [title],
+            aliases: aliasList,
             source: candSource,
             score: score,
-            isFormalTodo: true
+            isFormalTodo: true,
+            originalTitle: originalTitle
         )
     }
 }
@@ -315,6 +325,7 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         taskID: String? = nil,
         title: String? = nil,
         shortLabel: String? = nil,
+        additionalTitles: [String] = [],
         onDayKey todayKey: String
     ) -> Bool {
         let activeFormal = activeFormalTodos(onDayKey: todayKey)
@@ -323,7 +334,7 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         let normID = Self.normalizeKey(id)
         let normTaskID = taskID.map { Self.normalizeKey($0) }
         var candNormTitles: Set<String> = []
-        for raw in [title, shortLabel].compactMap({ $0 }) {
+        for raw in ([title, shortLabel].compactMap({ $0 }) + additionalTitles) {
             let n = Self.normalizeTitleKey(raw)
             if n.count >= 2 { candNormTitles.insert(n) }
         }
@@ -340,6 +351,12 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
             let itemNormTitle = Self.normalizeTitleKey(item.title)
             if itemNormTitle.count >= 2 && candNormTitles.contains(itemNormTitle) {
                 return true
+            }
+            if let orig = item.originalTitle {
+                let itemOrigNorm = Self.normalizeTitleKey(orig)
+                if itemOrigNorm.count >= 2 && candNormTitles.contains(itemOrigNorm) {
+                    return true
+                }
             }
         }
         return false
@@ -382,6 +399,7 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         taskID: String? = nil,
         title: String? = nil,
         shortLabel: String? = nil,
+        additionalTitles: [String] = [],
         onDayKey todayKey: String
     ) -> Bool {
         if isHiddenFromActivePool(id, onDayKey: todayKey) {
@@ -391,9 +409,9 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
             return true
         }
 
-        // Check synthetic tag/custom keys derived from title / shortLabel
+        // Check synthetic tag/custom keys derived from title / shortLabel / compact variants
         var candidateNormTitles: Set<String> = []
-        for raw in [title, shortLabel].compactMap({ $0 }) {
+        for raw in ([title, shortLabel].compactMap({ $0 }) + additionalTitles) {
             let normTitle = Self.normalizeTitleKey(raw)
             if normTitle.count >= 2 {
                 candidateNormTitles.insert(normTitle)
@@ -622,6 +640,8 @@ public struct SearchableTaskItem: Equatable, Identifiable, Sendable {
 
     public let id: String
     public let title: String
+    public let compactTitle: String
+    public let compactSummary: String
     public let project: String
     public let priority: String
     public let nextStep: String
@@ -632,6 +652,8 @@ public struct SearchableTaskItem: Equatable, Identifiable, Sendable {
     public init(
         id: String,
         title: String,
+        compactTitle: String = "",
+        compactSummary: String = "",
         project: String,
         priority: String,
         nextStep: String,
@@ -641,6 +663,8 @@ public struct SearchableTaskItem: Equatable, Identifiable, Sendable {
     ) {
         self.id = id
         self.title = title
+        self.compactTitle = compactTitle
+        self.compactSummary = compactSummary
         self.project = project
         self.priority = priority
         self.nextStep = nextStep
@@ -836,25 +860,33 @@ public final class TaskTriageStore {
         let nowISO = ISO8601DateFormatter().string(from: now)
         let canonicalID = candidate.taskID ?? candidate.id
         let key = TaskTriageState.normalizeKey(canonicalID)
-        let normTitle = TaskTriageState.normalizeTitleKey(candidate.title)
+        let originalTitle = candidate.canonicalOriginalTitle
+        let promotedCompactTitle = candidate.formattedCompactLine
+        let normOrigTitle = TaskTriageState.normalizeTitleKey(originalTitle)
+        let normCompactTitle = TaskTriageState.normalizeTitleKey(promotedCompactTitle)
 
         // Ensure not hidden if user explicitly promotes it
         after.snoozed.removeValue(forKey: key)
         after.archived.removeValue(forKey: key)
         after.completed.removeValue(forKey: key)
 
-        // Deduplicate any existing formal entry for today by ID or normalized title
+        // Deduplicate any existing formal entry for today by ID, original title, or compact title
         after.formalTodos.removeAll { existing in
             guard existing.dayKey == todayKey else { return false }
             let eKey = TaskTriageState.normalizeKey(existing.id)
             let eOrig = existing.originTaskID.map { TaskTriageState.normalizeKey($0) }
             let eTitle = TaskTriageState.normalizeTitleKey(existing.title)
-            return eKey == key || eOrig == key || (normTitle.count >= 2 && eTitle == normTitle)
+            let eOrigTitle = existing.originalTitle.map { TaskTriageState.normalizeTitleKey($0) } ?? ""
+            return eKey == key
+                || eOrig == key
+                || (normOrigTitle.count >= 2 && (eTitle == normOrigTitle || eOrigTitle == normOrigTitle))
+                || (normCompactTitle.count >= 2 && (eTitle == normCompactTitle || eOrigTitle == normCompactTitle))
         }
 
         let formalItem = FormalTodoItem(
             id: canonicalID,
-            title: candidate.title,
+            title: promotedCompactTitle,
+            originalTitle: originalTitle == promotedCompactTitle ? nil : originalTitle,
             project: candidate.project ?? "",
             priority: candidate.priority ?? "P1",
             nextStep: candidate.nextStep ?? "",
@@ -1382,6 +1414,7 @@ public final class TaskTriageStore {
         triageState: TaskTriageState,
         activeWorkspaceNames: [String] = [],
         matchedRuleTaskIDs: Set<String> = [],
+        summaryCache: CandidateSummaryCacheStore? = nil,
         referenceDate: Date = Date(),
         timeZone: TimeZone = .current
     ) -> [SearchableTaskItem] {
@@ -1411,9 +1444,18 @@ public final class TaskTriageStore {
         ) {
             let key = TaskTriageState.normalizeKey(id)
             guard seen.insert(key).inserted else { return }
+            let hash = CandidateSummaryEngine.stableHash(title: title, nextStep: nextStep.isEmpty ? nil : nextStep)
+            let compact = summaryCache?.lookupInMemoryOnly(hash: hash, now: referenceDate)
+                ?? CandidateSummaryEngine.summarizeDeterministic(
+                    rawTitle: title,
+                    nextStep: nextStep.isEmpty ? nil : nextStep,
+                    project: project.isEmpty ? nil : project
+                )
             items.append(SearchableTaskItem(
                 id: id,
                 title: title,
+                compactTitle: compact.title,
+                compactSummary: compact.summary,
                 project: project,
                 priority: priority,
                 nextStep: nextStep,
@@ -1586,9 +1628,10 @@ public final class TaskTriageStore {
             let itemKey = TaskTriageState.normalizeKey(item.id)
             let origKey = item.originTaskID.map { TaskTriageState.normalizeKey($0) }
             let itemTitle = TaskTriageState.normalizeTitleKey(item.title)
+            let itemOrigTitle = item.originalTitle.map { TaskTriageState.normalizeTitleKey($0) } ?? ""
             return itemKey == key
                 || origKey == key
-                || (normTitle.count >= 2 && itemTitle == normTitle)
+                || (normTitle.count >= 2 && (itemTitle == normTitle || itemOrigTitle == normTitle))
         }
     }
 

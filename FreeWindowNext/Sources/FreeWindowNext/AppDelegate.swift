@@ -363,6 +363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupCycleIntention() {
+        cycleIntention.configProvider = { [weak self] in
+            self?.config ?? AppConfig()
+        }
         cycleIntention.fallbackTaskTagProvider = { [weak self] in
             self?.config.currentTaskTag ?? "常规专注"
         }

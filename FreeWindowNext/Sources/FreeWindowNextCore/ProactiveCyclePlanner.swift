@@ -152,7 +152,9 @@ public enum ProactiveCyclePlanner {
     public static func buildDualSectionPlan(
         _ input: ProactiveCycleEvaluationInput,
         maxRecommended: Int = 16,
-        defaultVisibleRecommendedCount: Int = 4
+        defaultVisibleRecommendedCount: Int = 4,
+        summaryCache: CandidateSummaryCacheStore? = nil,
+        allowDiskCacheRead: Bool = false
     ) -> DualSectionPlan {
         let todayKey = MemoryHubFreshness.dayKey(for: input.now, timeZone: input.timeZone)
         let ruleMatch = DeterministicTaskRuleMatcher.match(rules: input.deterministicRules, signal: input.workspaceSignal)
@@ -189,6 +191,38 @@ public enum ProactiveCyclePlanner {
             uniqueKeysWithValues: activeTasks.map { (TaskTriageState.normalizeKey($0.id), $0) }
         )
 
+        func resolveCompactSummary(rawTitle: String, nextStep: String?, project: String?) -> CandidateCompactSummary {
+            if let cache = summaryCache {
+                let hash = CandidateSummaryEngine.stableHash(title: rawTitle, nextStep: nextStep)
+                if let cached = allowDiskCacheRead
+                    ? cache.lookup(hash: hash, now: input.now)
+                    : cache.lookupInMemoryOnly(hash: hash, now: input.now) {
+                    return cached
+                }
+            }
+            return CandidateSummaryEngine.summarizeDeterministic(
+                rawTitle: rawTitle,
+                nextStep: nextStep,
+                project: project
+            )
+        }
+
+        /// For user-owned Formal Todos, preserve user-written titles intact, and split `短标题：短介绍`
+        /// into consistent two-part visual styling whenever the prefix is <= 5 visual units.
+        func parseFormalDisplayParts(_ title: String) -> (displayTitle: String?, displaySummary: String?) {
+            let separators = ["：", ": "]
+            for sep in separators {
+                if let range = title.range(of: sep) {
+                    let head = String(title[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tail = String(title[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !head.isEmpty && CandidateSummaryEngine.displayUnits(head) <= CandidateSummaryEngine.maxTitleUnits {
+                        return (head, tail.isEmpty ? nil : tail)
+                    }
+                }
+            }
+            return (nil, nil)
+        }
+
         // 1. Top Section: Formal Today's Checklist (finite, user-owned, zero silent auto-backfill)
         let activeFormalItems = input.triageState.activeFormalTodos(onDayKey: todayKey)
         let formalTodos: [IntentionCandidate] = activeFormalItems.enumerated().map { idx, item in
@@ -199,19 +233,26 @@ public enum ProactiveCyclePlanner {
             let nextStep = item.nextStep.isEmpty ? matchedRaw?.nextStep : item.nextStep
             let priority = item.priority.isEmpty ? matchedRaw?.priority : item.priority
             let source: IntentionCandidateSource = item.source == "custom" ? .custom : .memoryHub
+            let origTitle = item.originalTitle ?? (matchedRaw?.title != title ? matchedRaw?.title : nil)
+            let parts = parseFormalDisplayParts(title)
+            var aliasSet = Set([title] + (matchedRaw?.aliases ?? []))
+            if let origTitle, !origTitle.isEmpty { aliasSet.insert(origTitle) }
             return IntentionCandidate(
                 id: item.id,
                 taskID: item.originTaskID ?? item.id,
                 title: title,
-                shortLabel: nil,
+                shortLabel: parts.displayTitle,
                 reason: item.source == "custom" ? "自建事项" : "今日清单",
                 nextStep: nextStep,
                 project: project,
                 priority: priority,
-                aliases: Array(Set([title] + (matchedRaw?.aliases ?? []))),
+                aliases: Array(aliasSet),
                 source: source,
                 score: 200.0 - Double(idx),
-                isFormalTodo: true
+                isFormalTodo: true,
+                displayTitle: parts.displayTitle,
+                displaySummary: parts.displaySummary,
+                originalTitle: origTitle
             )
         }
 
@@ -233,11 +274,19 @@ public enum ProactiveCyclePlanner {
         var seenNormTitles: Set<String> = []
 
         for cand in rawPool {
+            let compact = resolveCompactSummary(
+                rawTitle: cand.title,
+                nextStep: cand.nextStep,
+                project: cand.project
+            )
+            let compactLine = compact.formattedLine
+
             guard !input.triageState.isCandidateHidden(
                 id: cand.id,
                 taskID: cand.taskID,
                 title: cand.title,
                 shortLabel: cand.shortLabel,
+                additionalTitles: [compactLine, compact.title],
                 onDayKey: todayKey
             ) else { continue }
 
@@ -246,17 +295,22 @@ public enum ProactiveCyclePlanner {
                 taskID: cand.taskID,
                 title: cand.title,
                 shortLabel: cand.shortLabel,
+                additionalTitles: [compactLine],
                 onDayKey: todayKey
             ) else { continue }
 
             let key = TaskTriageState.normalizeKey(cand.taskID ?? cand.id)
             let normTitle = TaskTriageState.normalizeTitleKey(cand.title)
+            let normCompact = TaskTriageState.normalizeTitleKey(compactLine)
             guard seenIDs.insert(key).inserted,
                   (normTitle.isEmpty || seenNormTitles.insert(normTitle).inserted) else { continue }
+            if !normCompact.isEmpty {
+                seenNormTitles.insert(normCompact)
+            }
 
             let enriched: IntentionCandidate
             if cand.priorityTier != nil {
-                enriched = cand.markedAsFormalTodo(false)
+                enriched = cand.markedAsFormalTodo(false).withCompactSummary(compact)
             } else {
                 let rawTask = activeTaskLookup[key]
                 let matchesWS: Bool = {
@@ -285,7 +339,9 @@ public enum ProactiveCyclePlanner {
                         timeZone: input.timeZone
                     )
                 )
-                enriched = cand.withPriorityAssessment(assessment, adjustedScore: assessment.compositeScore, isFormalTodo: false)
+                enriched = cand
+                    .withPriorityAssessment(assessment, adjustedScore: assessment.compositeScore, isFormalTodo: false)
+                    .withCompactSummary(compact)
             }
             recommended.append(enriched)
         }

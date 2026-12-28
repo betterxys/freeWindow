@@ -9,6 +9,7 @@ import FreeWindowNextCore
 final class CycleIntentionCoordinator {
     let taskTriageStore: TaskTriageStore
     let taskRulesStore: TaskRulesStore
+    let summaryCacheStore: CandidateSummaryCacheStore
     private let memoryHubLoader: MemoryHubContextLoader
     private let rhythmMemoryStore: RhythmMemoryStore
     private let feedbackStore: IntentionFeedbackStore
@@ -36,6 +37,7 @@ final class CycleIntentionCoordinator {
     private var asyncRefreshGeneration: UInt64 = 0
     private var prebuiltPresentationSnapshot: (snapshot: TaskBoardCachedSnapshot, highPriorityIDs: [String])?
 
+    var configProvider: () -> AppConfig = { AppConfig() }
     var fallbackTaskTagProvider: () -> String = { "常规专注" }
     var activeWorkspaceProvider: () -> String? = { nil }
     var cachedWorkspaceSignalProvider: () -> WorkspaceRuleSignal = { WorkspaceRuleSignal() }
@@ -55,7 +57,8 @@ final class CycleIntentionCoordinator {
         logger: EventLogger,
         feedbackStore: IntentionFeedbackStore = IntentionFeedbackStore(),
         taskTriageStore: TaskTriageStore = TaskTriageStore(),
-        taskRulesStore: TaskRulesStore = TaskRulesStore()
+        taskRulesStore: TaskRulesStore = TaskRulesStore(),
+        summaryCacheStore: CandidateSummaryCacheStore = CandidateSummaryCacheStore()
     ) {
         self.memoryHubLoader = memoryHubLoader
         self.rhythmMemoryStore = rhythmMemoryStore
@@ -63,6 +66,7 @@ final class CycleIntentionCoordinator {
         self.feedbackStore = feedbackStore
         self.taskTriageStore = taskTriageStore
         self.taskRulesStore = taskRulesStore
+        self.summaryCacheStore = summaryCacheStore
         self.stateMachine = CycleIntentionStateMachine(config: CycleIntentionGateConfig(enabled: enabled))
         self.driftMonitor = CycleIntentionDriftMonitor()
         self.overlayController = CycleIntentionOverlayController()
@@ -130,6 +134,7 @@ final class CycleIntentionCoordinator {
             triageState: triageState,
             activeWorkspaceNames: signal.workspaceNames,
             matchedRuleTaskIDs: matchedRuleTaskIDs,
+            summaryCache: summaryCacheStore,
             referenceDate: now
         )
     }
@@ -571,7 +576,9 @@ final class CycleIntentionCoordinator {
         let plan = ProactiveCyclePlanner.buildDualSectionPlan(
             input,
             maxRecommended: 16,
-            defaultVisibleRecommendedCount: defaultVisible
+            defaultVisibleRecommendedCount: defaultVisible,
+            summaryCache: summaryCacheStore,
+            allowDiskCacheRead: false
         )
         let pinned = Set(triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
         let snapshot = TaskBoardCachedSnapshot(
@@ -597,14 +604,17 @@ final class CycleIntentionCoordinator {
         let loader = memoryHubLoader
         let triageStore = taskTriageStore
         let rulesStore = taskRulesStore
+        let summaryCache = summaryCacheStore
         let rhythmStore = rhythmMemoryStore
         let fbStore = feedbackStore
         let logsDir = logger.logsDirectory
+        let configSnapshot = configProvider()
         let defaultVisible = isMorning ? OverlayDirectionBLayout.defaultVisibleRecommendedLimit : 4
 
         let runHeavyWork: (WorkspaceRuleSignal) -> Void = { [weak self] liveSignal in
             guard let self else { return }
             self.backgroundRefreshQueue.async { [weak self] in
+                summaryCache.warmLoad()
                 let signal = liveSignal.isEmpty ? fallbackSignal : liveSignal
                 let rawTasks = loader.loadActiveTasks(referenceDate: nowDate)
                 let rules = rulesStore.loadRules()
@@ -662,7 +672,9 @@ final class CycleIntentionCoordinator {
                 let plan = ProactiveCyclePlanner.buildDualSectionPlan(
                     input,
                     maxRecommended: 16,
-                    defaultVisibleRecommendedCount: defaultVisible
+                    defaultVisibleRecommendedCount: defaultVisible,
+                    summaryCache: summaryCache,
+                    allowDiskCacheRead: true
                 )
                 let pinned = Set(effectiveTriageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
                 let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
@@ -691,14 +703,55 @@ final class CycleIntentionCoordinator {
                         for id in plan.highPriorityCandidateIDs { merged.insert(id) }
                         self.lastPresentedHighPriorityIDs = Array(merged).sorted()
                     }
-                    guard applyToVisibleOverlay, self.overlayController.isVisible else { return }
-                    let combined = snapshot.formalTodos + snapshot.recommendedCandidates
-                    self.stateMachine.updateActiveCandidates(combined, at: Date().timeIntervalSince1970)
-                    self.overlayController.applyAsyncRefresh(
-                        snapshot: snapshot,
-                        requestGeneration: generation,
-                        latestGeneration: self.asyncRefreshGeneration
-                    )
+                    if applyToVisibleOverlay, self.overlayController.isVisible {
+                        let combined = snapshot.formalTodos + snapshot.recommendedCandidates
+                        self.stateMachine.updateActiveCandidates(combined, at: Date().timeIntervalSince1970)
+                        self.overlayController.applyAsyncRefresh(
+                            snapshot: snapshot,
+                            requestGeneration: generation,
+                            latestGeneration: self.asyncRefreshGeneration
+                        )
+                    }
+
+                    // Layer-2 optional background LLM batch refinement for cache-missed recommendations (0ms main-thread block)
+                    CandidateSummaryLLMClient.refineBatchIfNeeded(
+                        candidates: snapshot.recommendedCandidates,
+                        config: configSnapshot,
+                        cacheStore: summaryCache,
+                        now: nowDate
+                    ) { [weak self] refinedByHash in
+                        guard !refinedByHash.isEmpty else { return }
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            guard generation == self.asyncRefreshGeneration else { return }
+                            let baseSnap = self.cachedSnapshot ?? snapshot
+                            let updatedRecommended = baseSnap.recommendedCandidates.map { cand -> IntentionCandidate in
+                                let key = cand.summaryCacheKey
+                                if let refined = refinedByHash[key] {
+                                    return cand.withCompactSummary(refined)
+                                }
+                                return cand
+                            }
+                            let refinedSnapshot = TaskBoardCachedSnapshot(
+                                formalTodos: baseSnap.formalTodos,
+                                recommendedCandidates: updatedRecommended,
+                                defaultVisibleRecommendedCount: baseSnap.defaultVisibleRecommendedCount,
+                                pinnedIDs: baseSnap.pinnedIDs,
+                                savedRules: baseSnap.savedRules,
+                                suggestedRuleCondition: baseSnap.suggestedRuleCondition,
+                                rhythmTip: baseSnap.rhythmTip
+                            )
+                            self.cachedSnapshot = refinedSnapshot
+                            guard self.overlayController.isVisible else { return }
+                            let combined = refinedSnapshot.formalTodos + refinedSnapshot.recommendedCandidates
+                            self.stateMachine.updateActiveCandidates(combined, at: Date().timeIntervalSince1970)
+                            self.overlayController.applyAsyncRefresh(
+                                snapshot: refinedSnapshot,
+                                requestGeneration: generation,
+                                latestGeneration: self.asyncRefreshGeneration
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -784,7 +837,9 @@ final class CycleIntentionCoordinator {
             let plan = ProactiveCyclePlanner.buildDualSectionPlan(
                 input,
                 maxRecommended: 16,
-                defaultVisibleRecommendedCount: OverlayDirectionBLayout.defaultVisibleRecommendedLimit
+                defaultVisibleRecommendedCount: OverlayDirectionBLayout.defaultVisibleRecommendedLimit,
+                summaryCache: summaryCacheStore,
+                allowDiskCacheRead: false
             )
             let pinned = Set(input.triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
             let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
@@ -808,7 +863,9 @@ final class CycleIntentionCoordinator {
             let plan = ProactiveCyclePlanner.buildDualSectionPlan(
                 input,
                 maxRecommended: 16,
-                defaultVisibleRecommendedCount: 4
+                defaultVisibleRecommendedCount: 4,
+                summaryCache: summaryCacheStore,
+                allowDiskCacheRead: false
             )
             let pinned = Set(input.triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
             let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
@@ -843,7 +900,9 @@ final class CycleIntentionCoordinator {
         let plan = ProactiveCyclePlanner.buildDualSectionPlan(
             input,
             maxRecommended: 16,
-            defaultVisibleRecommendedCount: defaultVisible
+            defaultVisibleRecommendedCount: defaultVisible,
+            summaryCache: summaryCacheStore,
+            allowDiskCacheRead: false
         )
         if !plan.highPriorityCandidateIDs.isEmpty {
             var merged = Set(lastPresentedHighPriorityIDs)
@@ -1163,11 +1222,11 @@ final class CycleIntentionCoordinator {
                 )
                 preferredFocusIDAfterRefresh = targetID
             case .complete:
-                undoEntry = self.taskTriageStore.markCompleted(taskID: targetID, title: candidate.title, now: nowDate)
+                undoEntry = self.taskTriageStore.markCompleted(taskID: targetID, title: candidate.canonicalOriginalTitle, now: nowDate)
             case .snoozeToday:
-                undoEntry = self.taskTriageStore.snoozeForToday(taskID: targetID, title: candidate.title, now: nowDate)
+                undoEntry = self.taskTriageStore.snoozeForToday(taskID: targetID, title: candidate.canonicalOriginalTitle, now: nowDate)
             case .archive:
-                undoEntry = self.taskTriageStore.archiveTask(taskID: targetID, title: candidate.title, reason: "manual", now: nowDate)
+                undoEntry = self.taskTriageStore.archiveTask(taskID: targetID, title: candidate.canonicalOriginalTitle, reason: "manual", now: nowDate)
             case .restore, .pin, .unpin:
                 undoEntry = nil
             }

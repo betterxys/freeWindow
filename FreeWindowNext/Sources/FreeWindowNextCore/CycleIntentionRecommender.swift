@@ -26,6 +26,13 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
     public let urgencyScore: Double?
     public let importanceScore: Double?
     public let isFormalTodo: Bool
+    /// Compact <=5-unit main title for two-part display (e.g. "支付网关").
+    public let displayTitle: String?
+    /// Compact 10-18 unit short description (e.g. "灰度发布方案与回滚演练").
+    public let displaySummary: String?
+    /// Original un-summarized full title when `title` holds a promoted compact line,
+    /// preserved for lossless hover tooltip, QuickSwitcher search, and zero-rebound triage dedup.
+    public let originalTitle: String?
 
     public init(
         id: String,
@@ -42,7 +49,10 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         priorityTier: CandidatePriorityTier? = nil,
         urgencyScore: Double? = nil,
         importanceScore: Double? = nil,
-        isFormalTodo: Bool = false
+        isFormalTodo: Bool = false,
+        displayTitle: String? = nil,
+        displaySummary: String? = nil,
+        originalTitle: String? = nil
     ) {
         let cleanTitle = MemoryHubContextLoader.sanitizeShortText(title, maxLength: 60)
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,11 +80,15 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         self.urgencyScore = urgencyScore.map { ($0 * 100.0).rounded() / 100.0 }
         self.importanceScore = importanceScore.map { ($0 * 100.0).rounded() / 100.0 }
         self.isFormalTodo = isFormalTodo
+        self.displayTitle = displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.displaySummary = displaySummary?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.originalTitle = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
     enum CodingKeys: String, CodingKey {
         case id, taskID, title, shortLabel, reason, nextStep, project, priority, aliases, source, score
         case priorityTier, urgencyScore, importanceScore, isFormalTodo
+        case displayTitle, displaySummary, originalTitle
     }
 
     public init(from decoder: Decoder) throws {
@@ -94,6 +108,9 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         let urgencyScore = try c.decodeIfPresent(Double.self, forKey: .urgencyScore)
         let importanceScore = try c.decodeIfPresent(Double.self, forKey: .importanceScore)
         let isFormalTodo = (try? c.decodeIfPresent(Bool.self, forKey: .isFormalTodo)) ?? false
+        let displayTitle = try? c.decodeIfPresent(String.self, forKey: .displayTitle)
+        let displaySummary = try? c.decodeIfPresent(String.self, forKey: .displaySummary)
+        let originalTitle = try? c.decodeIfPresent(String.self, forKey: .originalTitle)
         self.init(
             id: id,
             taskID: taskID,
@@ -109,7 +126,60 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             priorityTier: priorityTier,
             urgencyScore: urgencyScore,
             importanceScore: importanceScore,
-            isFormalTodo: isFormalTodo
+            isFormalTodo: isFormalTodo,
+            displayTitle: displayTitle,
+            displaySummary: displaySummary,
+            originalTitle: originalTitle
+        )
+    }
+
+    /// Underlying un-summarized full title for lossless tooltips, triage dedup, and search.
+    public var canonicalOriginalTitle: String {
+        originalTitle ?? title
+    }
+
+    /// Resolved two-part compact presentation (`<=5` unit title + concise summary).
+    public var compactSummary: CandidateCompactSummary {
+        if let dt = displayTitle, !dt.isEmpty {
+            return CandidateCompactSummary(title: dt, summary: displaySummary ?? "", source: .deterministic)
+        }
+        return CandidateSummaryEngine.summarizeDeterministic(
+            rawTitle: title,
+            nextStep: nextStep,
+            project: project
+        )
+    }
+
+    /// Canonical compact line (`短标题：短介绍`, or `短标题` when summary is empty).
+    public var formattedCompactLine: String {
+        compactSummary.formattedLine
+    }
+
+    /// Stable hash key for Layer-2 local summary cache lookup.
+    public var summaryCacheKey: String {
+        CandidateSummaryEngine.stableHash(title: canonicalOriginalTitle, nextStep: nextStep)
+    }
+
+    public func withCompactSummary(_ summary: CandidateCompactSummary) -> IntentionCandidate {
+        IntentionCandidate(
+            id: id,
+            taskID: taskID,
+            title: title,
+            shortLabel: shortLabel,
+            reason: reason,
+            nextStep: nextStep,
+            project: project,
+            priority: priority,
+            aliases: aliases,
+            source: source,
+            score: score,
+            priorityTier: priorityTier,
+            urgencyScore: urgencyScore,
+            importanceScore: importanceScore,
+            isFormalTodo: isFormalTodo,
+            displayTitle: summary.title,
+            displaySummary: summary.summary.isEmpty ? nil : summary.summary,
+            originalTitle: originalTitle
         )
     }
 
@@ -133,7 +203,10 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             priorityTier: assessment.tier,
             urgencyScore: assessment.urgencyScore,
             importanceScore: assessment.importanceScore,
-            isFormalTodo: isFormalTodo ?? self.isFormalTodo
+            isFormalTodo: isFormalTodo ?? self.isFormalTodo,
+            displayTitle: displayTitle,
+            displaySummary: displaySummary,
+            originalTitle: originalTitle
         )
     }
 
@@ -153,7 +226,10 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             priorityTier: priorityTier,
             urgencyScore: urgencyScore,
             importanceScore: importanceScore,
-            isFormalTodo: flag
+            isFormalTodo: flag,
+            displayTitle: displayTitle,
+            displaySummary: displaySummary,
+            originalTitle: originalTitle
         )
     }
 }

@@ -1510,4 +1510,328 @@ func runProactiveTriageAndRulesTests() {
           && !closeSM.hasSuspendedLockedIntention
           && closeSM.lockedIntention?.primaryTaskTag == "核心架构优化"
           && closeSM.lockedIntention?.selectedCandidates.map(\.id) == ["focus-close-1"])
+
+    // --- 10. Two-Layer Compact Candidate Summarizer, 0600 Cache, LLM Validator & Zero-Rebound Regression ---
+    // 10a. Existing explicit colon split (prefix <= 5 units) + trailing punctuation stripping
+    let colonCase = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "性能优化：排查列表首帧渲染慢问题并补充缓存验证。",
+        nextStep: nil,
+        project: nil
+    )
+    check("Explicit colon title <= 5 units splits cleanly without trailing period",
+          colonCase.title == "性能优化"
+          && CandidateSummaryEngine.displayUnits(colonCase.title) <= 5
+          && !colonCase.summary.isEmpty
+          && !colonCase.summary.hasSuffix("。")
+          && !colonCase.summary.hasPrefix("性能优化"))
+
+    // 10b. Long sentence with filler verbs, parenthetical names, date/priority tags -> <=5 title + concise summary
+    let longSentence = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "跟进确认支付网关灰度发布方案与回滚演练（张三、李四，周三前完成）。",
+        nextStep: nil,
+        project: nil
+    )
+    check("Long sentence strips filler verbs & parenthetical names into <=5 title + clean non-redundant summary",
+          CandidateSummaryEngine.isValidCompactTitle(longSentence.title)
+          && CandidateSummaryEngine.displayUnits(longSentence.title) <= 5
+          && !longSentence.summary.isEmpty
+          && CandidateSummaryEngine.displayUnits(longSentence.summary) <= CandidateSummaryEngine.maxSummaryUnits
+          && !longSentence.summary.contains("张三")
+          && !longSentence.summary.contains("李四")
+          && !longSentence.summary.hasPrefix(longSentence.title)
+          && !longSentence.summary.hasSuffix("。"))
+
+    // 10c. Chinese-English mixed titles preserve whole ASCII tokens and obey <= 5 visual units
+    let mixedCase1 = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "[P0] 12/28 安排同步 API 鉴权接口字段变更与兼容检查（王五）",
+        nextStep: nil,
+        project: nil
+    )
+    let mixedCase2 = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "PR 评审：核对核心并发队列改动并补充边界单测。",
+        nextStep: nil,
+        project: nil
+    )
+    let mixedCase3 = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "iOS 发版回归验证与灰度监控指标确认（赵六）",
+        nextStep: nil,
+        project: nil
+    )
+    check("Mixed CJK/ASCII titles strictly respect <= 5 visual units without slicing words or leaking date tags",
+          CandidateSummaryEngine.isValidCompactTitle(mixedCase1.title)
+          && CandidateSummaryEngine.displayUnits(mixedCase1.title) <= 5
+          && !mixedCase1.title.contains("12/28")
+          && !mixedCase1.summary.contains("王五")
+          && mixedCase2.title == "PR 评审"
+          && CandidateSummaryEngine.displayUnits(mixedCase2.title) <= 5
+          && !mixedCase2.summary.isEmpty
+          && !mixedCase2.summary.hasSuffix("单元测")
+          && CandidateSummaryEngine.displayUnits(mixedCase3.title) <= 5
+          && !mixedCase3.summary.contains("赵六"))
+
+    // 10d. Already ultra-short title stays concise without synthetic filler
+    let ultraShort = CandidateSummaryEngine.summarizeDeterministic(rawTitle: "写周报", nextStep: nil, project: nil)
+    check("Ultra-short title <= 5 chars remains intact with empty summary",
+          ultraShort.title == "写周报" && ultraShort.summary.isEmpty && ultraShort.formattedLine == "写周报")
+
+    // 10e. Layer-2 LLM JSON parsing (with markdown fence) & strict <=5 unit validation fallback
+    let fencedJSON = """
+    ```json
+    [
+      {"id": "c1", "title": "支付网关", "summary": "支付网关灰度发布方案与回滚演练（张三）。"},
+      {"id": "c2", "title": "这是一个远远超过五个汉字上限的标题", "summary": "核对线上核心接口指标并记录结果。"}
+    ]
+    ```
+    """
+    let parsedLLM = CandidateSummaryEngine.parseLLMBatchJSON(fencedJSON)
+    check("LLM batch JSON parser handles markdown code fences cleanly",
+          parsedLLM.count == 2 && parsedLLM["c1"]?.title == "支付网关")
+
+    let validated1 = CandidateSummaryEngine.validateLLMResult(
+        rawTitle: "跟进确认支付网关灰度发布方案与回滚演练（张三）",
+        nextStep: nil,
+        project: nil,
+        llmTitle: parsedLLM["c1"]?.title,
+        llmSummary: parsedLLM["c1"]?.summary
+    )
+    let validated2 = CandidateSummaryEngine.validateLLMResult(
+        rawTitle: "核对线上核心接口延迟指标并整理异常清单",
+        nextStep: nil,
+        project: nil,
+        llmTitle: parsedLLM["c2"]?.title,
+        llmSummary: parsedLLM["c2"]?.summary
+    )
+    check("LLM validator deduplicates repeated title prefix, strips brackets/periods, and falls back when LLM title > 5 units",
+          validated1.title == "支付网关"
+          && validated1.source == .llmCached
+          && !validated1.summary.hasPrefix("支付网关")
+          && !validated1.summary.contains("张三")
+          && !validated1.summary.hasSuffix("。")
+          && CandidateSummaryEngine.displayUnits(validated2.title) <= 5
+          && validated2.title != "这是一个远远超过五个汉字上限的标题")
+
+    // 10f. CandidateSummaryCacheStore persistence, strict 0600 permissions, LRU cap & TTL cleanup
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("fw-summary-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let cacheURL = tempDir.appendingPathComponent("candidate-summaries.json")
+        let cache1 = CandidateSummaryCacheStore(fileURL: cacheURL, maxEntries: 16, ttlSeconds: 3600)
+        let hash1 = CandidateSummaryEngine.stableHash(title: "支付网关灰度发布方案与回滚演练", nextStep: nil)
+        let hash1Repeat = CandidateSummaryEngine.stableHash(title: "  支付网关灰度发布方案与回滚演练 ", nextStep: nil)
+        check("Stable summary hash is deterministic across whitespace/case", hash1 == hash1Repeat && hash1.count == 16)
+
+        cache1.store([hash1: validated1], now: rankRef)
+        let attrs = try fm.attributesOfItem(atPath: cacheURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        check("CandidateSummaryCacheStore persists file with strict 0600 permissions", perms == 0o600)
+
+        let cache2 = CandidateSummaryCacheStore(fileURL: cacheURL, maxEntries: 16, ttlSeconds: 3600)
+        let reloaded = cache2.lookup(hash: hash1, now: rankRef.addingTimeInterval(600))
+        let expired = cache2.lookup(hash: hash1, now: rankRef.addingTimeInterval(7200))
+        check("CandidateSummaryCacheStore reloads persisted summaries across instances and evicts expired TTL entries",
+              reloaded?.title == "支付网关" && reloaded?.source == .llmCached && expired == nil)
+    } catch {
+        check("CandidateSummaryCacheStore persistence test setup succeeded", false)
+    }
+
+    // 10g. Promotion writes compact `短标题：短介绍`, preserves originalTitle, never duplicates across sections,
+    //      and archiving/snoozing never rebounds on subsequent plan rebuilds + QuickSwitcher searches both forms.
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("fw-compact-triage-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let triageStore = TaskTriageStore(fileURL: tempDir.appendingPathComponent("task-triage.json"), timeZone: tz)
+        let summaryCache = CandidateSummaryCacheStore(fileURL: tempDir.appendingPathComponent("candidate-summaries.json"))
+
+        let rawLongTitle = "跟进确认支付网关灰度发布方案与回滚演练（张三、李四，周三前完成）。"
+        let rawTask = MemoryHubTaskCandidate(
+            id: "mh-compact-01",
+            title: rawLongTitle,
+            project: "payments",
+            status: "OPEN",
+            nextStep: "确认回滚脚本与值班名单",
+            updatedAt: "2026-12-28T09:30:00+08:00",
+            priority: "P1"
+        )
+        let otherTask = MemoryHubTaskCandidate(
+            id: "mh-compact-02",
+            title: "安排协调监控告警阈值治理与噪声收敛方案（陈七）。",
+            project: "observability",
+            status: "OPEN",
+            nextStep: "梳理高频误报清单",
+            updatedAt: "2026-12-28T09:20:00+08:00",
+            priority: "P1"
+        )
+
+        let plan1 = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [rawTask, otherTask],
+                triageState: triageStore.loadState(),
+                now: rankRef,
+                timeZone: tz
+            ),
+            summaryCache: summaryCache,
+            allowDiskCacheRead: true
+        )
+        guard let rec1 = plan1.recommendedCandidates.first(where: { $0.taskID == "mh-compact-01" }),
+              let rec2 = plan1.recommendedCandidates.first(where: { $0.taskID == "mh-compact-02" }) else {
+            check("Initial dual-section plan exposes both synthetic candidates with compact summaries", false)
+            return
+        }
+        check("Recommended candidates carry <=5 displayTitle + concise displaySummary while keeping full raw title",
+              rec1.title == rawLongTitle
+              && rec1.displayTitle != nil
+              && CandidateSummaryEngine.displayUnits(rec1.displayTitle!) <= 5
+              && !(rec1.displaySummary ?? "").isEmpty)
+
+        // Promote rec1 into Today's Checklist -> stored as compact `短标题：短介绍` + preserves originalTitle
+        _ = triageStore.promoteCandidateToFormalTodo(candidate: rec1, insertAtTop: true, now: rankRef)
+        let planAfterPromote = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [rawTask, otherTask],
+                triageState: triageStore.loadState(),
+                now: rankRef,
+                timeZone: tz
+            ),
+            summaryCache: summaryCache,
+            allowDiskCacheRead: true
+        )
+        let promotedFormal = planAfterPromote.formalTodos.first(where: { $0.taskID == "mh-compact-01" })
+        let stillInRecommended = planAfterPromote.recommendedCandidates.contains(where: { $0.taskID == "mh-compact-01" })
+        check("Promoted candidate enters Today's Checklist as compact `短标题：短介绍`, preserves full originalTitle, and never duplicates in recommendations",
+              promotedFormal != nil
+              && promotedFormal!.title == rec1.formattedCompactLine
+              && promotedFormal!.canonicalOriginalTitle == rawLongTitle
+              && promotedFormal!.displayTitle == rec1.displayTitle
+              && !stillInRecommended)
+
+        // Archive promoted item (using canonicalOriginalTitle) & archive rec2 -> neither rebounds on refresh
+        _ = triageStore.archiveTask(taskID: "mh-compact-01", title: promotedFormal!.canonicalOriginalTitle, reason: "manual", now: rankRef)
+        _ = triageStore.archiveTask(taskID: "mh-compact-02", title: rec2.canonicalOriginalTitle, reason: "manual", now: rankRef)
+
+        let planAfterArchive = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [rawTask, otherTask],
+                triageState: triageStore.loadState(),
+                now: rankRef,
+                timeZone: tz
+            ),
+            summaryCache: summaryCache,
+            allowDiskCacheRead: true
+        )
+        check("Archived compact candidates never rebound into formal todos or recommendations on subsequent refresh",
+              planAfterArchive.formalTodos.isEmpty
+              && !planAfterArchive.recommendedCandidates.contains(where: { $0.taskID == "mh-compact-01" || $0.taskID == "mh-compact-02" }))
+
+        // QuickSwitcher searchable items retain both original full title and compact title/summary
+        let searchable = TaskTriageStore.buildSearchableTasks(
+            memoryHubTasks: [rawTask, otherTask],
+            triageState: triageStore.loadState(),
+            summaryCache: summaryCache,
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+        let qsItem = searchable.first(where: { $0.id == "mh-compact-01" })
+        check("QuickSwitcher SearchableTaskItem remains searchable by original full text, compact title, and compact summary",
+              qsItem != nil
+              && qsItem!.title == rawLongTitle
+              && qsItem!.compactTitle == rec1.displayTitle
+              && !qsItem!.compactSummary.isEmpty
+              && qsItem!.status == .archivedManual)
+    } catch {
+        check("Compact promotion & zero-rebound test setup succeeded", false)
+    }
+
+    // 10h. Entity-preserving telegraphic style: preserves version, explicit clock time & strips pure person handles + filler
+    let anchorCase = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "安排主服务 2.4 灰度方案明天 20:00 切流 (alice)",
+        nextStep: nil,
+        project: nil
+    )
+    check("Entity-preserving summarizer keeps version 2.4 and time 20:00 while stripping filler & pure handle (alice)",
+          anchorCase.title == "主服务切流"
+          && CandidateSummaryEngine.displayUnits(anchorCase.title) <= 5
+          && anchorCase.summary.contains("2.4")
+          && anchorCase.summary.contains("20:00")
+          && !anchorCase.summary.contains("安排")
+          && !anchorCase.summary.contains("alice")
+          && !anchorCase.summary.contains("事宜"))
+
+    // 10i. Preserves informative parenthetical experiment/entity names while stripping pure person-name parentheses
+    let expCase = CandidateSummaryEngine.summarizeDeterministic(
+        rawTitle: "跟进推进推荐排序（exp-rank-v3）AB 实验指标核对事宜（李四）",
+        nextStep: nil,
+        project: nil
+    )
+    let expCombined = "\(expCase.title) \(expCase.summary)"
+    check("Informative parenthetical experiment name & acronym are preserved while pure person name & bureaucratic words are stripped",
+          CandidateSummaryEngine.displayUnits(expCase.title) <= 5
+          && expCombined.contains("exp-rank-v3")
+          && expCombined.contains("AB")
+          && !expCombined.contains("李四")
+          && !expCombined.contains("跟进")
+          && !expCombined.contains("推进")
+          && !expCombined.contains("事宜"))
+
+    // 10j. LLM validator rejects vague abstraction rewrite & dropped version/time anchors
+    let vagueLLMValidated = CandidateSummaryEngine.validateLLMResult(
+        rawTitle: "安排主服务 2.4 灰度方案明天 20:00 切流 (alice)",
+        nextStep: nil,
+        project: nil,
+        llmTitle: "服务切换",
+        llmSummary: "安排新版本明天切流事宜"
+    )
+    let vagueCombined = "\(vagueLLMValidated.title) \(vagueLLMValidated.summary)"
+    check("LLM validator blocks vague abstractions ('新版本'/'事宜') and restores dropped version/time anchors",
+          CandidateSummaryEngine.displayUnits(vagueLLMValidated.title) <= 5
+          && vagueCombined.contains("2.4")
+          && vagueCombined.contains("20:00")
+          && !vagueCombined.contains("新版本")
+          && !vagueCombined.contains("事宜"))
+
+    // 10k. Legacy schemaVersion=1 / old promptVersion cache auto-invalidates on load and rewrites v2 with 0600
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("fw-summary-v2-inv-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let cacheURL = tempDir.appendingPathComponent("candidate-summaries.json")
+        let staleHash = CandidateSummaryEngine.stableHash(title: "安排主服务 2.4 灰度方案明天 20:00 切流 (alice)", nextStep: nil)
+        let legacyJSON = """
+        {
+          "schemaVersion": 1,
+          "entries": {
+            "\(staleHash)": {
+              "title": "服务切换",
+              "summary": "安排新版本明天切流事宜",
+              "updatedAtISO": "2026-12-28T10:00:00+08:00"
+            }
+          }
+        }
+        """
+        try legacyJSON.write(to: cacheURL, atomically: true, encoding: .utf8)
+
+        let v2Store = CandidateSummaryCacheStore(fileURL: cacheURL)
+        check("Legacy schemaVersion=1 cache is automatically invalidated on load",
+              v2Store.lookup(hash: staleHash, now: rankRef) == nil && v2Store.count == 0)
+
+        v2Store.store([staleHash: anchorCase], now: rankRef)
+        let rawWritten = try String(contentsOf: cacheURL, encoding: .utf8)
+        let attrs = try fm.attributesOfItem(atPath: cacheURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let reloadedStore = CandidateSummaryCacheStore(fileURL: cacheURL)
+        check("Rewritten v2 cache persists schemaVersion=2, promptVersion=2, strict 0600, and reloads cleanly",
+              perms == 0o600
+              && rawWritten.contains("\"schemaVersion\" : 2")
+              && rawWritten.contains("\"promptVersion\" : \(CandidateSummaryEngine.currentPromptVersion)")
+              && reloadedStore.lookup(hash: staleHash, now: rankRef)?.title == "主服务切流")
+    } catch {
+        check("Legacy cache invalidation test setup succeeded", false)
+    }
 }
