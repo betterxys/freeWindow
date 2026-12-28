@@ -28,10 +28,19 @@ final class CycleIntentionCoordinator {
     private var lastPresentedHighPriorityIDs: [String] = []
     private var lastPresentedWorkspaceSignal: WorkspaceRuleSignal = WorkspaceRuleSignal()
     private var activeFocusUndoSnapshot: ActiveFocusUndoSnapshot?
+    private let backgroundRefreshQueue = DispatchQueue(
+        label: "com.freewindow.next.taskboard.refresh",
+        qos: .userInitiated
+    )
+    private var cachedSnapshot: TaskBoardCachedSnapshot?
+    private var asyncRefreshGeneration: UInt64 = 0
+    private var prebuiltPresentationSnapshot: (snapshot: TaskBoardCachedSnapshot, highPriorityIDs: [String])?
 
     var fallbackTaskTagProvider: () -> String = { "常规专注" }
     var activeWorkspaceProvider: () -> String? = { nil }
+    var cachedWorkspaceSignalProvider: () -> WorkspaceRuleSignal = { WorkspaceRuleSignal() }
     var activeWorkspaceSignalProvider: () -> WorkspaceRuleSignal = { WorkspaceRuleSignal() }
+    var asyncWorkspaceSignalProvider: ((@escaping (WorkspaceRuleSignal) -> Void) -> Void)?
     var recentWorkspacesProvider: () -> [String] = { [] }
     var onIntentionLocked: ((LockedCycleIntention) -> Void)?
     var onActiveFocusChanged: ((String, String?) -> Void)?
@@ -331,7 +340,29 @@ final class CycleIntentionCoordinator {
         )
     }
 
+    /// Prewarms the MemoryHub read-only cache and Task Board snapshot off the main thread shortly after launch
+    /// so the very first PetHUD double-click / hotkey opens instantaneously.
+    func prewarmSnapshotInBackground(nowDate: Date = Date()) {
+        let generation = asyncRefreshGeneration
+        let cachedSignal = fastWorkspaceSignal()
+        let locked = stateMachine.lastLockedIntention ?? stateMachine.lockedIntention
+        scheduleBackgroundSnapshotComputation(
+            generation: generation,
+            nowDate: nowDate,
+            isMorning: true,
+            fallbackSignal: cachedSignal,
+            currentLocked: locked,
+            applyToVisibleOverlay: false
+        )
+    }
+
+    func reconcileOverlayScreenBounds() {
+        overlayController.reconcileScreenBounds()
+    }
+
     /// Manually opens the Morning Priority & Order Planner anytime (PetHUD menu / MenuBar / QuickSwitcher / hotkey).
+    /// Presents the first frame immediately from in-memory cache / lightweight local state (zero heavy I/O or AX IPC),
+    /// then silently refreshes MemoryHub, logs, workspace context and ranking in the background.
     func requestManualMorningPlanner(
         nowDate: Date,
         pomodoroPhase: AutoPomodoroPhase,
@@ -356,20 +387,37 @@ final class CycleIntentionCoordinator {
             isBreakOverlayPresented: isBreakOverlayPresented,
             currentHour: hour
         )
-        let decision = evaluateProactiveDecision(nowDate: nowDate, manualMorningRequest: true)
-        if case let .presentMorningPlanner(candidates, rhythmTip, highPriorityIDs) = decision {
-            lastPresentedHighPriorityIDs = highPriorityIDs
-            let actions = stateMachine.requestMorningPlannerManually(
-                signals: signals,
-                candidates: candidates,
-                rhythmTip: rhythmTip,
-                fallbackTaskTag: fallbackTaskTagProvider()
-            )
-            if !actions.isEmpty {
-                apply(actions)
-                onGateVisibilityChanged?()
-            }
+
+        let immediate = buildImmediateOpeningSnapshot(nowDate: nowDate, isMorning: true)
+        lastPresentedWorkspaceSignal = immediate.signal
+        lastPresentedHighPriorityIDs = immediate.highPriorityIDs
+        prebuiltPresentationSnapshot = (immediate.snapshot, immediate.highPriorityIDs)
+
+        let combinedCandidates = immediate.snapshot.formalTodos + immediate.snapshot.recommendedCandidates
+        let actions = stateMachine.requestMorningPlannerManually(
+            signals: signals,
+            candidates: combinedCandidates,
+            rhythmTip: immediate.snapshot.rhythmTip,
+            fallbackTaskTag: fallbackTaskTagProvider()
+        )
+        if !actions.isEmpty {
+            apply(actions)
+            onGateVisibilityChanged?()
         }
+        prebuiltPresentationSnapshot = nil
+
+        // Always kick off an off-main-thread full refresh so fresh MemoryHub / AX / log changes settle in place.
+        asyncRefreshGeneration &+= 1
+        let generation = asyncRefreshGeneration
+        let locked = stateMachine.lastLockedIntention ?? stateMachine.lockedIntention
+        scheduleBackgroundSnapshotComputation(
+            generation: generation,
+            nowDate: nowDate,
+            isMorning: true,
+            fallbackSignal: immediate.signal,
+            currentLocked: locked,
+            applyToVisibleOverlay: true
+        )
     }
 
     func observeForegroundForDrift(
@@ -458,12 +506,208 @@ final class CycleIntentionCoordinator {
 
     // MARK: - Private Decision & Candidate Pipeline
 
+    private func fastWorkspaceSignal() -> WorkspaceRuleSignal {
+        var signal = cachedWorkspaceSignalProvider()
+        if signal.workspaceNames.isEmpty, let ws = activeWorkspaceProvider(), !ws.isEmpty {
+            signal.workspaceNames.append(ws)
+        }
+        return signal
+    }
+
     private func currentWorkspaceSignal() -> WorkspaceRuleSignal {
         var signal = activeWorkspaceSignalProvider()
         if signal.workspaceNames.isEmpty, let ws = activeWorkspaceProvider(), !ws.isEmpty {
             signal.workspaceNames.append(ws)
         }
         return signal
+    }
+
+    /// Builds an instant first-frame Task Board snapshot strictly from in-memory cache and tiny local JSON files
+    /// (`task-triage.json` + `task-rules.json`), avoiding any MemoryHub disk scan, log parsing, or synchronous AX IPC.
+    private func buildImmediateOpeningSnapshot(
+        nowDate: Date,
+        isMorning: Bool
+    ) -> (snapshot: TaskBoardCachedSnapshot, highPriorityIDs: [String], signal: WorkspaceRuleSignal) {
+        let signal = fastWorkspaceSignal()
+        let defaultVisible = isMorning ? OverlayDirectionBLayout.defaultVisibleRecommendedLimit : 4
+        let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
+            from: signal,
+            targetTaskID: nil,
+            targetTaskTitle: "焦点任务"
+        )?.ruleConditionDescription
+
+        if let cached = cachedSnapshot {
+            let snapshot = TaskBoardCachedSnapshot(
+                formalTodos: cached.formalTodos,
+                recommendedCandidates: cached.recommendedCandidates,
+                defaultVisibleRecommendedCount: defaultVisible,
+                pinnedIDs: cached.pinnedIDs,
+                savedRules: cached.savedRules,
+                suggestedRuleCondition: suggestedCondition ?? cached.suggestedRuleCondition,
+                rhythmTip: cached.rhythmTip
+            )
+            return (snapshot, lastPresentedHighPriorityIDs, signal)
+        }
+
+        // Cold start before background prewarm finishes: render lightweight local state (< 2 ms) immediately.
+        let triageState = taskTriageStore.loadState()
+        let rules = taskRulesStore.loadRules()
+        let cachedMemoryHubTasks = memoryHubLoader.cachedActiveTasksSnapshot() ?? []
+        let input = ProactiveCycleEvaluationInput(
+            memoryHubTasks: cachedMemoryHubTasks,
+            triageState: triageState,
+            deterministicRules: rules,
+            workspaceSignal: signal,
+            recentFocus: RecentFocusHistorySnapshot(),
+            feedbackProfile: IntentionFeedbackProfile(),
+            rhythmMemory: nil,
+            rhythmTip: nil,
+            currentCycleLockedIntention: stateMachine.lastLockedIntention ?? stateMachine.lockedIntention,
+            manualMorningPlannerRequest: isMorning,
+            now: nowDate,
+            morningMaxCandidates: 8,
+            cyclePromptMaxCandidates: 5
+        )
+        let plan = ProactiveCyclePlanner.buildDualSectionPlan(
+            input,
+            maxRecommended: 16,
+            defaultVisibleRecommendedCount: defaultVisible
+        )
+        let pinned = Set(triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+        let snapshot = TaskBoardCachedSnapshot(
+            formalTodos: plan.formalTodos,
+            recommendedCandidates: plan.recommendedCandidates,
+            defaultVisibleRecommendedCount: plan.defaultVisibleRecommendedCount,
+            pinnedIDs: pinned,
+            savedRules: rules,
+            suggestedRuleCondition: suggestedCondition,
+            rhythmTip: nil
+        )
+        return (snapshot, plan.highPriorityCandidateIDs, signal)
+    }
+
+    private func scheduleBackgroundSnapshotComputation(
+        generation: UInt64,
+        nowDate: Date,
+        isMorning: Bool,
+        fallbackSignal: WorkspaceRuleSignal,
+        currentLocked: LockedCycleIntention?,
+        applyToVisibleOverlay: Bool
+    ) {
+        let loader = memoryHubLoader
+        let triageStore = taskTriageStore
+        let rulesStore = taskRulesStore
+        let rhythmStore = rhythmMemoryStore
+        let fbStore = feedbackStore
+        let logsDir = logger.logsDirectory
+        let defaultVisible = isMorning ? OverlayDirectionBLayout.defaultVisibleRecommendedLimit : 4
+
+        let runHeavyWork: (WorkspaceRuleSignal) -> Void = { [weak self] liveSignal in
+            guard let self else { return }
+            self.backgroundRefreshQueue.async { [weak self] in
+                let signal = liveSignal.isEmpty ? fallbackSignal : liveSignal
+                let rawTasks = loader.loadActiveTasks(referenceDate: nowDate)
+                let rules = rulesStore.loadRules()
+                let triageState = triageStore.loadState()
+                let recent = RecentFocusLogReader.load(logsDirectory: logsDir, referenceDate: nowDate)
+                let rhythm = rhythmStore.loadMemory()
+                let feedback = fbStore.load()
+
+                let matchedRule = DeterministicTaskRuleMatcher.match(rules: rules, signal: signal)
+                let matchedRuleIDs: Set<String> = matchedRule?.rule.targetTaskID.map { [$0] } ?? []
+                let mergedForTTL = TaskTriageStore.mergeActiveCandidates(
+                    memoryHubTasks: rawTasks,
+                    triageState: triageState,
+                    activeWorkspaceNames: signal.workspaceNames + recent.recentWorkspaces.map(\.name),
+                    matchedRuleTaskIDs: matchedRuleIDs,
+                    recentlyAdoptedLabels: recent.confirmedFocusItems.map(\.label),
+                    applyTTLDecay: true,
+                    referenceDate: nowDate
+                )
+                let autoArchived = mergedForTTL.autoArchivedCandidates
+
+                let rhythmTip: String? = {
+                    if let delivery = rhythmStore.morningTipForToday(date: nowDate, markShown: false), !delivery.tip.isEmpty {
+                        return delivery.tip
+                    }
+                    if let fallbackTip = rhythm?.morningTip.trimmingCharacters(in: .whitespacesAndNewlines), !fallbackTip.isEmpty {
+                        return fallbackTip
+                    }
+                    return nil
+                }()
+
+                let effectiveTriageState: TaskTriageState
+                if !autoArchived.isEmpty {
+                    triageStore.persistTTLAutoArchived(autoArchived, now: nowDate)
+                    effectiveTriageState = triageStore.loadState()
+                } else {
+                    effectiveTriageState = triageState
+                }
+
+                let input = ProactiveCycleEvaluationInput(
+                    memoryHubTasks: rawTasks,
+                    triageState: effectiveTriageState,
+                    deterministicRules: rules,
+                    workspaceSignal: signal,
+                    recentFocus: recent,
+                    feedbackProfile: feedback,
+                    rhythmMemory: rhythm,
+                    rhythmTip: rhythmTip,
+                    currentCycleLockedIntention: currentLocked,
+                    manualMorningPlannerRequest: isMorning,
+                    now: nowDate,
+                    morningMaxCandidates: 8,
+                    cyclePromptMaxCandidates: 5
+                )
+                let plan = ProactiveCyclePlanner.buildDualSectionPlan(
+                    input,
+                    maxRecommended: 16,
+                    defaultVisibleRecommendedCount: defaultVisible
+                )
+                let pinned = Set(effectiveTriageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+                let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
+                    from: signal,
+                    targetTaskID: nil,
+                    targetTaskTitle: "焦点任务"
+                )?.ruleConditionDescription
+
+                let snapshot = TaskBoardCachedSnapshot(
+                    formalTodos: plan.formalTodos,
+                    recommendedCandidates: plan.recommendedCandidates,
+                    defaultVisibleRecommendedCount: plan.defaultVisibleRecommendedCount,
+                    pinnedIDs: pinned,
+                    savedRules: rules,
+                    suggestedRuleCondition: suggestedCondition,
+                    rhythmTip: rhythmTip
+                )
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard generation == self.asyncRefreshGeneration else { return }
+                    self.cachedSnapshot = snapshot
+                    self.lastPresentedWorkspaceSignal = signal
+                    if !plan.highPriorityCandidateIDs.isEmpty {
+                        var merged = Set(self.lastPresentedHighPriorityIDs)
+                        for id in plan.highPriorityCandidateIDs { merged.insert(id) }
+                        self.lastPresentedHighPriorityIDs = Array(merged).sorted()
+                    }
+                    guard applyToVisibleOverlay, self.overlayController.isVisible else { return }
+                    let combined = snapshot.formalTodos + snapshot.recommendedCandidates
+                    self.stateMachine.updateActiveCandidates(combined, at: Date().timeIntervalSince1970)
+                    self.overlayController.applyAsyncRefresh(
+                        snapshot: snapshot,
+                        requestGeneration: generation,
+                        latestGeneration: self.asyncRefreshGeneration
+                    )
+                }
+            }
+        }
+
+        if let asyncProvider = asyncWorkspaceSignalProvider {
+            asyncProvider(runHeavyWork)
+        } else {
+            runHeavyWork(fallbackSignal)
+        }
     }
 
     private func buildEvaluationInput(
@@ -492,8 +736,12 @@ final class CycleIntentionCoordinator {
             applyTTLDecay: true,
             referenceDate: nowDate
         )
+        let effectiveTriageState: TaskTriageState
         if !mergedForTTL.autoArchivedCandidates.isEmpty {
             taskTriageStore.persistTTLAutoArchived(mergedForTTL.autoArchivedCandidates, now: nowDate)
+            effectiveTriageState = taskTriageStore.loadState()
+        } else {
+            effectiveTriageState = triageState
         }
 
         // Integrate today's morning_rhythm_tip cleanly into Morning Planner without double-popping
@@ -509,7 +757,7 @@ final class CycleIntentionCoordinator {
 
         return ProactiveCycleEvaluationInput(
             memoryHubTasks: rawTasks,
-            triageState: taskTriageStore.loadState(),
+            triageState: effectiveTriageState,
             deterministicRules: rules,
             workspaceSignal: signal,
             recentFocus: recent,
@@ -531,12 +779,56 @@ final class CycleIntentionCoordinator {
         let input = buildEvaluationInput(nowDate: nowDate, manualMorningRequest: manualMorningRequest)
         let decision = ProactiveCyclePlanner.evaluateCycleStart(input)
         switch decision {
-        case let .presentMorningPlanner(_, _, highPriorityIDs):
+        case let .presentMorningPlanner(_, rhythmTip, highPriorityIDs):
             lastPresentedHighPriorityIDs = highPriorityIDs
+            let plan = ProactiveCyclePlanner.buildDualSectionPlan(
+                input,
+                maxRecommended: 16,
+                defaultVisibleRecommendedCount: OverlayDirectionBLayout.defaultVisibleRecommendedLimit
+            )
+            let pinned = Set(input.triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+            let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
+                from: input.workspaceSignal,
+                targetTaskID: nil,
+                targetTaskTitle: "焦点任务"
+            )?.ruleConditionDescription
+            let snap = TaskBoardCachedSnapshot(
+                formalTodos: plan.formalTodos,
+                recommendedCandidates: plan.recommendedCandidates,
+                defaultVisibleRecommendedCount: plan.defaultVisibleRecommendedCount,
+                pinnedIDs: pinned,
+                savedRules: input.deterministicRules,
+                suggestedRuleCondition: suggestedCondition,
+                rhythmTip: rhythmTip
+            )
+            cachedSnapshot = snap
+            prebuiltPresentationSnapshot = (snap, highPriorityIDs)
         case let .presentCycleChangePrompt(_, _, _, highPriorityIDs):
             lastPresentedHighPriorityIDs = highPriorityIDs
+            let plan = ProactiveCyclePlanner.buildDualSectionPlan(
+                input,
+                maxRecommended: 16,
+                defaultVisibleRecommendedCount: 4
+            )
+            let pinned = Set(input.triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+            let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
+                from: input.workspaceSignal,
+                targetTaskID: nil,
+                targetTaskTitle: "焦点任务"
+            )?.ruleConditionDescription
+            let snap = TaskBoardCachedSnapshot(
+                formalTodos: plan.formalTodos,
+                recommendedCandidates: plan.recommendedCandidates,
+                defaultVisibleRecommendedCount: plan.defaultVisibleRecommendedCount,
+                pinnedIDs: pinned,
+                savedRules: input.deterministicRules,
+                suggestedRuleCondition: suggestedCondition,
+                rhythmTip: input.rhythmTip
+            )
+            cachedSnapshot = snap
+            prebuiltPresentationSnapshot = (snap, highPriorityIDs)
         case .autoContinueSilently:
-            break
+            prebuiltPresentationSnapshot = nil
         }
         return decision
     }
@@ -558,10 +850,27 @@ final class CycleIntentionCoordinator {
             for id in plan.highPriorityCandidateIDs { merged.insert(id) }
             lastPresentedHighPriorityIDs = Array(merged).sorted()
         }
+        let pinned = Set(input.triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+        let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
+            from: input.workspaceSignal,
+            targetTaskID: nil,
+            targetTaskTitle: "焦点任务"
+        )?.ruleConditionDescription
+        cachedSnapshot = TaskBoardCachedSnapshot(
+            formalTodos: plan.formalTodos,
+            recommendedCandidates: plan.recommendedCandidates,
+            defaultVisibleRecommendedCount: plan.defaultVisibleRecommendedCount,
+            pinnedIDs: pinned,
+            savedRules: input.deterministicRules,
+            suggestedRuleCondition: suggestedCondition,
+            rhythmTip: input.rhythmTip
+        )
         return plan
     }
 
     private func refreshVisibleOverlay(nowDate: Date = Date(), preferredFocusID: String? = nil) {
+        // Invalidate any stale in-flight background scan so it cannot overwrite the user's fresh action.
+        asyncRefreshGeneration &+= 1
         let dualPlan = buildDualSectionPlan(nowDate: nowDate)
         let combined = dualPlan.formalTodos + dualPlan.recommendedCandidates
         stateMachine.updateActiveCandidates(combined, at: nowDate.timeIntervalSince1970)
@@ -649,6 +958,7 @@ final class CycleIntentionCoordinator {
             )
             self.apply(actions)
             self.onGateVisibilityChanged?()
+            self.prewarmSnapshotInBackground(nowDate: nowDate)
         }
 
         overlayController.onPromoteAndStart = { [weak self] candidate, rememberRule in
@@ -792,9 +1102,14 @@ final class CycleIntentionCoordinator {
             self.onGateVisibilityChanged?()
         }
 
-        overlayController.onSkipped = { [weak self] in
+        let handleCloseOrSkip: () -> Void = { [weak self] in
             guard let self else { return }
             let nowDate = Date()
+            if self.stateMachine.hasSuspendedLockedIntention {
+                // Mid-work open -> close via ×, Esc, or PetHUD double-click restores lockedIntention losslessly.
+                self.dismissOverlayByToggle(nowDate: nowDate)
+                return
+            }
             let hour = Calendar.current.component(.hour, from: nowDate)
             let isMorning: Bool = {
                 if case .morningPlanner = self.stateMachine.currentOverlayMode { return true }
@@ -822,6 +1137,9 @@ final class CycleIntentionCoordinator {
             self.apply(actions)
             self.onGateVisibilityChanged?()
         }
+
+        overlayController.onSkipped = handleCloseOrSkip
+        overlayController.onCloseRequested = handleCloseOrSkip
 
         overlayController.onTriageAction = { [weak self] candidate, actionKind in
             guard let self else { return }
@@ -975,6 +1293,34 @@ final class CycleIntentionCoordinator {
         overlayController.onReorderCandidates = { [weak self] orderedTaskIDs in
             guard let self else { return }
             self.taskTriageStore.reorderFormalTodos(orderedTaskIDs, now: Date())
+            if let snap = self.cachedSnapshot {
+                let byKey = Dictionary(
+                    uniqueKeysWithValues: snap.formalTodos.map { (TaskTriageState.normalizeKey($0.taskID ?? $0.id), $0) }
+                )
+                var reordered: [IntentionCandidate] = []
+                var seen: Set<String> = []
+                for rawID in orderedTaskIDs {
+                    let key = TaskTriageState.normalizeKey(rawID)
+                    if let item = byKey[key], seen.insert(key).inserted {
+                        reordered.append(item)
+                    }
+                }
+                for item in snap.formalTodos {
+                    let key = TaskTriageState.normalizeKey(item.taskID ?? item.id)
+                    if seen.insert(key).inserted {
+                        reordered.append(item)
+                    }
+                }
+                self.cachedSnapshot = TaskBoardCachedSnapshot(
+                    formalTodos: reordered,
+                    recommendedCandidates: snap.recommendedCandidates,
+                    defaultVisibleRecommendedCount: snap.defaultVisibleRecommendedCount,
+                    pinnedIDs: snap.pinnedIDs,
+                    savedRules: snap.savedRules,
+                    suggestedRuleCondition: snap.suggestedRuleCondition,
+                    rhythmTip: snap.rhythmTip
+                )
+            }
             self.logger.logFeature(
                 .acted(feature: .morningRhythmTip, action: "reorder_queue", latencySeconds: 0),
                 taskTag: self.fallbackTaskTagProvider()
@@ -1056,25 +1402,45 @@ final class CycleIntentionCoordinator {
             case .presentOverlay:
                 let nowDate = Date()
                 let mode = stateMachine.currentOverlayMode ?? .morningPlanner(rhythmTip: nil)
-                let dualPlan = buildDualSectionPlan(nowDate: nowDate)
-                let combined = dualPlan.formalTodos + dualPlan.recommendedCandidates
-                stateMachine.updateActiveCandidates(combined, at: nowDate.timeIntervalSince1970)
+                let snapshot: TaskBoardCachedSnapshot
+                if let prebuilt = prebuiltPresentationSnapshot {
+                    prebuiltPresentationSnapshot = nil
+                    snapshot = prebuilt.snapshot
+                    if !prebuilt.highPriorityIDs.isEmpty {
+                        var merged = Set(lastPresentedHighPriorityIDs)
+                        for id in prebuilt.highPriorityIDs { merged.insert(id) }
+                        lastPresentedHighPriorityIDs = Array(merged).sorted()
+                    }
+                } else {
+                    let dualPlan = buildDualSectionPlan(nowDate: nowDate)
+                    let state = taskTriageStore.loadState()
+                    let pinned = Set(state.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+                    let rules = taskRulesStore.loadRules()
+                    let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
+                        from: lastPresentedWorkspaceSignal,
+                        targetTaskID: nil,
+                        targetTaskTitle: "焦点任务"
+                    )?.ruleConditionDescription
+                    snapshot = TaskBoardCachedSnapshot(
+                        formalTodos: dualPlan.formalTodos,
+                        recommendedCandidates: dualPlan.recommendedCandidates,
+                        defaultVisibleRecommendedCount: dualPlan.defaultVisibleRecommendedCount,
+                        pinnedIDs: pinned,
+                        savedRules: rules,
+                        suggestedRuleCondition: suggestedCondition,
+                        rhythmTip: nil
+                    )
+                }
 
-                let state = taskTriageStore.loadState()
-                let pinned = Set(state.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
-                let rules = taskRulesStore.loadRules()
-                let suggestedCondition = DeterministicTaskRuleMatcher.suggestRule(
-                    from: lastPresentedWorkspaceSignal,
-                    targetTaskID: nil,
-                    targetTaskTitle: "焦点任务"
-                )?.ruleConditionDescription
+                let combined = snapshot.formalTodos + snapshot.recommendedCandidates
+                stateMachine.updateActiveCandidates(combined, at: nowDate.timeIntervalSince1970)
 
                 if case let .morningPlanner(tip) = mode {
                     logger.logFeature(
                         .exposed(
                             feature: .morningRhythmTip,
                             trigger: "morning_priority_planner",
-                            context: "formal=\(dualPlan.formalTodos.count);recommended=\(dualPlan.recommendedCandidates.count);has_tip=\(tip != nil)"
+                            context: "formal=\(snapshot.formalTodos.count);recommended=\(snapshot.recommendedCandidates.count);has_tip=\(tip != nil)"
                         ),
                         taskTag: fallbackTaskTagProvider()
                     )
@@ -1082,12 +1448,12 @@ final class CycleIntentionCoordinator {
 
                 overlayController.show(
                     mode: mode,
-                    formalTodos: dualPlan.formalTodos,
-                    recommendedCandidates: dualPlan.recommendedCandidates,
-                    defaultVisibleRecommendedCount: dualPlan.defaultVisibleRecommendedCount,
-                    pinnedIDs: pinned,
-                    suggestedRuleCondition: suggestedCondition,
-                    savedRules: rules
+                    formalTodos: snapshot.formalTodos,
+                    recommendedCandidates: snapshot.recommendedCandidates,
+                    defaultVisibleRecommendedCount: snapshot.defaultVisibleRecommendedCount,
+                    pinnedIDs: snapshot.pinnedIDs,
+                    suggestedRuleCondition: snapshot.suggestedRuleCondition,
+                    savedRules: snapshot.savedRules
                 )
 
             case .dismissOverlay:

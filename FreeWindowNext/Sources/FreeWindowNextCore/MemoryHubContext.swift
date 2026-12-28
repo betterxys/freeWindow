@@ -195,13 +195,29 @@ public enum MemoryHubFreshness {
     public static let defaultMaxAgeDays: Double = 14.0
     public static let defaultOverdueGraceDays: Double = 7.0
 
+    private static let monthDayRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$"#
+    )
+    private static let isoFormatterLock = NSLock()
+    private static let sharedISOFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let sharedISOStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     public static func dayKey(for date: Date, timeZone: TimeZone = .current) -> String {
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = timeZone
-        df.dateFormat = "yyyy-MM-dd"
-        return df.string(from: date)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
     public static func shortMonthDay(for isoDay: String?) -> String? {
@@ -213,28 +229,127 @@ public enum MemoryHubFreshness {
         return String(iso[start..<end])
     }
 
+    /// Fast zero-formatter ASCII parser for `YYYY-MM-DD` and standard ISO-8601 `YYYY-MM-DD[T ]HH:MM:SS(.sss)?(Z|±HH:MM)`.
+    private static func parseFastASCIIFullDate(_ trimmed: String, timeZone: TimeZone) -> Date? {
+        let bytes = Array(trimmed.utf8)
+        let n = bytes.count
+        guard n >= 10 else { return nil }
+        guard bytes[4] == 45, bytes[7] == 45 else { return nil } // '-'
+
+        @inline(__always)
+        func parseDigits(_ start: Int, _ len: Int) -> Int? {
+            guard start + len <= n else { return nil }
+            var val = 0
+            for i in start..<(start + len) {
+                let b = bytes[i]
+                guard b >= 48 && b <= 57 else { return nil }
+                val = val * 10 + Int(b - 48)
+            }
+            return val
+        }
+
+        guard let year = parseDigits(0, 4), year >= 2000 && year <= 2099,
+              let month = parseDigits(5, 2), (1...12).contains(month),
+              let day = parseDigits(8, 2), (1...31).contains(day) else {
+            return nil
+        }
+
+        func makeCalendarDate(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, tz: TimeZone) -> Date? {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = tz
+            var comps = DateComponents()
+            comps.calendar = cal
+            comps.timeZone = tz
+            comps.year = year
+            comps.month = month
+            comps.day = day
+            comps.hour = hour
+            comps.minute = minute
+            comps.second = second
+            guard let date = cal.date(from: comps) else { return nil }
+            guard cal.component(.month, from: date) == month,
+                  cal.component(.day, from: date) == day else {
+                return nil
+            }
+            return date
+        }
+
+        // Pure YYYY-MM-DD
+        if n == 10 {
+            return makeCalendarDate(year: year, month: month, day: day, hour: 0, minute: 0, second: 0, tz: timeZone)
+        }
+
+        let sep = bytes[10]
+        guard sep == 84 || sep == 116 || sep == 32 else { // 'T', 't', ' '
+            return nil
+        }
+
+        // Full ISO datetime: YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM|±HHMM)
+        if n >= 19, bytes[13] == 58, bytes[16] == 58,
+           let hour = parseDigits(11, 2), (0...23).contains(hour),
+           let minute = parseDigits(14, 2), (0...59).contains(minute),
+           let second = parseDigits(17, 2), (0...60).contains(second) {
+            var idx = 19
+            var fracSeconds: Double = 0.0
+            if idx < n, bytes[idx] == 46 { // '.'
+                idx += 1
+                var scale = 0.1
+                while idx < n, bytes[idx] >= 48 && bytes[idx] <= 57 {
+                    fracSeconds += Double(bytes[idx] - 48) * scale
+                    scale *= 0.1
+                    idx += 1
+                }
+            }
+            if idx < n {
+                let tzChar = bytes[idx]
+                if tzChar == 90 || tzChar == 122 { // 'Z' or 'z'
+                    if idx + 1 == n,
+                       let base = makeCalendarDate(year: year, month: month, day: day, hour: hour, minute: minute, second: min(59, second), tz: TimeZone(secondsFromGMT: 0)!) {
+                        return base.addingTimeInterval(fracSeconds)
+                    }
+                } else if tzChar == 43 || tzChar == 45 { // '+' or '-'
+                    let sign = (tzChar == 43) ? 1 : -1
+                    let rem = n - (idx + 1)
+                    var tzH: Int?
+                    var tzM: Int?
+                    if rem == 5, bytes[idx + 3] == 58 { // ±HH:MM
+                        tzH = parseDigits(idx + 1, 2)
+                        tzM = parseDigits(idx + 4, 2)
+                    } else if rem == 4 { // ±HHMM
+                        tzH = parseDigits(idx + 1, 2)
+                        tzM = parseDigits(idx + 3, 2)
+                    }
+                    if let h = tzH, let m = tzM, (0...23).contains(h), (0...59).contains(m),
+                       let tz = TimeZone(secondsFromGMT: sign * (h * 3600 + m * 60)),
+                       let base = makeCalendarDate(year: year, month: month, day: day, hour: hour, minute: minute, second: min(59, second), tz: tz) {
+                        return base.addingTimeInterval(fracSeconds)
+                    }
+                }
+            } else {
+                // Local datetime without timezone suffix -> fall back to date prefix matching original behavior
+                return makeCalendarDate(year: year, month: month, day: day, hour: 0, minute: 0, second: 0, tz: timeZone)
+            }
+        }
+
+        // Fallback for `YYYY-MM-DD <anything>` matching original regex prefix behavior
+        return makeCalendarDate(year: year, month: month, day: day, hour: 0, minute: 0, second: 0, tz: timeZone)
+    }
+
     /// Parses full ISO-8601 datetime or `YYYY-MM-DD` only. Explicitly rejects `"未定"`, pure `"HH:MM"`, or `"下周"`.
     public static func parseFullDate(_ raw: String?, timeZone: TimeZone = .current) -> Date? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: trimmed) { return d }
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: trimmed) { return d }
-
-        guard let range = trimmed.range(of: #"^(20\d{2})-(\d{2})-(\d{2})(?:$|[T\s])"#, options: .regularExpression) else {
-            return nil
+        if let fast = parseFastASCIIFullDate(trimmed, timeZone: timeZone) {
+            return fast
         }
-        let prefix = String(trimmed[range].prefix(10))
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = timeZone
-        df.dateFormat = "yyyy-MM-dd"
-        df.isLenient = false
-        return df.date(from: prefix)
+        if trimmed.contains("T") {
+            isoFormatterLock.lock()
+            defer { isoFormatterLock.unlock() }
+            if let d = sharedISOFractional.date(from: trimmed) { return d }
+            if let d = sharedISOStandard.date(from: trimmed) { return d }
+        }
+        return nil
     }
 
     /// Parses `MM-DD` or `MM-DD HH:MM` (e.g. `"11-30"`, `"11-25 12:02"`) anchored to `anchorDate`'s year
@@ -250,12 +365,10 @@ public enum MemoryHubFreshness {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        // Reject pure HH:MM timestamps (colon without month-day dash)
-        guard trimmed.range(of: #"^\d{1,2}:\d{2}(:\d{2})?$"#, options: .regularExpression) == nil else {
+        guard trimmed.contains("-") else {
             return nil
         }
-        let pattern = #"^(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = monthDayRegex,
               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
               let mr = Range(match.range(at: 1), in: trimmed),
               let dr = Range(match.range(at: 2), in: trimmed),
@@ -765,6 +878,20 @@ public final class MemoryHubContextLoader {
     private let rulesFileURLs: [URL]?
     private let timeZone: TimeZone
 
+    private struct ActiveTasksCacheKey: Equatable {
+        let dayKey: String
+        let limit: Int
+        let maxAgeDays: Double
+        let includeDerived: Bool
+        let tasksSignature: String
+        let derivedSignature: String
+        let rulesSignature: String
+    }
+
+    private let cacheLock = NSLock()
+    private var cachedKey: ActiveTasksCacheKey?
+    private var cachedTasks: [MemoryHubTaskCandidate] = []
+
     public init(
         tasksFileURL: URL = defaultTasksFileURL,
         derivedDirectoryURL: URL? = nil,
@@ -775,6 +902,68 @@ public final class MemoryHubContextLoader {
         self.derivedDirectoryURL = derivedDirectoryURL
         self.rulesFileURLs = rulesFileURLs
         self.timeZone = timeZone
+    }
+
+    public func invalidateCache() {
+        cacheLock.lock()
+        cachedKey = nil
+        cachedTasks = []
+        cacheLock.unlock()
+    }
+
+    /// Returns the most recently loaded active tasks from memory without touching disk.
+    public func cachedActiveTasksSnapshot() -> [MemoryHubTaskCandidate]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedKey != nil ? cachedTasks : nil
+    }
+
+    private static func fileSignature(for url: URL) -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return "missing"
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(Int64(mtime * 1000)):\(size)"
+    }
+
+    private func buildCacheKey(
+        dayKey: String,
+        effectiveRefDate: Date,
+        limit: Int,
+        maxAgeDays: Double,
+        includeDerived: Bool
+    ) -> ActiveTasksCacheKey {
+        let tasksSig = Self.fileSignature(for: tasksFileURL)
+        let rulesSig = discoveredRulesURLs().map { Self.fileSignature(for: $0) }.joined(separator: "|")
+        let derivedSig: String
+        if includeDerived {
+            let dir = resolvedDerivedDirectoryURL()
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = timeZone
+            var parts: [String] = [Self.fileSignature(for: dir)]
+            for offset in 0..<7 {
+                guard let d = cal.date(byAdding: .day, value: -offset, to: effectiveRefDate) else { continue }
+                let dk = MemoryHubFreshness.dayKey(for: d, timeZone: timeZone)
+                let f = dir.appendingPathComponent("\(dk).json")
+                let sig = Self.fileSignature(for: f)
+                if sig != "missing" {
+                    parts.append("\(dk)=\(sig)")
+                }
+            }
+            derivedSig = parts.joined(separator: "|")
+        } else {
+            derivedSig = "off"
+        }
+        return ActiveTasksCacheKey(
+            dayKey: dayKey,
+            limit: limit,
+            maxAgeDays: maxAgeDays,
+            includeDerived: includeDerived,
+            tasksSignature: tasksSig,
+            derivedSignature: derivedSig,
+            rulesSignature: rulesSig
+        )
     }
 
     private func resolvedDerivedDirectoryURL() -> URL {
@@ -805,6 +994,21 @@ public final class MemoryHubContextLoader {
             effectiveRefDate = Date()
         }
         let dayKey = referenceDay ?? MemoryHubFreshness.dayKey(for: effectiveRefDate, timeZone: timeZone)
+        let cacheKey = buildCacheKey(
+            dayKey: dayKey,
+            effectiveRefDate: effectiveRefDate,
+            limit: limit,
+            maxAgeDays: maxAgeDays,
+            includeDerived: includeDerived
+        )
+        cacheLock.lock()
+        if cachedKey == cacheKey {
+            let hit = cachedTasks
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
         let focusRules = loadFocusRules(referenceDay: dayKey)
 
         var freshTasksByID: [String: MemoryHubTaskCandidate] = [:]
@@ -982,7 +1186,12 @@ public final class MemoryHubContextLoader {
             return lhs.id < rhs.id
         }
 
-        return Array(merged.prefix(limit))
+        let result = Array(merged.prefix(limit))
+        cacheLock.lock()
+        cachedKey = cacheKey
+        cachedTasks = result
+        cacheLock.unlock()
+        return result
     }
 
     public static func sanitizeShortText(_ raw: String, maxLength: Int) -> String {

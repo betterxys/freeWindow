@@ -503,17 +503,22 @@ public enum CandidatePriorityRanker {
         return nil
     }
 
+    private static let regexCacheLock = NSLock()
+    private static var compiledRegexCache: [String: NSRegularExpression] = [:]
+    private static let ticketIssueRegexes: [NSRegularExpression] = [
+        #"(?<![a-zA-Z0-9])#\d{2,}"#,
+        #"\b[A-Z]{2,8}-\d{2,}\b"#,
+        #"(?i)\b(?:pr|issue|bug|tapd|case)\s*#?\d{2,}\b"#,
+        #"需求\s*\d{2,}"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+
     private static func parseExplicitDay(_ raw: String, calendar: Calendar, timeZone: TimeZone) -> Date? {
         let prefix10 = String(raw.prefix(10))
         let parts = prefix10.split(separator: "-")
         if parts.count == 3, let y = Int(parts[0]), let m = Int(parts[1]), let d = Int(parts[2]) {
             return makeDay(year: y, month: m, day: d, calendar: calendar, timeZone: timeZone)
         }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: raw) { return d }
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: raw)
+        return MemoryHubFreshness.parseFullDate(raw, timeZone: timeZone)
     }
 
     private static func makeDay(year: Int, month: Int, day: Int, calendar: Calendar, timeZone: TimeZone) -> Date? {
@@ -551,12 +556,44 @@ public enum CandidatePriorityRanker {
 
     // MARK: - Text Helpers
 
+    @inline(__always)
+    private static func isLowerASCIIAlphaNum(_ byte: UInt8) -> Bool {
+        (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+    }
+
     private static func containsKeyword(_ lowerText: String, keyword: String) -> Bool {
-        if keyword.allSatisfy({ $0.isASCII }) {
-            // Avoid substring false positives for short ASCII keywords like "ok", "eod", "ddl"
-            let escaped = NSRegularExpression.escapedPattern(for: keyword)
-            let pattern = "(?<![a-z0-9])\(escaped)(?![a-z0-9])"
-            return lowerText.range(of: pattern, options: .regularExpression) != nil
+        guard !keyword.isEmpty else { return false }
+        if keyword.utf8.allSatisfy({ $0 < 128 }) {
+            // Fast zero-regex equivalent of `(?<![a-z0-9])<keyword>(?![a-z0-9])`
+            let haystack = Array(lowerText.utf8)
+            let needle = Array(keyword.utf8)
+            let nLen = needle.count
+            let hLen = haystack.count
+            guard hLen >= nLen else { return false }
+            let limit = hLen - nLen
+            var i = 0
+            while i <= limit {
+                if haystack[i] == needle[0] {
+                    var matched = true
+                    var j = 1
+                    while j < nLen {
+                        if haystack[i + j] != needle[j] {
+                            matched = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if matched {
+                        let leftOK = (i == 0) || !isLowerASCIIAlphaNum(haystack[i - 1])
+                        let rightOK = (i + nLen == hLen) || !isLowerASCIIAlphaNum(haystack[i + nLen])
+                        if leftOK && rightOK {
+                            return true
+                        }
+                    }
+                }
+                i += 1
+            }
+            return false
         }
         return lowerText.contains(keyword)
     }
@@ -566,13 +603,9 @@ public enum CandidatePriorityRanker {
     }
 
     private static func containsTicketOrIssueReference(_ text: String) -> Bool {
-        let patterns = [
-            #"(?<![a-zA-Z0-9])#\d{2,}"#,
-            #"\b[A-Z]{2,8}-\d{2,}\b"#,
-            #"(?i)\b(?:pr|issue|bug|tapd|case)\s*#?\d{2,}\b"#,
-            #"需求\s*\d{2,}"#,
-        ]
-        return patterns.contains { text.range(of: $0, options: .regularExpression) != nil }
+        let nsText = text as NSString
+        let range = NSRange(location: 0, length: nsText.length)
+        return ticketIssueRegexes.contains { $0.firstMatch(in: text, options: [], range: range) != nil }
     }
 
     private static func stripPunctuationAndWhitespace(_ text: String) -> String {
@@ -584,8 +617,25 @@ public enum CandidatePriorityRanker {
         return String(String.UnicodeScalarView(scalars))
     }
 
+    private static func cachedRegex(for pattern: String) -> NSRegularExpression? {
+        regexCacheLock.lock()
+        if let existing = compiledRegexCache[pattern] {
+            regexCacheLock.unlock()
+            return existing
+        }
+        regexCacheLock.unlock()
+
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return nil
+        }
+        regexCacheLock.lock()
+        compiledRegexCache[pattern] = compiled
+        regexCacheLock.unlock()
+        return compiled
+    }
+
     private static func firstRegexMatch(in text: String, pattern: String) -> [String]? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        guard let regex = cachedRegex(for: pattern) else { return nil }
         let nsText = text as NSString
         let range = NSRange(location: 0, length: nsText.length)
         guard let match = regex.firstMatch(in: text, options: [], range: range) else { return nil }

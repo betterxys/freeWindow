@@ -368,6 +368,7 @@ private struct CycleIntentionOverlayView: View {
     let onConfirmSelection: () -> Void
     let onKeepCurrentTask: () -> Void
     let onSkip: () -> Void
+    let onClose: () -> Void
     let onTriageAction: (IntentionCandidate, TaskTriageActionKind) -> Void
     let onTogglePin: (IntentionCandidate) -> Void
     let onMoveCandidate: (IntentionCandidate, Int) -> Void
@@ -377,6 +378,7 @@ private struct CycleIntentionOverlayView: View {
     let onUndo: () -> Void
     let onDeleteRule: (DeterministicTaskRule) -> Void
     let onUserInteraction: () -> Void
+    let onWindowDragEnded: () -> Void
     let onLayoutChange: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -388,6 +390,7 @@ private struct CycleIntentionOverlayView: View {
     @State private var draggedCandidateID: String? = nil
     @State private var hoveredCircleID: String? = nil
     @State private var hoveredActionKey: String? = nil
+    @State private var isHoveringCloseButton: Bool = false
 
     private var palette: DirectionBPalette {
         DirectionBPalette(
@@ -433,7 +436,16 @@ private struct CycleIntentionOverlayView: View {
                 .frame(height: metrics.footerHeight)
         }
         .frame(width: metrics.panelWidth, height: metrics.panelHeight, alignment: .topLeading)
-        .background(palette.warmSurfaceTint)
+        .background(
+            ZStack {
+                palette.warmSurfaceTint
+                OverlayWindowDragHandleView(
+                    tooltip: nil,
+                    onDragStarted: onUserInteraction,
+                    onDragEnded: onWindowDragEnded
+                )
+            }
+        )
         .clipShape(RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .circular))
         .overlay(
             RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .circular)
@@ -451,35 +463,77 @@ private struct CycleIntentionOverlayView: View {
         }
     }
 
-    // MARK: - Spacious Minimal Header (Direction B)
+    // MARK: - Spacious Minimal Header (Direction B + Native Drag Handle + Quiet Close)
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(model.isMorningPlanner ? "今日顺序" : "开局确认")
-                    .font(.system(size: OverlayDirectionBLayout.titleFontSize, weight: .semibold))
-                    .foregroundColor(palette.primaryText)
+        let subtitleTooltip: String? = {
+            guard let subtitle = model.subtitleText else { return nil }
+            return model.isMorningPlanner
+                ? subtitle
+                : model.triggerReasons.map(\.detailText).joined(separator: "；")
+        }()
 
-                Spacer(minLength: 8)
+        return HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(model.isMorningPlanner ? "今日顺序" : "开局确认")
+                        .font(.system(size: OverlayDirectionBLayout.titleFontSize, weight: .semibold))
+                        .foregroundColor(palette.primaryText)
 
-                Text(model.formalTodos.isEmpty ? "今日已清空" : "今日 \(model.formalTodos.count) 项")
-                    .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
-                    .foregroundColor(palette.tertiaryText)
+                    Spacer(minLength: 8)
+
+                    Text(model.formalTodos.isEmpty ? "今日已清空" : "今日 \(model.formalTodos.count) 项")
+                        .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                        .foregroundColor(palette.tertiaryText)
+                }
+
+                if let subtitle = model.subtitleText {
+                    Text(subtitle)
+                        .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                        .foregroundColor(palette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .overlay(
+                OverlayWindowDragHandleView(
+                    tooltip: subtitleTooltip,
+                    onDragStarted: onUserInteraction,
+                    onDragEnded: onWindowDragEnded
+                )
+            )
 
-            if let subtitle = model.subtitleText {
-                let tooltip = model.isMorningPlanner
-                    ? subtitle
-                    : model.triggerReasons.map(\.detailText).joined(separator: "；")
-                Text(subtitle)
-                    .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
-                    .foregroundColor(palette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(tooltip)
+            Button {
+                onUserInteraction()
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(isHoveringCloseButton ? palette.primaryText : palette.tertiaryText)
+                    .frame(
+                        width: OverlayDirectionBLayout.hoverButtonSize,
+                        height: OverlayDirectionBLayout.hoverButtonSize
+                    )
+                    .background(
+                        RoundedRectangle(
+                            cornerRadius: OverlayDirectionBLayout.iconButtonCornerRadius,
+                            style: .continuous
+                        )
+                        .fill(isHoveringCloseButton ? palette.iconButtonHoverFill : Color.clear)
+                    )
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHoveringCloseButton = hovering
+            }
+            .offset(y: -2)
+            .help("关闭 (Esc)")
+            .accessibilityLabel("关闭任务看板")
         }
-        .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+        .padding(.leading, OverlayDirectionBLayout.panelHorizontalPadding)
+        .padding(.trailing, OverlayDirectionBLayout.panelHorizontalPadding - 4)
         .padding(.top, 18)
         .padding(.bottom, 10)
     }
@@ -1333,6 +1387,57 @@ private extension View {
     }
 }
 
+// MARK: - Native AppKit Window Drag Handle (reliable inside borderless NSPanel + NSHostingView)
+
+private final class OverlayDragHandleNSView: NSView {
+    var onDragStarted: (() -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard event.type == .leftMouseDown,
+              event.buttonNumber == 0,
+              !event.modifierFlags.contains(.control) else {
+            super.mouseDown(with: event)
+            return
+        }
+        let startOrigin = window?.frame.origin ?? .zero
+        onDragStarted?()
+        window?.performDrag(with: event)
+        let endOrigin = window?.frame.origin ?? .zero
+        if hypot(endOrigin.x - startOrigin.x, endOrigin.y - startOrigin.y) >= 1.0 {
+            onDragEnded?()
+        }
+    }
+}
+
+private struct OverlayWindowDragHandleView: NSViewRepresentable {
+    let tooltip: String?
+    let onDragStarted: () -> Void
+    let onDragEnded: () -> Void
+
+    func makeNSView(context: Context) -> OverlayDragHandleNSView {
+        let view = OverlayDragHandleNSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.toolTip = tooltip
+        view.onDragStarted = onDragStarted
+        view.onDragEnded = onDragEnded
+        return view
+    }
+
+    func updateNSView(_ nsView: OverlayDragHandleNSView, context: Context) {
+        if nsView.toolTip != tooltip {
+            nsView.toolTip = tooltip
+        }
+        nsView.onDragStarted = onDragStarted
+        nsView.onDragEnded = onDragEnded
+    }
+}
+
 // MARK: - Borderless Keyable Floating Panel
 
 private final class KeyableIntentionPanel: NSPanel {
@@ -1348,6 +1453,8 @@ final class CycleIntentionOverlayController {
     private var hostingView: NSHostingView<CycleIntentionOverlayView>?
     private let model = CycleIntentionOverlayModel()
     private var keyMonitor: Any?
+    private var moveObserver: NSObjectProtocol?
+    private var moveClampWorkItem: DispatchWorkItem?
     private var undoCountdownTimer: Timer?
     private var undoRemainingTime: TimeInterval = 0
     private var lastUndoTickDate: Date?
@@ -1355,12 +1462,16 @@ final class CycleIntentionOverlayController {
     private var visibilityAnimationToken: UInt64 = 0
     private var isDismissing: Bool = false
     private(set) var lastExternalDismissAt: TimeInterval?
+    private var customUserOrigin: CGPoint?
+    private var isProgrammaticFrameUpdate: Bool = false
+    private var deferredAsyncSnapshot: TaskBoardCachedSnapshot?
 
     var onSelectionConfirmed: (([String], [String], Bool) -> Void)?
     var onPromoteAndStart: ((IntentionCandidate, Bool) -> Void)?
     var onKeepCurrentTask: ((IntentionCandidate) -> Void)?
     var onRejectionSubmitted: ((String?, Bool) -> Void)?
     var onSkipped: (() -> Void)?
+    var onCloseRequested: (() -> Void)?
     var onUserInteraction: (() -> Void)?
     var onTriageAction: ((IntentionCandidate, TaskTriageActionKind) -> Void)?
     var onTogglePin: ((IntentionCandidate) -> Void)?
@@ -1369,6 +1480,15 @@ final class CycleIntentionOverlayController {
     var onSaveEditTask: ((IntentionCandidate, String, String, Bool) -> Void)?
     var onUndoRequested: (() -> Void)?
     var onDeleteRuleRequested: ((DeterministicTaskRule) -> Void)?
+
+    deinit {
+        removeKeyMonitor()
+        undoCountdownTimer?.invalidate()
+        moveClampWorkItem?.cancel()
+        if let moveObserver {
+            NotificationCenter.default.removeObserver(moveObserver)
+        }
+    }
 
     var isVisible: Bool {
         (panel?.isVisible ?? false) && !isDismissing
@@ -1412,6 +1532,7 @@ final class CycleIntentionOverlayController {
             previouslyActiveApp = front
         }
 
+        deferredAsyncSnapshot = nil
         clearUndoBanner(shouldResize: false)
         model.reset(
             mode: mode,
@@ -1425,15 +1546,15 @@ final class CycleIntentionOverlayController {
 
         let targetScreen = preferredDisplayScreen()
         let metrics = model.recomputeLayoutMetrics(maxAvailableScreenHeight: targetScreen.visibleFrame.height)
-        let rootView = makeRootView()
 
-        let wasVisible = panel?.isVisible ?? false
-        if let existing = panel, let hosting = hostingView {
-            hosting.rootView = rootView
+        let wasVisible = isVisible
+        if let existing = panel, hostingView != nil {
+            // Reuse existing NSPanel + NSHostingView without rebuilding SwiftUI root view tree.
             presentPanel(existing, on: targetScreen, animateEntrance: !wasVisible)
             return
         }
 
+        let rootView = makeRootView()
         let container = NSView(frame: NSRect(x: 0, y: 0, width: metrics.panelWidth, height: metrics.panelHeight))
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.clear.cgColor
@@ -1489,6 +1610,21 @@ final class CycleIntentionOverlayController {
         p.animationBehavior = .none
         p.contentView = container
 
+        moveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: p,
+            queue: .main
+        ) { [weak self, weak p] _ in
+            guard let self, let p, !self.isProgrammaticFrameUpdate else { return }
+            self.customUserOrigin = p.frame.origin
+            self.moveClampWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.clampAndRememberDraggedPosition()
+            }
+            self.moveClampWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+
         self.panel = p
         self.effectView = visualEffect
         self.hostingView = hosting
@@ -1503,6 +1639,7 @@ final class CycleIntentionOverlayController {
         savedRules: [DeterministicTaskRule]? = nil,
         preferredFocusID: String? = nil
     ) {
+        deferredAsyncSnapshot = nil
         model.refreshDualSections(
             formalTodos: formalTodos,
             recommendedCandidates: recommendedCandidates,
@@ -1511,6 +1648,137 @@ final class CycleIntentionOverlayController {
             preferredFocusID: preferredFocusID
         )
         resizeAndPositionPanel(on: preferredDisplayScreen(), animated: true)
+    }
+
+    /// Builds a snapshot of the currently rendered Task Board state for flicker-free async diffing.
+    func currentVisibleSnapshot() -> TaskBoardCachedSnapshot {
+        TaskBoardCachedSnapshot(
+            formalTodos: model.formalTodos,
+            recommendedCandidates: model.recommendedCandidates,
+            defaultVisibleRecommendedCount: model.defaultVisibleRecommendedCount,
+            pinnedIDs: model.pinnedIDs,
+            savedRules: model.savedRules,
+            suggestedRuleCondition: model.suggestedRuleCondition,
+            rhythmTip: model.rhythmTip
+        )
+    }
+
+    /// Smoothly applies a background-refreshed snapshot in place without flickering or losing
+    /// active keyboard focus, inline editing, or bottom add-task input.
+    @discardableResult
+    func applyAsyncRefresh(
+        snapshot: TaskBoardCachedSnapshot,
+        requestGeneration: UInt64,
+        latestGeneration: UInt64
+    ) -> TaskBoardAsyncRefreshAction {
+        let action = TaskBoardAsyncRefreshPolicy.decide(
+            requestGeneration: requestGeneration,
+            latestGeneration: latestGeneration,
+            currentSnapshot: currentVisibleSnapshot(),
+            incomingSnapshot: snapshot,
+            isEditingAnyRow: model.editingCandidateID != nil
+        )
+        switch action {
+        case .skipStaleGeneration, .skipIdentical:
+            return action
+        case .deferUntilEditFinishes:
+            deferredAsyncSnapshot = snapshot
+            return action
+        case .applyInPlace:
+            deferredAsyncSnapshot = nil
+            applySnapshotInPlace(snapshot)
+            return action
+        }
+    }
+
+    private func applySnapshotInPlace(_ snapshot: TaskBoardCachedSnapshot) {
+        let prevMetrics = model.layoutMetrics
+        if case .morningPlanner = model.mode, model.rhythmTip != snapshot.rhythmTip {
+            model.mode = .morningPlanner(rhythmTip: snapshot.rhythmTip)
+        }
+        if model.suggestedRuleCondition != snapshot.suggestedRuleCondition {
+            let hadSuggestion = model.suggestedRuleCondition != nil
+            model.suggestedRuleCondition = snapshot.suggestedRuleCondition
+            if !hadSuggestion && snapshot.suggestedRuleCondition != nil {
+                model.rememberWorkspaceRule = true
+            }
+        }
+        model.defaultVisibleRecommendedCount = snapshot.defaultVisibleRecommendedCount
+        model.refreshDualSections(
+            formalTodos: snapshot.formalTodos,
+            recommendedCandidates: snapshot.recommendedCandidates,
+            pinnedIDs: snapshot.pinnedIDs,
+            savedRules: snapshot.savedRules,
+            preferredFocusID: nil
+        )
+        let targetScreen = preferredDisplayScreen()
+        let nextMetrics = model.recomputeLayoutMetrics(maxAvailableScreenHeight: targetScreen.visibleFrame.height)
+        if abs(nextMetrics.panelHeight - prevMetrics.panelHeight) > 0.5
+            || abs(nextMetrics.panelWidth - prevMetrics.panelWidth) > 0.5 {
+            resizeAndPositionPanel(on: targetScreen, animated: true)
+        }
+    }
+
+    private func flushDeferredAsyncRefreshIfReady() {
+        guard model.editingCandidateID == nil, let pending = deferredAsyncSnapshot else { return }
+        deferredAsyncSnapshot = nil
+        if !pending.hasEquivalentVisibleContent(to: currentVisibleSnapshot()) {
+            applySnapshotInPlace(pending)
+        }
+    }
+
+    /// Re-clamps any remembered user-dragged position (and visible panel) inside connected displays
+    /// when external monitors are plugged or unplugged.
+    func reconcileScreenBounds() {
+        let (vfs, primary) = currentScreenVisibleFrames()
+        guard let primary else { return }
+        if let saved = customUserOrigin {
+            let width = panel?.frame.width ?? model.layoutMetrics.panelWidth
+            let height = panel?.frame.height ?? model.layoutMetrics.panelHeight
+            let clamped = OverlayDirectionBLayout.clampedFrame(
+                origin: saved,
+                panelWidth: width,
+                panelHeight: height,
+                visibleFrames: vfs,
+                primaryFrame: primary
+            )
+            customUserOrigin = clamped.origin
+            if let panel, panel.isVisible {
+                isProgrammaticFrameUpdate = true
+                panel.setFrameOrigin(clamped.origin)
+                isProgrammaticFrameUpdate = false
+            }
+        }
+    }
+
+    private func clampAndRememberDraggedPosition() {
+        moveClampWorkItem?.cancel()
+        moveClampWorkItem = nil
+        guard let panel else { return }
+        let (vfs, primary) = currentScreenVisibleFrames()
+        guard let primary else {
+            customUserOrigin = panel.frame.origin
+            return
+        }
+        let clamped = OverlayDirectionBLayout.clampedFrame(
+            origin: panel.frame.origin,
+            panelWidth: panel.frame.width,
+            panelHeight: panel.frame.height,
+            visibleFrames: vfs,
+            primaryFrame: primary
+        )
+        customUserOrigin = clamped.origin
+        if abs(clamped.origin.x - panel.frame.origin.x) > 0.5 || abs(clamped.origin.y - panel.frame.origin.y) > 0.5 {
+            isProgrammaticFrameUpdate = true
+            panel.setFrameOrigin(clamped.origin)
+            isProgrammaticFrameUpdate = false
+        }
+    }
+
+    private func currentScreenVisibleFrames() -> (frames: [CGRect], primary: CGRect?) {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return ([], nil) }
+        return (screens.map(\.visibleFrame), primary.visibleFrame)
     }
 
     func showUndoBanner(_ entry: TaskTriageUndoEntry) {
@@ -1614,7 +1882,8 @@ final class CycleIntentionOverlayController {
             onSelectCandidate: { [weak self] id in self?.handleSelectCandidate(id) },
             onConfirmSelection: { [weak self] in self?.handleConfirmSelection() },
             onKeepCurrentTask: { [weak self] in self?.handleKeepCurrentTask() },
-            onSkip: { [weak self] in self?.onSkipped?() },
+            onSkip: { [weak self] in self?.handleCloseAction() },
+            onClose: { [weak self] in self?.handleCloseAction() },
             onTriageAction: { [weak self] cand, action in
                 self?.onUserInteraction?()
                 self?.onTriageAction?(cand, action)
@@ -1637,6 +1906,7 @@ final class CycleIntentionOverlayController {
                 guard let self else { return }
                 self.onUserInteraction?()
                 self.onSaveEditTask?(cand, newTitle, newNextStep, self.model.rememberWorkspaceRule)
+                self.flushDeferredAsyncRefreshIfReady()
             },
             onUndo: { [weak self] in
                 self?.onUserInteraction?()
@@ -1649,21 +1919,36 @@ final class CycleIntentionOverlayController {
             onUserInteraction: { [weak self] in
                 self?.onUserInteraction?()
             },
+            onWindowDragEnded: { [weak self] in
+                self?.clampAndRememberDraggedPosition()
+            },
             onLayoutChange: { [weak self] in
                 guard let self else { return }
                 DispatchQueue.main.async {
                     self.resizeAndPositionPanel(on: self.preferredDisplayScreen(), animated: true)
+                    self.flushDeferredAsyncRefreshIfReady()
                 }
             }
         )
+    }
+
+    private func handleCloseAction() {
+        if !model.isMorningPlanner, model.currentActiveTaskInChangeMode != nil {
+            handleKeepCurrentTask()
+        } else if let onCloseRequested {
+            onCloseRequested()
+        } else {
+            onSkipped?()
+        }
     }
 
     // MARK: - Presentation & Deterministic Sizing
 
     private func presentPanel(_ panel: KeyableIntentionPanel, on screen: NSScreen, animateEntrance: Bool) {
         visibilityAnimationToken &+= 1
+        let token = visibilityAnimationToken
         isDismissing = false
-        let targetFrame = computeTargetFrame(on: screen)
+        let targetFrame = computeTargetFrame(on: screen, preservingTopAnchorForResize: false)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         // Install key monitor & make key immediately so keypresses work even during entrance motion
@@ -1674,6 +1959,7 @@ final class CycleIntentionOverlayController {
             let startFrame = reduceMotion
                 ? targetFrame
                 : targetFrame.offsetBy(dx: 0, dy: -6)
+            isProgrammaticFrameUpdate = true
             panel.setFrame(startFrame, display: true)
             panel.invalidateShadow()
             panel.orderFrontRegardless()
@@ -1687,12 +1973,19 @@ final class CycleIntentionOverlayController {
                 if !reduceMotion {
                     panel.animator().setFrame(targetFrame, display: true)
                 }
-            }, completionHandler: { [weak panel] in
-                panel?.invalidateShadow()
+            }, completionHandler: { [weak self, weak panel] in
+                DispatchQueue.main.async {
+                    if let self, self.visibilityAnimationToken == token {
+                        self.isProgrammaticFrameUpdate = false
+                    }
+                    panel?.invalidateShadow()
+                }
             })
         } else {
+            isProgrammaticFrameUpdate = true
             panel.alphaValue = 1.0
             panel.setFrame(targetFrame, display: true)
+            isProgrammaticFrameUpdate = false
             panel.invalidateShadow()
             panel.orderFrontRegardless()
             panel.makeKey()
@@ -1700,8 +1993,32 @@ final class CycleIntentionOverlayController {
         }
     }
 
-    private func computeTargetFrame(on screen: NSScreen) -> NSRect {
+    private func computeTargetFrame(on screen: NSScreen, preservingTopAnchorForResize: Bool) -> NSRect {
         let metrics = model.recomputeLayoutMetrics(maxAvailableScreenHeight: screen.visibleFrame.height)
+        if let savedOrigin = customUserOrigin {
+            let (vfs, primary) = currentScreenVisibleFrames()
+            let fallbackPrimary = primary ?? screen.visibleFrame
+            let clamped: CGRect
+            if preservingTopAnchorForResize, let existingFrame = panel?.frame {
+                clamped = OverlayDirectionBLayout.resizedFramePreservingTopAnchor(
+                    previousFrame: existingFrame,
+                    newWidth: metrics.panelWidth,
+                    newHeight: metrics.panelHeight,
+                    visibleFrames: vfs,
+                    primaryFrame: fallbackPrimary
+                )
+            } else {
+                clamped = OverlayDirectionBLayout.clampedFrame(
+                    origin: savedOrigin,
+                    panelWidth: metrics.panelWidth,
+                    panelHeight: metrics.panelHeight,
+                    visibleFrames: vfs,
+                    primaryFrame: fallbackPrimary
+                )
+            }
+            customUserOrigin = clamped.origin
+            return clamped
+        }
         return OverlayDirectionBLayout.centeredUpperFrame(
             panelWidth: metrics.panelWidth,
             panelHeight: metrics.panelHeight,
@@ -1711,18 +2028,24 @@ final class CycleIntentionOverlayController {
 
     private func resizeAndPositionPanel(on screen: NSScreen, animated: Bool) {
         guard let panel else { return }
-        let targetFrame = computeTargetFrame(on: screen)
+        let targetFrame = computeTargetFrame(on: screen, preservingTopAnchorForResize: true)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if animated && !reduceMotion && panel.isVisible {
+            isProgrammaticFrameUpdate = true
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.16
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 panel.animator().setFrame(targetFrame, display: true)
-            }, completionHandler: { [weak panel] in
-                panel?.invalidateShadow()
+            }, completionHandler: { [weak self, weak panel] in
+                DispatchQueue.main.async {
+                    self?.isProgrammaticFrameUpdate = false
+                    panel?.invalidateShadow()
+                }
             })
         } else {
+            isProgrammaticFrameUpdate = true
             panel.setFrame(targetFrame, display: true)
+            isProgrammaticFrameUpdate = false
             panel.invalidateShadow()
         }
     }
@@ -1876,6 +2199,7 @@ final class CycleIntentionOverlayController {
                 if self.model.editingCandidateID != nil {
                     self.model.editingCandidateID = nil
                     self.resizeAndPositionPanel(on: self.preferredDisplayScreen(), animated: true)
+                    self.flushDeferredAsyncRefreshIfReady()
                     return nil
                 }
                 if self.model.isAddingTask {
@@ -1891,11 +2215,7 @@ final class CycleIntentionOverlayController {
                     self.model.isRulesDrawerExpanded = false
                     return nil
                 }
-                if !self.model.isMorningPlanner, self.model.currentActiveTaskInChangeMode != nil {
-                    self.handleKeepCurrentTask()
-                } else {
-                    self.onSkipped?()
-                }
+                self.handleCloseAction()
                 return nil
 
             case 48: // Tab: toggle smoothly between task list and bottom "+ 添加今日事项" light input

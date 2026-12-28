@@ -307,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         windowCoord.onDisplayTopologyChanged = { [weak self] in
             self?.pet.reconcileScreenBounds()
+            self?.cycleIntention.reconcileOverlayScreenBounds()
         }
         windowCoord.onNaturalLanguageLayoutRequested = { [weak self] query in
             guard let self else { return }
@@ -389,8 +390,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cycleIntention.recentWorkspacesProvider = { [weak self] in
             self?.rankedPhaseWorkspaces(limit: 4) ?? []
         }
+        cycleIntention.cachedWorkspaceSignalProvider = { [weak self] in
+            guard let self else { return WorkspaceRuleSignal() }
+            if !self.lastObservedRuleSignal.isEmpty {
+                return self.lastObservedRuleSignal
+            }
+            if let ws = self.lastObservedWorkspace ?? self.rankedPhaseWorkspaces(limit: 1).first {
+                return WorkspaceRuleSignal(workspaceNames: [ws])
+            }
+            return WorkspaceRuleSignal()
+        }
         cycleIntention.activeWorkspaceSignalProvider = { [weak self] in
             self?.captureLiveWorkspaceRuleSignal() ?? WorkspaceRuleSignal()
+        }
+        cycleIntention.asyncWorkspaceSignalProvider = { [weak self] completion in
+            guard let self else {
+                completion(WorkspaceRuleSignal())
+                return
+            }
+            let fallback = self.lastObservedRuleSignal
+            let isTrusted = AccessibilityService.shared.isTrusted
+            let front = NSWorkspace.shared.frontmostApplication
+            let frontPID = front?.processIdentifier
+            let frontName = front?.localizedName
+            let frontBundle = front?.bundleIdentifier
+            let selfBundle = Bundle.main.bundleIdentifier ?? "com.freewindow.next"
+            let isOwnApp = (frontBundle ?? "").caseInsensitiveCompare(selfBundle) == .orderedSame
+            guard isTrusted, !isOwnApp, let pid = frontPID, let appName = frontName else {
+                completion(fallback)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let rawTitle = AccessibilityService.shared.focusedWindowTitle(for: pid)
+                let docPath = AccessibilityService.shared.focusedWindowDocumentPath(for: pid)
+                let live = WorkspaceRuleSignalExtractor.extract(
+                    appName: appName,
+                    windowTitle: rawTitle,
+                    documentPath: docPath
+                )
+                if !live.isEmpty {
+                    DispatchQueue.main.async {
+                        self?.lastObservedRuleSignal = live
+                        if let ws = live.workspaceNames.first {
+                            self?.lastObservedWorkspace = ws
+                        }
+                    }
+                    completion(live)
+                } else {
+                    completion(fallback)
+                }
+            }
         }
         cycleIntention.onToast = { [weak self] msg in
             self?.pet.showBubble(msg, duration: 4.5)
@@ -454,6 +503,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.refreshUI(meetingActive: self.lastLiveSignals.isMeetingActive, nowWall: Date().timeIntervalSince1970)
         }
         cycleIntention.beginNewCycle(trigger: "app_launch")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.cycleIntention.prewarmSnapshotInBackground()
+        }
     }
 
     private func toggleCycleIntentionEnabled() {
@@ -476,7 +528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func openCycleIntentionOverlayManually() {
         pet.hideHoverPopover(animated: false)
         let nowDate = Date()
-        let onAC = powerMonitor.refresh()
+        let onAC = powerMonitor.isOnACPower
         let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep
         let snap = PresenceSnapshot(
             idleSeconds: lastLiveSignals.idleSeconds,

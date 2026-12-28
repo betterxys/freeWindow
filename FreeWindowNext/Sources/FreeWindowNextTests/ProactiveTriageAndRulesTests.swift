@@ -1195,4 +1195,319 @@ func runProactiveTriageAndRulesTests() {
           && OverlayDirectionBLayout.textActionFontSize == 12
           && OverlayDirectionBLayout.textActionHorizontalPadding == 6
           && OverlayDirectionBLayout.textActionVerticalPadding == 3)
+
+    // --- 9. Task Board Instant Open Cache, Async Refresh Policy, Drag Clamp & Close Semantics ---
+    // 9a. MemoryHubContextLoader read-only mtime+size cache hit & automatic invalidation on file update
+    do {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("fw-mh-cache-test-\(UUID().uuidString)", isDirectory: true)
+        let stateDir = tempRoot.appendingPathComponent("state", isDirectory: true)
+        try fm.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let tasksURL = stateDir.appendingPathComponent("tasks.json")
+        let initialJSON = """
+        {
+          "mh-cache-1": {
+            "id": "mh-cache-1",
+            "title": "缓存测试任务A",
+            "status": "OPEN",
+            "priority": "P1",
+            "project": "demo",
+            "next_step": "验证缓存",
+            "updated_at": "2026-12-28T09:00:00+08:00"
+          }
+        }
+        """
+        try initialJSON.write(to: tasksURL, atomically: true, encoding: .utf8)
+
+        let loader = MemoryHubContextLoader(tasksFileURL: tasksURL)
+        check("MemoryHubContextLoader cached snapshot is nil before first load",
+              loader.cachedActiveTasksSnapshot() == nil)
+
+        let first = loader.loadActiveTasks(referenceDate: rankRef)
+        let second = loader.loadActiveTasks(referenceDate: rankRef)
+        let snap = loader.cachedActiveTasksSnapshot()
+        check("MemoryHubContextLoader caches parsed tasks by mtime+size and serves zero-I/O snapshot",
+              first.count == 1
+              && second.count == 1
+              && second[0].id == "mh-cache-1"
+              && snap?.count == 1
+              && snap?[0].title == "缓存测试任务A")
+
+        // Mutate file content & size -> cache must auto-invalidate and return updated tasks
+        let updatedJSON = """
+        {
+          "mh-cache-1": {
+            "id": "mh-cache-1",
+            "title": "缓存测试任务A",
+            "status": "OPEN",
+            "priority": "P1",
+            "project": "demo",
+            "next_step": "验证缓存",
+            "updated_at": "2026-12-28T09:00:00+08:00"
+          },
+          "mh-cache-2": {
+            "id": "mh-cache-2",
+            "title": "新增缓存测试任务B",
+            "status": "OPEN",
+            "priority": "P0",
+            "project": "demo",
+            "next_step": "立即处理",
+            "updated_at": "2026-12-28T10:00:00+08:00"
+          }
+        }
+        """
+        try updatedJSON.write(to: tasksURL, atomically: true, encoding: .utf8)
+        let third = loader.loadActiveTasks(referenceDate: rankRef)
+        check("MemoryHubContextLoader automatically invalidates cache when tasks.json changes",
+              third.count == 2 && third.contains(where: { $0.id == "mh-cache-2" }))
+
+        loader.invalidateCache()
+        check("MemoryHubContextLoader.invalidateCache clears in-memory snapshot",
+              loader.cachedActiveTasksSnapshot() == nil)
+    } catch {
+        check("MemoryHubContextLoader cache test setup succeeded", false)
+    }
+
+    // 9b. Zero-allocation fast ISO/dayKey parsing matches reference date semantics
+    let parsedDateOnly = MemoryHubFreshness.parseFullDate("2026-12-28")
+    let parsedISO = MemoryHubFreshness.parseFullDate("2026-12-28T19:30:45+08:00")
+    let parsedISOZ = MemoryHubFreshness.parseFullDate("2026-12-28T11:30:45Z")
+    let parsedInvalid = MemoryHubFreshness.parseFullDate("not-a-date")
+    check("MemoryHubFreshness fast date parsing handles YYYY-MM-DD, ISO8601 offset, Z, and invalid inputs accurately",
+          parsedDateOnly != nil
+          && parsedISO != nil
+          && parsedISOZ != nil
+          && abs((parsedISO?.timeIntervalSince1970 ?? 0) - (parsedISOZ?.timeIntervalSince1970 ?? 999)) < 1.0
+          && parsedInvalid == nil
+          && MemoryHubFreshness.dayKey(for: parsedISO!, timeZone: tz) == "2026-12-28")
+
+    // 9c. TaskBoardAsyncRefreshPolicy: stale generation, identical skip, edit defer, in-place apply
+    let snapCandA = IntentionCandidate(
+        id: "snap-a",
+        taskID: "snap-a",
+        title: "任务 Alpha",
+        reason: "今日待办",
+        nextStep: "第一步",
+        priority: "P1",
+        source: .memoryHub,
+        score: 90,
+        isFormalTodo: true
+    )
+    let snapCandB = IntentionCandidate(
+        id: "snap-b",
+        taskID: "snap-b",
+        title: "任务 Beta",
+        reason: "智能推荐",
+        nextStep: "下一步",
+        priority: "P1",
+        source: .memoryHub,
+        score: 70,
+        isFormalTodo: false
+    )
+    let snapCandBUpdated = IntentionCandidate(
+        id: "snap-b",
+        taskID: "snap-b",
+        title: "任务 Beta（更新）",
+        reason: "智能推荐",
+        nextStep: "新一步",
+        priority: "P0",
+        source: .memoryHub,
+        score: 95,
+        isFormalTodo: false
+    )
+    let baseSnap = TaskBoardCachedSnapshot(
+        formalTodos: [snapCandA],
+        recommendedCandidates: [snapCandB],
+        defaultVisibleRecommendedCount: 4,
+        pinnedIDs: ["snap-a"],
+        savedRules: [],
+        suggestedRuleCondition: "工作区包含 demo",
+        rhythmTip: "先做最难的一件"
+    )
+    let identicalSnap = TaskBoardCachedSnapshot(
+        formalTodos: [snapCandA],
+        recommendedCandidates: [snapCandB],
+        defaultVisibleRecommendedCount: 4,
+        pinnedIDs: ["snap-a"],
+        savedRules: [],
+        suggestedRuleCondition: "工作区包含 demo",
+        rhythmTip: "先做最难的一件"
+    )
+    let changedSnap = TaskBoardCachedSnapshot(
+        formalTodos: [snapCandA],
+        recommendedCandidates: [snapCandBUpdated],
+        defaultVisibleRecommendedCount: 4,
+        pinnedIDs: ["snap-a"],
+        savedRules: [],
+        suggestedRuleCondition: "工作区包含 demo",
+        rhythmTip: "先做最难的一件"
+    )
+
+    check("TaskBoardAsyncRefreshPolicy skips stale generations",
+          TaskBoardAsyncRefreshPolicy.decide(
+              requestGeneration: 1,
+              latestGeneration: 2,
+              currentSnapshot: baseSnap,
+              incomingSnapshot: changedSnap,
+              isEditingAnyRow: false
+          ) == .skipStaleGeneration)
+    check("TaskBoardAsyncRefreshPolicy skips identical content for zero flicker",
+          TaskBoardAsyncRefreshPolicy.decide(
+              requestGeneration: 2,
+              latestGeneration: 2,
+              currentSnapshot: baseSnap,
+              incomingSnapshot: identicalSnap,
+              isEditingAnyRow: false
+          ) == .skipIdentical)
+    check("TaskBoardAsyncRefreshPolicy defers refresh while user is editing a row inline",
+          TaskBoardAsyncRefreshPolicy.decide(
+              requestGeneration: 2,
+              latestGeneration: 2,
+              currentSnapshot: baseSnap,
+              incomingSnapshot: changedSnap,
+              isEditingAnyRow: true
+          ) == .deferUntilEditFinishes)
+    check("TaskBoardAsyncRefreshPolicy applies changed snapshot smoothly in place",
+          TaskBoardAsyncRefreshPolicy.decide(
+              requestGeneration: 2,
+              latestGeneration: 2,
+              currentSnapshot: baseSnap,
+              incomingSnapshot: changedSnap,
+              isEditingAnyRow: false
+          ) == .applyInPlace)
+
+    // 9d. OverlayDirectionBLayout drag position clamp, multi-screen, unplug fallback & top-anchor resize
+    let primaryScreen = CGRect(x: 0, y: 25, width: 1512, height: 957)
+    let rightExternalScreen = CGRect(x: 1512, y: 0, width: 2560, height: 1440)
+    let leftNegScreen = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+
+    let validDrag = OverlayDirectionBLayout.clampedFrame(
+        origin: CGPoint(x: 320, y: 260),
+        panelWidth: 500,
+        panelHeight: 420,
+        visibleFrames: [primaryScreen, rightExternalScreen],
+        primaryFrame: primaryScreen
+    )
+    check("Dragged overlay within primary visibleFrame preserves exact user position",
+          validDrag.origin.x == 320 && validDrag.origin.y == 260)
+
+    let offEdgeDrag = OverlayDirectionBLayout.clampedFrame(
+        origin: CGPoint(x: -200, y: 920),
+        panelWidth: 500,
+        panelHeight: 420,
+        visibleFrames: [primaryScreen],
+        primaryFrame: primaryScreen
+    )
+    check("Dragged overlay beyond screen edge is clamped safely inside visibleFrame with edge margin",
+          offEdgeDrag.minX >= primaryScreen.minX + 12
+          && offEdgeDrag.maxX <= primaryScreen.maxX - 12
+          && offEdgeDrag.minY >= primaryScreen.minY + 12
+          && offEdgeDrag.maxY <= primaryScreen.maxY - 12)
+
+    let onExternal = OverlayDirectionBLayout.clampedFrame(
+        origin: CGPoint(x: 2100, y: 500),
+        panelWidth: 500,
+        panelHeight: 420,
+        visibleFrames: [primaryScreen, rightExternalScreen, leftNegScreen],
+        primaryFrame: primaryScreen
+    )
+    check("Dragged overlay on external display stays on external display",
+          onExternal.origin.x == 2100 && onExternal.origin.y == 500)
+
+    let onNegativeLeft = OverlayDirectionBLayout.clampedFrame(
+        origin: CGPoint(x: -1200, y: 300),
+        panelWidth: 500,
+        panelHeight: 420,
+        visibleFrames: [primaryScreen, leftNegScreen],
+        primaryFrame: primaryScreen
+    )
+    check("Dragged overlay on negative-coordinate left display preserves exact position",
+          onNegativeLeft.origin.x == -1200 && onNegativeLeft.origin.y == 300)
+
+    let afterUnplug = OverlayDirectionBLayout.clampedFrame(
+        origin: CGPoint(x: 2100, y: 500),
+        panelWidth: 500,
+        panelHeight: 420,
+        visibleFrames: [primaryScreen],
+        primaryFrame: primaryScreen
+    )
+    check("Remembered position on disconnected external display falls back safely inside primary screen",
+          afterUnplug.minX >= primaryScreen.minX + 12
+          && afterUnplug.maxX <= primaryScreen.maxX - 12
+          && afterUnplug.minY >= primaryScreen.minY + 12
+          && afterUnplug.maxY <= primaryScreen.maxY - 12)
+
+    let resizedAnchored = OverlayDirectionBLayout.resizedFramePreservingTopAnchor(
+        previousFrame: CGRect(x: 320, y: 360, width: 500, height: 400),
+        newWidth: 500,
+        newHeight: 520,
+        visibleFrames: [primaryScreen],
+        primaryFrame: primaryScreen
+    )
+    check("Resizing dragged panel preserves top edge anchor instead of jumping back to screen center",
+          resizedAnchored.minX == 320
+          && abs(resizedAnchored.maxY - 760) < 0.001
+          && resizedAnchored.height == 520)
+
+    // 9e. Close button / Esc / PetHUD double-click share hasSuspendedLockedIntention lossless restoration
+    let closeSM = CycleIntentionStateMachine(config: CycleIntentionGateConfig(enabled: true))
+    closeSM.beginNewCycle(trigger: "close_test")
+    let lockedFocus = IntentionCandidate(
+        id: "focus-close-1",
+        taskID: "focus-close-1",
+        title: "核心架构优化",
+        reason: "今日待办",
+        priority: "P0",
+        source: .memoryHub,
+        score: 100,
+        isFormalTodo: true
+    )
+    _ = closeSM.autoContinueSilently(
+        candidate: lockedFocus,
+        at: 1000,
+        trigger: "test_lock",
+        fallbackTaskTag: "核心架构优化"
+    )
+    check("Before opening mid-work overlay, hasSuspendedLockedIntention is false",
+          !closeSM.hasSuspendedLockedIntention && closeSM.lockedIntention?.primaryTaskTag == "核心架构优化")
+
+    let midWorkSignals = CycleIntentionTickSignals(
+        now: 1120,
+        pomodoroPhase: .working,
+        workElapsed: 120,
+        isMeetingActive: false,
+        isManualDND: false,
+        isScreenAsleepOrLocked: false,
+        isUserPresent: true,
+        idleSeconds: 0,
+        isBreakOverlayPresented: false,
+        currentHour: 14
+    )
+    _ = closeSM.requestMorningPlannerManually(
+        signals: midWorkSignals,
+        candidates: [lockedFocus],
+        rhythmTip: nil,
+        fallbackTaskTag: "核心架构优化"
+    )
+    check("Mid-work open suspends lockedIntention so close button / Esc / double-click all know to restore losslessly",
+          closeSM.isOverlayPresented && closeSM.hasSuspendedLockedIntention)
+
+    let closeActions = closeSM.dismissOverlayByToggle(
+        at: 1125,
+        hour: 14,
+        fallbackTaskTag: "核心架构优化",
+        feedbackStore: nil
+    )
+    let dismissedPanel = closeActions.contains {
+        if case .dismissOverlay = $0 { return true }
+        return false
+    }
+    check("Closing via × / Esc / double-click dismisses overlay and restores lockedIntention intact",
+          dismissedPanel
+          && !closeSM.isOverlayPresented
+          && !closeSM.hasSuspendedLockedIntention
+          && closeSM.lockedIntention?.primaryTaskTag == "核心架构优化"
+          && closeSM.lockedIntention?.selectedCandidates.map(\.id) == ["focus-close-1"])
 }

@@ -309,6 +309,86 @@ public enum OverlayDirectionBLayout {
         return CGRect(x: x, y: clampedY, width: clampedWidth, height: clampedHeight)
     }
 
+    /// Clamps a user-dragged overlay frame cleanly within a currently connected display's `visibleFrame`
+    /// (falling back to `primaryFrame` if the previously used external display was disconnected).
+    public static func clampedFrame(
+        origin: CGPoint,
+        panelWidth: CGFloat,
+        panelHeight: CGFloat,
+        visibleFrames: [CGRect],
+        primaryFrame: CGRect,
+        edgeMargin: CGFloat = 12
+    ) -> CGRect {
+        let candidate = CGRect(x: origin.x, y: origin.y, width: panelWidth, height: panelHeight)
+        let targetScreen = resolveTargetScreen(
+            for: candidate,
+            visibleFrames: visibleFrames,
+            primaryFrame: primaryFrame
+        )
+        let safeMarginX = min(edgeMargin, max(0, (targetScreen.width - panelWidth) / 2.0))
+        let safeMarginY = min(edgeMargin, max(0, (targetScreen.height - panelHeight) / 2.0))
+        let clampedW = min(panelWidth, max(320, targetScreen.width - safeMarginX * 2))
+        let clampedH = max(minPanelHeight, min(max(minPanelHeight, targetScreen.height - safeMarginY * 2), ceil(panelHeight)))
+
+        let minX = targetScreen.minX + safeMarginX
+        let maxX = max(minX, targetScreen.maxX - clampedW - safeMarginX)
+        let minY = targetScreen.minY + safeMarginY
+        let maxY = max(minY, targetScreen.maxY - clampedH - safeMarginY)
+
+        let clampedX = round(max(minX, min(maxX, origin.x)))
+        let clampedY = round(max(minY, min(maxY, origin.y)))
+        return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+    }
+
+    /// Resizes a user-positioned overlay while anchoring its top edge (`maxY`) and horizontal center (`midX`),
+    /// then clamping inside the target display's visible bounds so expanding/collapsing never jumps back to center.
+    public static func resizedFramePreservingTopAnchor(
+        previousFrame: CGRect,
+        newWidth: CGFloat,
+        newHeight: CGFloat,
+        visibleFrames: [CGRect],
+        primaryFrame: CGRect,
+        edgeMargin: CGFloat = 12
+    ) -> CGRect {
+        let anchoredOrigin = CGPoint(
+            x: round(previousFrame.midX - newWidth / 2.0),
+            y: round(previousFrame.maxY - newHeight)
+        )
+        return clampedFrame(
+            origin: anchoredOrigin,
+            panelWidth: newWidth,
+            panelHeight: newHeight,
+            visibleFrames: visibleFrames,
+            primaryFrame: primaryFrame,
+            edgeMargin: edgeMargin
+        )
+    }
+
+    private static func resolveTargetScreen(
+        for rect: CGRect,
+        visibleFrames: [CGRect],
+        primaryFrame: CGRect
+    ) -> CGRect {
+        guard !visibleFrames.isEmpty else { return primaryFrame }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        if let containing = visibleFrames.first(where: { $0.contains(center) }) {
+            return containing
+        }
+        var bestScreen = primaryFrame
+        var bestArea: CGFloat = 0
+        for vf in visibleFrames {
+            let inter = rect.intersection(vf)
+            if !inter.isNull {
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestScreen = vf
+                }
+            }
+        }
+        return bestArea > 0 ? bestScreen : primaryFrame
+    }
+
     /// Formats the calm, single-line secondary trigger reason shown beneath the
     /// "开局确认" title (no exclamation marks, no colored banners, no emoji).
     public static func calmTriggerReasonText(for reasons: [CycleProactiveTriggerReason]) -> String? {
@@ -322,5 +402,77 @@ public enum OverlayDirectionBLayout {
             }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Lightweight in-memory snapshot of the Task Board dual-section content for instant (<50ms) first-frame open.
+public struct TaskBoardCachedSnapshot: Equatable {
+    public let formalTodos: [IntentionCandidate]
+    public let recommendedCandidates: [IntentionCandidate]
+    public let defaultVisibleRecommendedCount: Int
+    public let pinnedIDs: Set<String>
+    public let savedRules: [DeterministicTaskRule]
+    public let suggestedRuleCondition: String?
+    public let rhythmTip: String?
+    public let highPriorityIDs: [String]
+
+    public init(
+        formalTodos: [IntentionCandidate],
+        recommendedCandidates: [IntentionCandidate],
+        defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit,
+        pinnedIDs: Set<String> = [],
+        savedRules: [DeterministicTaskRule] = [],
+        suggestedRuleCondition: String? = nil,
+        rhythmTip: String? = nil,
+        highPriorityIDs: [String] = []
+    ) {
+        self.formalTodos = formalTodos
+        self.recommendedCandidates = recommendedCandidates
+        self.defaultVisibleRecommendedCount = max(1, defaultVisibleRecommendedCount)
+        self.pinnedIDs = pinnedIDs
+        self.savedRules = savedRules
+        self.suggestedRuleCondition = suggestedRuleCondition
+        self.rhythmTip = rhythmTip
+        self.highPriorityIDs = highPriorityIDs
+    }
+
+    /// True when visible content is identical so an async refresh can skip re-rendering completely (zero flicker).
+    public func hasEquivalentVisibleContent(to other: TaskBoardCachedSnapshot) -> Bool {
+        formalTodos == other.formalTodos
+            && recommendedCandidates == other.recommendedCandidates
+            && defaultVisibleRecommendedCount == other.defaultVisibleRecommendedCount
+            && pinnedIDs == other.pinnedIDs
+            && savedRules == other.savedRules
+            && suggestedRuleCondition == other.suggestedRuleCondition
+            && rhythmTip == other.rhythmTip
+    }
+}
+
+public enum TaskBoardAsyncRefreshAction: Equatable {
+    case skipStaleGeneration
+    case skipIdentical
+    case deferUntilEditFinishes
+    case applyInPlace
+}
+
+/// Pure, testable coordinator policy governing background async refreshes of the open task board overlay.
+public enum TaskBoardAsyncRefreshPolicy {
+    public static func decide(
+        requestGeneration: UInt64,
+        latestGeneration: UInt64,
+        currentSnapshot: TaskBoardCachedSnapshot,
+        incomingSnapshot: TaskBoardCachedSnapshot,
+        isEditingAnyRow: Bool
+    ) -> TaskBoardAsyncRefreshAction {
+        guard requestGeneration == latestGeneration else {
+            return .skipStaleGeneration
+        }
+        if incomingSnapshot.hasEquivalentVisibleContent(to: currentSnapshot) {
+            return .skipIdentical
+        }
+        if isEditingAnyRow {
+            return .deferUntilEditFinishes
+        }
+        return .applyInPlace
     }
 }

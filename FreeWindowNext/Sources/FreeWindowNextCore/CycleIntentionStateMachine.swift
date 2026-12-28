@@ -171,6 +171,10 @@ public final class CycleIntentionStateMachine {
         return nil
     }
 
+    public var hasSuspendedLockedIntention: Bool {
+        suspendedLockedIntention != nil
+    }
+
     public var activeCandidates: [IntentionCandidate] {
         if case .awaitingSelection(_, let candidates) = state {
             return candidates
