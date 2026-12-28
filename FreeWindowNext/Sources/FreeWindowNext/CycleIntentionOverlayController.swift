@@ -39,6 +39,13 @@ final class CycleIntentionOverlayModel: ObservableObject {
     @Published var isRulesDrawerExpanded: Bool = false
     @Published var savedRules: [DeterministicTaskRule] = []
 
+    // Deterministic viewport/panel metrics kept in sync with NSPanel frame
+    @Published var layoutMetrics: OverlayDirectionBMetrics = OverlayDirectionBLayout.computeMetrics(
+        isMorningPlanner: true,
+        itemCount: 0,
+        hasSubtitle: false
+    )
+
     var isMorningPlanner: Bool {
         if case .morningPlanner = mode { return true }
         return false
@@ -59,8 +66,31 @@ final class CycleIntentionOverlayModel: ObservableObject {
         return nil
     }
 
+    var subtitleText: String? {
+        if !isMorningPlanner {
+            return OverlayDirectionBLayout.calmTriggerReasonText(for: triggerReasons)
+        }
+        let trimmed = rhythmTip?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     var panelWidth: CGFloat {
-        OverlayDirectionBLayout.panelWidth(isMorningPlanner: isMorningPlanner)
+        layoutMetrics.panelWidth
+    }
+
+    func recomputeLayoutMetrics(maxAvailableScreenHeight: CGFloat? = nil) -> OverlayDirectionBMetrics {
+        let metrics = OverlayDirectionBLayout.computeMetrics(
+            isMorningPlanner: isMorningPlanner,
+            itemCount: candidates.count,
+            hasSubtitle: subtitleText != nil,
+            hasHint: !(hintMessage?.isEmpty ?? true),
+            isEditingAnyRow: editingCandidateID != nil,
+            isRulesDrawerExpanded: isRulesDrawerExpanded,
+            savedRuleCount: savedRules.count,
+            maxAvailableScreenHeight: maxAvailableScreenHeight
+        )
+        self.layoutMetrics = metrics
+        return metrics
     }
 
     func reset(
@@ -170,7 +200,7 @@ private struct DirectionBPalette {
         if reduceTransparency { return .clear }
         return isDark
             ? Color(red: 0.188, green: 0.180, blue: 0.165).opacity(0.42)
-            : Color(red: 1.0, green: 0.988, blue: 0.969).opacity(0.60)
+            : Color(red: 1.0, green: 0.988, blue: 0.969).opacity(0.62)
     }
 
     var innerStroke: Color {
@@ -213,7 +243,6 @@ private struct DirectionBPalette {
     var primaryText: Color { Color(nsColor: .labelColor) }
     var secondaryText: Color { Color(nsColor: .secondaryLabelColor) }
     var tertiaryText: Color { Color(nsColor: .tertiaryLabelColor) }
-    var placeholderText: Color { Color(nsColor: .placeholderTextColor) }
     var accent: Color { Color(nsColor: .controlAccentColor) }
     var destructiveHover: Color { Color(nsColor: .systemRed).opacity(0.85) }
 }
@@ -286,28 +315,46 @@ private struct CycleIntentionOverlayView: View {
         )
     }
 
+    private var metrics: OverlayDirectionBMetrics {
+        model.layoutMetrics
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
-            listAndAddSection
+                .frame(height: metrics.headerHeight, alignment: .topLeading)
+
+            listSection
+                .frame(height: metrics.listViewportHeight, alignment: .top)
+
             if let hint = model.hintMessage, !hint.isEmpty {
                 Text(hint)
-                    .font(.system(size: 11, weight: .regular))
+                    .font(.system(size: 11.5, weight: .regular))
                     .foregroundColor(palette.secondaryText)
                     .lineLimit(1)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
+                    .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+                    .frame(height: metrics.hintHeight, alignment: .center)
             }
+
+            lightAddRow
+                .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
+                .padding(.top, 2)
+                .padding(.bottom, 8)
+                .frame(height: metrics.addSectionHeight, alignment: .center)
+
             if model.isRulesDrawerExpanded {
                 rulesDrawerSection
+                    .frame(height: metrics.rulesDrawerHeight, alignment: .top)
             }
+
             footerBarSection
+                .frame(height: metrics.footerHeight)
         }
-        .frame(width: model.panelWidth)
+        .frame(width: metrics.panelWidth, height: metrics.panelHeight, alignment: .topLeading)
         .background(palette.warmSurfaceTint)
-        .clipShape(RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .continuous)
+            RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .circular)
                 .strokeBorder(palette.innerStroke, lineWidth: 1)
         )
         .onChange(of: model.isAddingTask) { adding in
@@ -322,10 +369,10 @@ private struct CycleIntentionOverlayView: View {
         }
     }
 
-    // MARK: - Minimal Header (Direction B)
+    // MARK: - Spacious Minimal Header (Direction B)
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(model.isMorningPlanner ? "今日顺序" : "开局确认")
                     .font(.system(size: OverlayDirectionBLayout.titleFontSize, weight: .semibold))
@@ -338,83 +385,73 @@ private struct CycleIntentionOverlayView: View {
                     .foregroundColor(palette.tertiaryText)
             }
 
-            if !model.isMorningPlanner,
-               let calmReason = OverlayDirectionBLayout.calmTriggerReasonText(for: model.triggerReasons) {
-                Text(calmReason)
+            if let subtitle = model.subtitleText {
+                let tooltip = model.isMorningPlanner
+                    ? subtitle
+                    : model.triggerReasons.map(\.detailText).joined(separator: "；")
+                Text(subtitle)
                     .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
                     .foregroundColor(palette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .help(model.triggerReasons.map(\.detailText).joined(separator: "；"))
-            } else if model.isMorningPlanner,
-                      let tip = model.rhythmTip?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !tip.isEmpty {
-                Text(tip)
-                    .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
-                    .foregroundColor(palette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(tip)
+                    .help(tooltip)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 8)
+        .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+        .padding(.top, 18)
+        .padding(.bottom, 10)
     }
 
-    // MARK: - Task List & Light Inline Add Row
+    // MARK: - Deterministic Unclipped Task List
 
-    private var listAndAddSection: some View {
-        let maxListH = OverlayDirectionBLayout.maxListHeight(isMorningPlanner: model.isMorningPlanner)
-        let showsScroll = model.candidates.count > (model.isMorningPlanner
-            ? OverlayDirectionBLayout.morningMaxVisibleRows
-            : OverlayDirectionBLayout.cyclePromptMaxVisibleRows)
-
-        return VStack(alignment: .leading, spacing: 0) {
-            if model.candidates.isEmpty {
-                HStack {
-                    Text("还没有今日事项")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundColor(palette.secondaryText)
-                    Spacer()
-                }
-                .frame(height: OverlayDirectionBLayout.rowHeight)
-                .padding(.horizontal, 16)
-            } else {
-                ScrollView(.vertical, showsIndicators: showsScroll) {
-                    VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
-                        ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, cand in
-                            taskRow(index: idx, candidate: cand)
-                                .if(model.isMorningPlanner && model.candidates.count > 1) { view in
-                                    view
-                                        .onDrag {
-                                            draggedCandidateID = cand.id
-                                            onUserInteraction()
-                                            return NSItemProvider(object: cand.id as NSString)
-                                        }
-                                        .onDrop(
-                                            of: [UTType.text],
-                                            delegate: CandidateDropDelegate(
-                                                targetCandidate: cand,
-                                                draggedID: $draggedCandidateID,
-                                                candidates: model.candidates,
-                                                onReorder: onReorderCandidates
-                                            )
-                                        )
-                                }
-                        }
-                    }
-                    .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
-                    .padding(.vertical, 2)
-                }
-                .frame(maxHeight: maxListH)
+    @ViewBuilder
+    private var listSection: some View {
+        if model.candidates.isEmpty {
+            HStack {
+                Text("还没有今日事项")
+                    .font(.system(size: OverlayDirectionBLayout.rowFontSize, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                Spacer()
             }
-
-            lightAddRow
-                .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
-                .padding(.top, 2)
-                .padding(.bottom, 6)
+            .frame(height: OverlayDirectionBLayout.rowHeight)
+            .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+            .padding(.vertical, 2)
+        } else if metrics.needsListScroll {
+            ScrollView(.vertical, showsIndicators: true) {
+                taskListStack
+            }
+            .frame(height: metrics.listViewportHeight)
+        } else {
+            taskListStack
+                .frame(height: metrics.listViewportHeight, alignment: .top)
         }
+    }
+
+    private var taskListStack: some View {
+        VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
+            ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, cand in
+                taskRow(index: idx, candidate: cand)
+                    .if(model.isMorningPlanner && model.candidates.count > 1) { view in
+                        view
+                            .onDrag {
+                                draggedCandidateID = cand.id
+                                onUserInteraction()
+                                return NSItemProvider(object: cand.id as NSString)
+                            }
+                            .onDrop(
+                                of: [UTType.text],
+                                delegate: CandidateDropDelegate(
+                                    targetCandidate: cand,
+                                    draggedID: $draggedCandidateID,
+                                    candidates: model.candidates,
+                                    onReorder: onReorderCandidates
+                                )
+                            )
+                    }
+            }
+        }
+        .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
+        .padding(.vertical, 2)
     }
 
     private func taskRow(index: Int, candidate: IntentionCandidate) -> some View {
@@ -446,12 +483,12 @@ private struct CycleIntentionOverlayView: View {
                         RoundedRectangle(cornerRadius: 1, style: .continuous)
                             .fill(palette.accent)
                             .frame(width: 2)
-                            .padding(.vertical, 9)
+                            .padding(.vertical, 10)
                             .padding(.leading, 2)
                     }
 
-                    HStack(alignment: .center, spacing: 10) {
-                        // Things 3 light circular check control (click to complete + 5s Undo)
+                    HStack(alignment: .center, spacing: 11) {
+                        // Things 3 light circular check control (18pt; click to complete + 5s Undo)
                         Button {
                             onUserInteraction()
                             onTriageAction(candidate, .complete)
@@ -459,7 +496,7 @@ private struct CycleIntentionOverlayView: View {
                             Image(systemName: isCircleHovered ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: OverlayDirectionBLayout.circleDiameter, weight: .light))
                                 .foregroundColor(isCircleHovered ? palette.accent : palette.tertiaryText)
-                                .frame(width: 18, height: 18)
+                                .frame(width: 20, height: 20)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -469,8 +506,8 @@ private struct CycleIntentionOverlayView: View {
                         .help("标为已完成 (E)")
                         .accessibilityLabel("完成「\(candidate.title)」")
 
-                        // Single-line clean Chinese/English system typography
-                        HStack(spacing: 5) {
+                        // Single-line spacious Chinese/English system typography (14.5pt)
+                        HStack(spacing: 6) {
                             Text(candidate.title)
                                 .font(.system(
                                     size: OverlayDirectionBLayout.rowFontSize,
@@ -482,7 +519,7 @@ private struct CycleIntentionOverlayView: View {
 
                             if isPinned {
                                 Image(systemName: "pin.fill")
-                                    .font(.system(size: 9.5, weight: .regular))
+                                    .font(.system(size: 10, weight: .regular))
                                     .foregroundColor(palette.tertiaryText)
                                     .help("已置顶（豁免 TTL 自动沉底）")
                             }
@@ -491,7 +528,7 @@ private struct CycleIntentionOverlayView: View {
 
                         // Right trailing slot: zero button wall at rest; monochrome SF Symbols on hover/focus
                         if showActions {
-                            HStack(spacing: 2) {
+                            HStack(spacing: 3) {
                                 rowSymbolButton(
                                     key: "\(candidate.id)-complete",
                                     systemName: "checkmark.circle",
@@ -530,7 +567,7 @@ private struct CycleIntentionOverlayView: View {
                                         help: "上移优先级 (⌥↑)",
                                         isDestructive: false,
                                         disabled: isFirst,
-                                        compactWidth: 18
+                                        compactWidth: 20
                                     ) {
                                         onMoveCandidate(candidate, -1)
                                     }
@@ -542,7 +579,7 @@ private struct CycleIntentionOverlayView: View {
                                         help: "下移优先级 (⌥↓)",
                                         isDestructive: false,
                                         disabled: isLast,
-                                        compactWidth: 18
+                                        compactWidth: 20
                                     ) {
                                         onMoveCandidate(candidate, 1)
                                     }
@@ -554,13 +591,13 @@ private struct CycleIntentionOverlayView: View {
                                 .foregroundColor(palette.tertiaryText)
                         } else if model.isMorningPlanner && model.candidates.count > 1 {
                             Image(systemName: "line.3.horizontal")
-                                .font(.system(size: 11, weight: .regular))
+                                .font(.system(size: 12, weight: .regular))
                                 .foregroundColor(palette.tertiaryText.opacity(0.72))
-                                .frame(width: 18, height: 18)
+                                .frame(width: 20, height: 20)
                                 .help("拖拽或按 ⌥↑ / ⌥↓ 调整顺序")
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
                     .frame(height: OverlayDirectionBLayout.rowHeight)
                 }
                 .contentShape(Rectangle())
@@ -629,7 +666,7 @@ private struct CycleIntentionOverlayView: View {
                     saveInlineEdit(for: candidate)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundColor(palette.accent)
 
                 Button("取消") {
@@ -637,19 +674,20 @@ private struct CycleIntentionOverlayView: View {
                     onLayoutChange()
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .regular))
+                .font(.system(size: 12, weight: .regular))
                 .foregroundColor(palette.secondaryText)
             }
 
             TextField("下一步动作（可选）", text: $model.editingNextStepText)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12, weight: .regular))
+                .font(.system(size: 12.5, weight: .regular))
                 .foregroundColor(palette.secondaryText)
                 .onChange(of: model.editingNextStepText) { _ in onUserInteraction() }
                 .onSubmit { saveInlineEdit(for: candidate) }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
+        .padding(.vertical, 10)
+        .frame(height: OverlayDirectionBLayout.rowHeight + OverlayDirectionBLayout.inlineEditExtraHeight)
         .background(
             RoundedRectangle(
                 cornerRadius: OverlayDirectionBLayout.rowHighlightCornerRadius,
@@ -747,16 +785,16 @@ private struct CycleIntentionOverlayView: View {
     // MARK: - Light Inline Add Row (No Secondary Popup)
 
     private var lightAddRow: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 11) {
             Image(systemName: "plus")
-                .font(.system(size: 12.5, weight: .regular))
+                .font(.system(size: 13.5, weight: .regular))
                 .foregroundColor(model.isAddingTask ? palette.secondaryText : palette.tertiaryText)
-                .frame(width: 18, height: 18)
+                .frame(width: 20, height: 20)
 
             if model.isAddingTask {
                 TextField("添加今日事项", text: $model.newTaskTitle)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13.5, weight: .regular))
+                    .font(.system(size: OverlayDirectionBLayout.rowFontSize, weight: .regular))
                     .foregroundColor(palette.primaryText)
                     .focused($addInputFocused)
                     .onChange(of: model.newTaskTitle) { _ in onUserInteraction() }
@@ -770,10 +808,10 @@ private struct CycleIntentionOverlayView: View {
                         model.newTaskIsP0.toggle()
                     } label: {
                         Text("高优")
-                            .font(.system(size: 10.5, weight: model.newTaskIsP0 ? .medium : .regular))
+                            .font(.system(size: 11, weight: model.newTaskIsP0 ? .medium : .regular))
                             .foregroundColor(model.newTaskIsP0 ? palette.accent : palette.tertiaryText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
                             .background(
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .fill(model.newTaskIsP0 ? palette.accent.opacity(0.12) : palette.kbdFill)
@@ -790,7 +828,7 @@ private struct CycleIntentionOverlayView: View {
                     DispatchQueue.main.async { addInputFocused = true }
                 } label: {
                     Text("添加今日事项")
-                        .font(.system(size: 13.5, weight: .regular))
+                        .font(.system(size: OverlayDirectionBLayout.rowFontSize, weight: .regular))
                         .foregroundColor(palette.tertiaryText)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -798,7 +836,7 @@ private struct CycleIntentionOverlayView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
         .frame(height: OverlayDirectionBLayout.addRowHeight)
         .background(
             RoundedRectangle(
@@ -830,14 +868,18 @@ private struct CycleIntentionOverlayView: View {
     // MARK: - Quiet Collapsible Rules Drawer
 
     private var rulesDrawerSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let visibleRules = min(model.savedRules.count, OverlayDirectionBLayout.rulesDrawerMaxVisibleRows)
+        let scrollHeight = CGFloat(visibleRules) * OverlayDirectionBLayout.rulesDrawerRowHeight
+            + CGFloat(max(0, visibleRules - 1)) * OverlayDirectionBLayout.rulesDrawerRowSpacing
+
+        return VStack(alignment: .leading, spacing: 8) {
             Rectangle()
                 .fill(palette.separator)
                 .frame(height: 1)
 
             HStack {
                 Text("本地工作区映射规则（优先于自动推理）")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(palette.secondaryText)
                 Spacer()
                 Button("收起") {
@@ -845,33 +887,33 @@ private struct CycleIntentionOverlayView: View {
                     model.isRulesDrawerExpanded = false
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .regular))
+                .font(.system(size: 11.5, weight: .regular))
                 .foregroundColor(palette.tertiaryText)
             }
 
             if model.savedRules.isEmpty {
                 Text("暂无已保存规则；确认焦点时保持「记住映射」开启即可自动沉淀。")
-                    .font(.system(size: 11, weight: .regular))
+                    .font(.system(size: 11.5, weight: .regular))
                     .foregroundColor(palette.tertiaryText)
-                    .padding(.vertical, 2)
+                    .frame(height: OverlayDirectionBLayout.rulesDrawerEmptyContentHeight, alignment: .leading)
             } else {
-                ScrollView(.vertical, showsIndicators: model.savedRules.count > 3) {
-                    VStack(spacing: 4) {
+                ScrollView(.vertical, showsIndicators: model.savedRules.count > OverlayDirectionBLayout.rulesDrawerMaxVisibleRows) {
+                    VStack(spacing: OverlayDirectionBLayout.rulesDrawerRowSpacing) {
                         ForEach(model.savedRules) { rule in
                             HStack(spacing: 6) {
                                 Text(rule.kind.displayLabel)
-                                    .font(.system(size: 10, weight: .medium))
+                                    .font(.system(size: 10.5, weight: .medium))
                                     .foregroundColor(palette.secondaryText)
                                 Text(rule.ruleConditionDescription)
-                                    .font(.system(size: 11, weight: .regular))
+                                    .font(.system(size: 11.5, weight: .regular))
                                     .foregroundColor(palette.secondaryText)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Image(systemName: "arrow.right")
-                                    .font(.system(size: 9))
+                                    .font(.system(size: 9.5))
                                     .foregroundColor(palette.tertiaryText)
                                 Text(rule.targetTaskTitle)
-                                    .font(.system(size: 11, weight: .medium))
+                                    .font(.system(size: 11.5, weight: .medium))
                                     .foregroundColor(palette.primaryText)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
@@ -880,16 +922,16 @@ private struct CycleIntentionOverlayView: View {
                                     onDeleteRule(rule)
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 9.5, weight: .medium))
+                                        .font(.system(size: 10, weight: .medium))
                                         .foregroundColor(palette.tertiaryText)
-                                        .frame(width: 18, height: 18)
+                                        .frame(width: 20, height: 20)
                                 }
                                 .buttonStyle(.plain)
                                 .help("删除此规则")
                                 .accessibilityLabel("删除规则 \(rule.ruleConditionDescription)")
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 10)
+                            .frame(height: OverlayDirectionBLayout.rulesDrawerRowHeight)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(palette.rowHoverFill)
@@ -897,10 +939,10 @@ private struct CycleIntentionOverlayView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 96)
+                .frame(height: scrollHeight)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
         .padding(.bottom, 8)
     }
 
@@ -912,11 +954,11 @@ private struct CycleIntentionOverlayView: View {
                 .fill(palette.separator)
                 .frame(height: 1)
 
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
                 if let undo = model.undoBanner {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         Text(undo.message)
-                            .font(.system(size: 11.5, weight: .regular))
+                            .font(.system(size: 12, weight: .regular))
                             .foregroundColor(palette.primaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -925,7 +967,7 @@ private struct CycleIntentionOverlayView: View {
                             onUndo()
                         } label: {
                             Text("撤销")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(palette.accent)
                         }
                         .buttonStyle(.plain)
@@ -937,7 +979,7 @@ private struct CycleIntentionOverlayView: View {
                     }
                     .transition(.opacity)
                 } else {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         kbdPair("↑↓", "选择")
                         kbdPair("↵", primaryEnterHintLabel)
                         kbdPair("E", "完成")
@@ -947,20 +989,20 @@ private struct CycleIntentionOverlayView: View {
                     }
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 8)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     if let cond = model.suggestedRuleCondition, !cond.isEmpty {
                         Button {
                             onUserInteraction()
                             model.rememberWorkspaceRule.toggle()
                         } label: {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 4) {
                                 Image(systemName: model.rememberWorkspaceRule ? "checkmark.square.fill" : "square")
-                                    .font(.system(size: 11, weight: .regular))
+                                    .font(.system(size: 11.5, weight: .regular))
                                     .foregroundColor(model.rememberWorkspaceRule ? palette.accent : palette.tertiaryText)
                                 Text("记住映射")
-                                    .font(.system(size: 11, weight: .regular))
+                                    .font(.system(size: 11.5, weight: .regular))
                                     .foregroundColor(palette.tertiaryText)
                             }
                         }
@@ -973,7 +1015,7 @@ private struct CycleIntentionOverlayView: View {
                         model.isRulesDrawerExpanded.toggle()
                     } label: {
                         Text(model.savedRules.isEmpty ? "规则" : "规则 \(model.savedRules.count)")
-                            .font(.system(size: 11, weight: .regular))
+                            .font(.system(size: 11.5, weight: .regular))
                             .foregroundColor(model.isRulesDrawerExpanded ? palette.primaryText : palette.tertiaryText)
                     }
                     .buttonStyle(.plain)
@@ -984,7 +1026,7 @@ private struct CycleIntentionOverlayView: View {
                             onKeepCurrentTask()
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundColor(palette.secondaryText)
                     }
 
@@ -992,13 +1034,13 @@ private struct CycleIntentionOverlayView: View {
                         onConfirmSelection()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(model.candidates.isEmpty ? palette.tertiaryText : palette.accent)
                     .disabled(model.candidates.isEmpty)
                 }
             }
-            .padding(.horizontal, 14)
-            .frame(height: OverlayDirectionBLayout.footerHeight)
+            .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+            .frame(height: OverlayDirectionBLayout.footerHeight - 1)
         }
     }
 
@@ -1014,7 +1056,7 @@ private struct CycleIntentionOverlayView: View {
         HStack(spacing: 4) {
             kbdBadge(key)
             Text(label)
-                .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                .font(.system(size: 11.5, weight: .regular))
                 .foregroundColor(palette.tertiaryText)
         }
     }
@@ -1024,7 +1066,7 @@ private struct CycleIntentionOverlayView: View {
             .font(.system(size: OverlayDirectionBLayout.kbdFontSize, weight: .medium))
             .foregroundColor(palette.secondaryText)
             .padding(.horizontal, 5)
-            .frame(minWidth: 18, minHeight: 18)
+            .frame(minWidth: 19, minHeight: 19)
             .background(
                 RoundedRectangle(cornerRadius: OverlayDirectionBLayout.kbdCornerRadius, style: .continuous)
                     .fill(palette.kbdFill)
@@ -1054,7 +1096,7 @@ private final class KeyableIntentionPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-// MARK: - Overlay Controller (Native NSVisualEffectView .popover Host)
+// MARK: - Overlay Controller (Native NSVisualEffectView .popover + 9-Slice Mask Host)
 
 final class CycleIntentionOverlayController {
     private var panel: KeyableIntentionPanel?
@@ -1088,6 +1130,26 @@ final class CycleIntentionOverlayController {
         model.rememberWorkspaceRule
     }
 
+    /// Creates a crisp 9-slice rounded-rect mask image so `NSVisualEffectView`
+    /// clips its behind-window backdrop cleanly at all 4 corners with zero white square halo.
+    private static func makeRoundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let edge = ceil(cornerRadius * 2 + 2)
+        let size = NSSize(width: edge, height: edge)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(
+            top: cornerRadius,
+            left: cornerRadius,
+            bottom: cornerRadius,
+            right: cornerRadius
+        )
+        image.resizingMode = .stretch
+        return image
+    }
+
     func show(
         mode: ProactiveOverlayMode,
         candidates: [IntentionCandidate],
@@ -1110,6 +1172,7 @@ final class CycleIntentionOverlayController {
         )
 
         let targetScreen = preferredDisplayScreen()
+        let metrics = model.recomputeLayoutMetrics(maxAvailableScreenHeight: targetScreen.visibleFrame.height)
         let rootView = makeRootView()
 
         let wasVisible = panel?.isVisible ?? false
@@ -1119,14 +1182,21 @@ final class CycleIntentionOverlayController {
             return
         }
 
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: metrics.panelWidth, height: metrics.panelHeight))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+
         let visualEffect = NSVisualEffectView()
+        visualEffect.translatesAutoresizingMaskIntoConstraints = false
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
         visualEffect.isEmphasized = true
+        visualEffect.maskImage = Self.makeRoundedMaskImage(cornerRadius: OverlayDirectionBLayout.outerCornerRadius)
         visualEffect.wantsLayer = true
+        visualEffect.layer?.backgroundColor = NSColor.clear.cgColor
         visualEffect.layer?.cornerRadius = OverlayDirectionBLayout.outerCornerRadius
-        visualEffect.layer?.cornerCurve = .continuous
+        visualEffect.layer?.cornerCurve = .circular
         visualEffect.layer?.masksToBounds = true
 
         let hosting = NSHostingView(rootView: rootView)
@@ -1136,17 +1206,23 @@ final class CycleIntentionOverlayController {
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
 
         visualEffect.addSubview(hosting)
+        container.addSubview(visualEffect)
+
         NSLayoutConstraint.activate([
+            visualEffect.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            visualEffect.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            visualEffect.topAnchor.constraint(equalTo: container.topAnchor),
+            visualEffect.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
             hosting.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
             hosting.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
             hosting.topAnchor.constraint(equalTo: visualEffect.topAnchor),
             hosting.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
         ])
 
-        let initialWidth = model.panelWidth
         let p = KeyableIntentionPanel(
-            contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: 240),
-            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: metrics.panelWidth, height: metrics.panelHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -1159,7 +1235,7 @@ final class CycleIntentionOverlayController {
         p.isMovableByWindowBackground = true
         p.hidesOnDeactivate = false
         p.animationBehavior = .none
-        p.contentView = visualEffect
+        p.contentView = container
 
         self.panel = p
         self.effectView = visualEffect
@@ -1208,7 +1284,7 @@ final class CycleIntentionOverlayController {
             let now = Date()
             let delta = self.lastUndoTickDate.map { now.timeIntervalSince($0) } ?? 0.15
             self.lastUndoTickDate = now
-            // Pause 5s countdown while user hovers over the Undo area (HIG / Direction B polish)
+            // Pause 5s countdown while user hovers over the Undo area
             if !self.model.isHoveringUndo {
                 self.undoRemainingTime -= max(0, delta)
             }
@@ -1310,7 +1386,7 @@ final class CycleIntentionOverlayController {
         )
     }
 
-    // MARK: - Presentation & Motion
+    // MARK: - Presentation & Deterministic Sizing
 
     private func presentPanel(_ panel: KeyableIntentionPanel, on screen: NSScreen, animateEntrance: Bool) {
         let targetFrame = computeTargetFrame(on: screen)
@@ -1325,21 +1401,25 @@ final class CycleIntentionOverlayController {
                 ? targetFrame
                 : targetFrame.offsetBy(dx: 0, dy: -6)
             panel.setFrame(startFrame, display: true)
+            panel.invalidateShadow()
             panel.orderFrontRegardless()
             panel.makeKey()
             NSApp.activate(ignoringOtherApps: true)
 
-            NSAnimationContext.runAnimationGroup { ctx in
+            NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = reduceMotion ? 0.12 : 0.16
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().alphaValue = 1.0
                 if !reduceMotion {
                     panel.animator().setFrame(targetFrame, display: true)
                 }
-            }
+            }, completionHandler: { [weak panel] in
+                panel?.invalidateShadow()
+            })
         } else {
             panel.alphaValue = 1.0
             panel.setFrame(targetFrame, display: true)
+            panel.invalidateShadow()
             panel.orderFrontRegardless()
             panel.makeKey()
             NSApp.activate(ignoringOtherApps: true)
@@ -1347,16 +1427,10 @@ final class CycleIntentionOverlayController {
     }
 
     private func computeTargetFrame(on screen: NSScreen) -> NSRect {
-        let width = model.panelWidth
-        var fittingHeight: CGFloat = 240
-        if let hosting = hostingView {
-            hosting.frame = NSRect(x: 0, y: 0, width: width, height: 10)
-            hosting.layoutSubtreeIfNeeded()
-            fittingHeight = hosting.fittingSize.height
-        }
+        let metrics = model.recomputeLayoutMetrics(maxAvailableScreenHeight: screen.visibleFrame.height)
         return OverlayDirectionBLayout.centeredUpperFrame(
-            panelWidth: width,
-            fittingHeight: fittingHeight,
+            panelWidth: metrics.panelWidth,
+            panelHeight: metrics.panelHeight,
             visibleScreenFrame: screen.visibleFrame
         )
     }
@@ -1366,13 +1440,16 @@ final class CycleIntentionOverlayController {
         let targetFrame = computeTargetFrame(on: screen)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if animated && !reduceMotion && panel.isVisible {
-            NSAnimationContext.runAnimationGroup { ctx in
+            NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.16
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 panel.animator().setFrame(targetFrame, display: true)
-            }
+            }, completionHandler: { [weak panel] in
+                panel?.invalidateShadow()
+            })
         } else {
             panel.setFrame(targetFrame, display: true)
+            panel.invalidateShadow()
         }
     }
 
@@ -1465,7 +1542,7 @@ final class CycleIntentionOverlayController {
             let isEditingText = self.isFirstResponderTextInput(in: panel)
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-            // Cmd+Z: 5-second Undo whenever Undo is active (even if focus moved)
+            // Cmd+Z: 5-second Undo whenever Undo is active
             if mods.contains(.command),
                !mods.contains(.shift),
                event.charactersIgnoringModifiers?.lowercased() == "z",

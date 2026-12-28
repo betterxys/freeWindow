@@ -543,33 +543,127 @@ func runProactiveTriageAndRulesTests() {
           afterRecall.activeCandidates.contains(where: { $0.id == "stale-1" }))
 
     // =========================================================================
-    // 6. Direction B Native Warm Card Layout Tokens & Positioning
+    // 6. Direction B Native Warm Card Layout Tokens, Unclipped Heights & Positioning
     // =========================================================================
-    check("Direction B locks morning width 560pt, cycle prompt width 480pt, and concentric radii 14pt -> 8pt",
-          OverlayDirectionBLayout.panelWidth(isMorningPlanner: true) == 560
-          && OverlayDirectionBLayout.panelWidth(isMorningPlanner: false) == 480
+    check("Direction B locks spacious widths (morning 620pt, cycle prompt 560pt) and concentric radii 14pt -> 8pt",
+          OverlayDirectionBLayout.panelWidth(isMorningPlanner: true) == 620
+          && OverlayDirectionBLayout.panelWidth(isMorningPlanner: false) == 560
           && OverlayDirectionBLayout.outerCornerRadius == 14
           && OverlayDirectionBLayout.rowHighlightCornerRadius == 8
           && OverlayDirectionBLayout.outerCornerRadius - OverlayDirectionBLayout.rowHorizontalInset
-              == OverlayDirectionBLayout.rowHighlightCornerRadius)
+              == OverlayDirectionBLayout.rowHighlightCornerRadius
+          && OverlayDirectionBLayout.titleFontSize == 16
+          && OverlayDirectionBLayout.rowFontSize >= 14.5
+          && OverlayDirectionBLayout.rowHeight >= 42
+          && OverlayDirectionBLayout.circleDiameter == 18
+          && OverlayDirectionBLayout.panelHorizontalPadding == 20)
+
+    // Verify 1 / 3 / 5 / 8 / 12 items in BOTH Morning Planner and Cycle Prompt modes
+    let standardScreenH: CGFloat = 1040
+    for isMorning in [true, false] {
+        let modeName = isMorning ? "Morning" : "CyclePrompt"
+        let expectedWidth: CGFloat = isMorning ? 620 : 560
+        for count in [1, 3, 5, 8] {
+            let m = OverlayDirectionBLayout.computeMetrics(
+                isMorningPlanner: isMorning,
+                itemCount: count,
+                hasSubtitle: !isMorning,
+                maxAvailableScreenHeight: standardScreenH
+            )
+            let minRequiredListH = CGFloat(count) * OverlayDirectionBLayout.rowHeight
+                + CGFloat(max(0, count - 1)) * OverlayDirectionBLayout.rowSpacing
+            check("Direction B \(modeName) \(count) items expands completely with zero clipping and no scrollbar",
+                  m.panelWidth == expectedWidth
+                  && !m.needsListScroll
+                  && m.listViewportHeight >= minRequiredListH
+                  && m.listViewportHeight == m.listContentHeight
+                  && m.panelHeight == ceil(m.headerHeight + m.listViewportHeight + m.addSectionHeight + m.footerHeight))
+        }
+
+        // 12 items (> 8) caps list viewport at 8 rows and enables internal scrolling
+        let m12 = OverlayDirectionBLayout.computeMetrics(
+            isMorningPlanner: isMorning,
+            itemCount: 12,
+            hasSubtitle: !isMorning,
+            maxAvailableScreenHeight: standardScreenH
+        )
+        let m8 = OverlayDirectionBLayout.computeMetrics(
+            isMorningPlanner: isMorning,
+            itemCount: 8,
+            hasSubtitle: !isMorning,
+            maxAvailableScreenHeight: standardScreenH
+        )
+        check("Direction B \(modeName) 12 items activates smooth internal scrolling at 8-row viewport cap",
+              m12.needsListScroll
+              && m12.listViewportHeight == m8.listViewportHeight
+              && m12.listContentHeight > m12.listViewportHeight
+              && m12.panelHeight == m8.panelHeight)
+    }
+
+    // Verify target visual proportions for 5 items (380-420pt) and 8 items (520-560pt)
+    let cycle5 = OverlayDirectionBLayout.computeMetrics(
+        isMorningPlanner: false,
+        itemCount: 5,
+        hasSubtitle: true,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    let morning8 = OverlayDirectionBLayout.computeMetrics(
+        isMorningPlanner: true,
+        itemCount: 8,
+        hasSubtitle: false,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    let morning8WithTip = OverlayDirectionBLayout.computeMetrics(
+        isMorningPlanner: true,
+        itemCount: 8,
+        hasSubtitle: true,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    check("Direction B 5-item card lands comfortably in 380-420pt and 8-item card lands in 520-560pt",
+          cycle5.panelHeight >= 380 && cycle5.panelHeight <= 420
+          && morning8.panelHeight >= 520 && morning8.panelHeight <= 560
+          && morning8WithTip.panelHeight >= 520 && morning8WithTip.panelHeight <= 560)
+
+    // Verify expanding rules drawer increases total panel height cleanly without squashing the task list
+    let collapsedDrawer = OverlayDirectionBLayout.computeMetrics(
+        isMorningPlanner: true,
+        itemCount: 5,
+        hasSubtitle: false,
+        isRulesDrawerExpanded: false,
+        savedRuleCount: 3,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    let expandedDrawer = OverlayDirectionBLayout.computeMetrics(
+        isMorningPlanner: true,
+        itemCount: 5,
+        hasSubtitle: false,
+        isRulesDrawerExpanded: true,
+        savedRuleCount: 3,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    check("Direction B expanding rules drawer increments panel height cleanly without squeezing list rows",
+          expandedDrawer.rulesDrawerHeight > 0
+          && expandedDrawer.panelHeight == collapsedDrawer.panelHeight + expandedDrawer.rulesDrawerHeight
+          && expandedDrawer.listViewportHeight == collapsedDrawer.listViewportHeight
+          && !expandedDrawer.needsListScroll)
 
     let screenRect = CGRect(x: 0, y: 0, width: 1728, height: 1080)
     let upperFrame = OverlayDirectionBLayout.centeredUpperFrame(
         panelWidth: OverlayDirectionBLayout.morningPanelWidth,
-        fittingHeight: 420,
+        panelHeight: morning8.panelHeight,
         visibleScreenFrame: screenRect
     )
     check("Direction B places overlay horizontally centered in upper-middle band within screen bounds",
           abs(upperFrame.midX - screenRect.midX) <= 1.0
-          && upperFrame.width == 560
-          && upperFrame.height == 420
+          && upperFrame.width == 620
+          && upperFrame.height == morning8.panelHeight
           && upperFrame.maxY < screenRect.maxY - 100
           && upperFrame.minY >= 24)
 
     let smallScreen = CGRect(x: -1280, y: 0, width: 500, height: 420)
     let clampedFrame = OverlayDirectionBLayout.centeredUpperFrame(
         panelWidth: OverlayDirectionBLayout.morningPanelWidth,
-        fittingHeight: 620,
+        panelHeight: 620,
         visibleScreenFrame: smallScreen
     )
     check("Direction B clamps gracefully on compact or negative-coord external displays",

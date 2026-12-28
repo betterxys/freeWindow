@@ -1,14 +1,53 @@
 import Foundation
 import CoreGraphics
 
-/// Pure geometric tokens and positioning math for the Direction B
+/// Deterministic layout metrics computed for a specific overlay state so SwiftUI
+/// never suffers from `NSHostingView` + `ScrollView` intrinsic-height collapse.
+public struct OverlayDirectionBMetrics: Equatable, Sendable {
+    public let panelWidth: CGFloat
+    public let headerHeight: CGFloat
+    public let listContentHeight: CGFloat
+    public let listViewportHeight: CGFloat
+    public let needsListScroll: Bool
+    public let hintHeight: CGFloat
+    public let addSectionHeight: CGFloat
+    public let rulesDrawerHeight: CGFloat
+    public let footerHeight: CGFloat
+    public let panelHeight: CGFloat
+
+    public init(
+        panelWidth: CGFloat,
+        headerHeight: CGFloat,
+        listContentHeight: CGFloat,
+        listViewportHeight: CGFloat,
+        needsListScroll: Bool,
+        hintHeight: CGFloat,
+        addSectionHeight: CGFloat,
+        rulesDrawerHeight: CGFloat,
+        footerHeight: CGFloat,
+        panelHeight: CGFloat
+    ) {
+        self.panelWidth = panelWidth
+        self.headerHeight = headerHeight
+        self.listContentHeight = listContentHeight
+        self.listViewportHeight = listViewportHeight
+        self.needsListScroll = needsListScroll
+        self.hintHeight = hintHeight
+        self.addSectionHeight = addSectionHeight
+        self.rulesDrawerHeight = rulesDrawerHeight
+        self.footerHeight = footerHeight
+        self.panelHeight = panelHeight
+    }
+}
+
+/// Pure geometric tokens and deterministic sizing math for the Direction B
 /// ("Things 3 + Spotlight" warm native card) overlay in both modes:
-/// - Morning Priority & Order Planner ("今日顺序", 560pt wide)
-/// - Per-Cycle Proactive Recommendation ("开局确认", 480pt wide)
+/// - Morning Priority & Order Planner ("今日顺序", 620pt wide)
+/// - Per-Cycle Proactive Recommendation ("开局确认", 560pt wide)
 public enum OverlayDirectionBLayout {
     // MARK: - Panel Widths
-    public static let morningPanelWidth: CGFloat = 560
-    public static let cyclePromptPanelWidth: CGFloat = 480
+    public static let morningPanelWidth: CGFloat = 620
+    public static let cyclePromptPanelWidth: CGFloat = 560
 
     // MARK: - Concentric Corner Radii (outer - horizontalInset == rowHighlight)
     public static let outerCornerRadius: CGFloat = 14
@@ -17,47 +56,133 @@ public enum OverlayDirectionBLayout {
     public static let kbdCornerRadius: CGFloat = 4
     public static let iconButtonCornerRadius: CGFloat = 6
 
-    // MARK: - Row & Chrome Heights
-    public static let rowHeight: CGFloat = 39
-    public static let rowSpacing: CGFloat = 2
-    public static let addRowHeight: CGFloat = 38
-    public static let footerHeight: CGFloat = 34
-    public static let morningMaxVisibleRows: Int = 8
-    public static let cyclePromptMaxVisibleRows: Int = 4
-    public static let minPanelHeight: CGFloat = 196
-    public static let maxPanelHeight: CGFloat = 540
+    // MARK: - Spacious Padding, Row & Chrome Heights
+    public static let panelHorizontalPadding: CGFloat = 20
+    public static let rowInnerHorizontalPadding: CGFloat = panelHorizontalPadding - rowHorizontalInset // 14pt -> exact 20pt visual alignment
+    public static let rowHeight: CGFloat = 44
+    public static let rowSpacing: CGFloat = 3
+    public static let listVerticalPadding: CGFloat = 4
+    public static let inlineEditExtraHeight: CGFloat = 36
+
+    public static let headerHeightNoSubtitle: CGFloat = 50
+    public static let headerHeightWithSubtitle: CGFloat = 70
+    public static let addRowHeight: CGFloat = 42
+    public static let addSectionHeight: CGFloat = 52 // 42 + top 2 + bottom 8
+    public static let hintRowHeight: CGFloat = 24
+    public static let footerHeight: CGFloat = 42
+
+    // Rules drawer deterministic heights
+    public static let rulesDrawerBaseHeight: CGFloat = 44
+    public static let rulesDrawerEmptyContentHeight: CGFloat = 26
+    public static let rulesDrawerRowHeight: CGFloat = 30
+    public static let rulesDrawerRowSpacing: CGFloat = 4
+    public static let rulesDrawerMaxVisibleRows: Int = 4
+
+    /// Up to 8 items always expand completely with zero clipping and zero scrollbar
+    /// in BOTH Morning Planner and Cycle Prompt modes.
+    public static let maxUnscrolledRows: Int = 8
+    public static let minPanelHeight: CGFloat = 192
+    public static let defaultScreenEdgeMargin: CGFloat = 24
 
     // MARK: - Typography & Control Sizes
-    public static let titleFontSize: CGFloat = 13.5
-    public static let rowFontSize: CGFloat = 14
-    public static let metaFontSize: CGFloat = 11
+    public static let titleFontSize: CGFloat = 16
+    public static let rowFontSize: CGFloat = 14.5
+    public static let metaFontSize: CGFloat = 12
     public static let kbdFontSize: CGFloat = 11
-    public static let circleDiameter: CGFloat = 16
-    public static let hoverButtonSize: CGFloat = 22
-    public static let symbolSize: CGFloat = 13
+    public static let circleDiameter: CGFloat = 18
+    public static let hoverButtonSize: CGFloat = 24
+    public static let symbolSize: CGFloat = 13.5
 
     public static func panelWidth(isMorningPlanner: Bool) -> CGFloat {
         isMorningPlanner ? morningPanelWidth : cyclePromptPanelWidth
     }
 
-    /// Maximum scrollable list area height before internal vertical scrolling kicks in.
-    public static func maxListHeight(isMorningPlanner: Bool) -> CGFloat {
-        let maxRows = CGFloat(isMorningPlanner ? morningMaxVisibleRows : cyclePromptMaxVisibleRows)
-        return maxRows * rowHeight + max(0, maxRows - 1) * rowSpacing
+    /// Exact natural height required to render `itemCount` rows without clipping.
+    public static func fullListContentHeight(itemCount: Int, isEditingAnyRow: Bool = false) -> CGFloat {
+        let effectiveRows = max(1, itemCount) // 0 items still shows one calm empty-state row
+        let rowsHeight = CGFloat(effectiveRows) * rowHeight
+            + CGFloat(max(0, effectiveRows - 1)) * rowSpacing
+            + listVerticalPadding
+        return rowsHeight + (isEditingAnyRow && itemCount > 0 ? inlineEditExtraHeight : 0)
+    }
+
+    /// Exact height for up to `maxUnscrolledRows` (8) rows before scrolling activates.
+    public static func maxUnscrolledListHeight(isEditingAnyRow: Bool = false) -> CGFloat {
+        fullListContentHeight(itemCount: maxUnscrolledRows, isEditingAnyRow: isEditingAnyRow)
+    }
+
+    /// Exact height for the collapsible rules drawer.
+    public static func rulesDrawerHeight(isExpanded: Bool, savedRuleCount: Int) -> CGFloat {
+        guard isExpanded else { return 0 }
+        if savedRuleCount <= 0 {
+            return rulesDrawerBaseHeight + rulesDrawerEmptyContentHeight
+        }
+        let visibleRules = min(savedRuleCount, rulesDrawerMaxVisibleRows)
+        let listH = CGFloat(visibleRules) * rulesDrawerRowHeight
+            + CGFloat(max(0, visibleRules - 1)) * rulesDrawerRowSpacing
+        return rulesDrawerBaseHeight + listH + 8
+    }
+
+    /// Computes complete deterministic panel & list viewport metrics.
+    /// Guarantees: for `itemCount <= 8` (when screen height allows),
+    /// `listViewportHeight == listContentHeight` and `needsListScroll == false`.
+    public static func computeMetrics(
+        isMorningPlanner: Bool,
+        itemCount: Int,
+        hasSubtitle: Bool,
+        hasHint: Bool = false,
+        isEditingAnyRow: Bool = false,
+        isRulesDrawerExpanded: Bool = false,
+        savedRuleCount: Int = 0,
+        maxAvailableScreenHeight: CGFloat? = nil
+    ) -> OverlayDirectionBMetrics {
+        let width = panelWidth(isMorningPlanner: isMorningPlanner)
+        let headerH = hasSubtitle ? headerHeightWithSubtitle : headerHeightNoSubtitle
+        let hintH = hasHint ? hintRowHeight : 0
+        let drawerH = rulesDrawerHeight(isExpanded: isRulesDrawerExpanded, savedRuleCount: savedRuleCount)
+        let chromeH = headerH + hintH + addSectionHeight + drawerH + footerHeight
+
+        let fullContentH = fullListContentHeight(itemCount: itemCount, isEditingAnyRow: isEditingAnyRow)
+        let capByRowLimit = maxUnscrolledListHeight(isEditingAnyRow: isEditingAnyRow)
+        var targetViewportH = itemCount <= maxUnscrolledRows ? fullContentH : min(fullContentH, capByRowLimit)
+
+        if let maxScreenH = maxAvailableScreenHeight {
+            let maxPanelH = max(minPanelHeight, floor(maxScreenH - defaultScreenEdgeMargin * 2))
+            let maxViewportByScreen = max(rowHeight * 2 + listVerticalPadding, maxPanelH - chromeH)
+            if targetViewportH > maxViewportByScreen {
+                targetViewportH = maxViewportByScreen
+            }
+        }
+
+        let needsScroll = fullContentH > targetViewportH + 0.5
+        let totalHeight = max(minPanelHeight, ceil(chromeH + targetViewportH))
+
+        return OverlayDirectionBMetrics(
+            panelWidth: width,
+            headerHeight: headerH,
+            listContentHeight: fullContentH,
+            listViewportHeight: ceil(targetViewportH),
+            needsListScroll: needsScroll,
+            hintHeight: hintH,
+            addSectionHeight: addSectionHeight,
+            rulesDrawerHeight: drawerH,
+            footerHeight: footerHeight,
+            panelHeight: totalHeight
+        )
     }
 
     /// Computes a Spotlight-inspired upper-center frame inside `visibleScreenFrame`
-    /// (~21% down from the top of the visible frame), clamped cleanly within screen bounds.
+    /// (~18% down from the top of the visible frame), clamped cleanly within screen bounds.
     public static func centeredUpperFrame(
         panelWidth: CGFloat,
-        fittingHeight: CGFloat,
+        panelHeight: CGFloat,
         visibleScreenFrame: CGRect,
-        topOffsetRatio: CGFloat = 0.21,
-        edgeMargin: CGFloat = 24
+        topOffsetRatio: CGFloat = 0.18,
+        edgeMargin: CGFloat = defaultScreenEdgeMargin
     ) -> CGRect {
         let clampedWidth = min(panelWidth, max(320, visibleScreenFrame.width - edgeMargin * 2))
-        let maxAllowedHeight = min(maxPanelHeight, max(minPanelHeight, visibleScreenFrame.height - edgeMargin * 2))
-        let clampedHeight = max(minPanelHeight, min(maxAllowedHeight, ceil(fittingHeight)))
+        let maxAllowedHeight = max(minPanelHeight, visibleScreenFrame.height - edgeMargin * 2)
+        let clampedHeight = max(minPanelHeight, min(maxAllowedHeight, ceil(panelHeight)))
 
         let x = round(visibleScreenFrame.midX - clampedWidth / 2.0)
         let preferredTopInset = round(visibleScreenFrame.height * topOffsetRatio)
