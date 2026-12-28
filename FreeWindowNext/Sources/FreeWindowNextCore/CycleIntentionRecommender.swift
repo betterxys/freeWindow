@@ -33,6 +33,8 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
     /// Original un-summarized full title when `title` holds a promoted compact line,
     /// preserved for lossless hover tooltip, QuickSwitcher search, and zero-rebound triage dedup.
     public let originalTitle: String?
+    /// Recording/source anchor date (`YYYY-MM-DD`) used for display-time relative date annotation (`明天（12/29）`).
+    public let sourceDateISO: String?
 
     public init(
         id: String,
@@ -52,7 +54,8 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         isFormalTodo: Bool = false,
         displayTitle: String? = nil,
         displaySummary: String? = nil,
-        originalTitle: String? = nil
+        originalTitle: String? = nil,
+        sourceDateISO: String? = nil
     ) {
         let cleanTitle = MemoryHubContextLoader.sanitizeShortText(title, maxLength: 60)
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -83,12 +86,13 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         self.displayTitle = displayTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.displaySummary = displaySummary?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.originalTitle = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.sourceDateISO = sourceDateISO?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     }
 
     enum CodingKeys: String, CodingKey {
         case id, taskID, title, shortLabel, reason, nextStep, project, priority, aliases, source, score
         case priorityTier, urgencyScore, importanceScore, isFormalTodo
-        case displayTitle, displaySummary, originalTitle
+        case displayTitle, displaySummary, originalTitle, sourceDateISO
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,6 +115,7 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         let displayTitle = try? c.decodeIfPresent(String.self, forKey: .displayTitle)
         let displaySummary = try? c.decodeIfPresent(String.self, forKey: .displaySummary)
         let originalTitle = try? c.decodeIfPresent(String.self, forKey: .originalTitle)
+        let sourceDateISO = try? c.decodeIfPresent(String.self, forKey: .sourceDateISO)
         self.init(
             id: id,
             taskID: taskID,
@@ -129,13 +134,20 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             isFormalTodo: isFormalTodo,
             displayTitle: displayTitle,
             displaySummary: displaySummary,
-            originalTitle: originalTitle
+            originalTitle: originalTitle,
+            sourceDateISO: sourceDateISO
         )
     }
 
     /// Underlying un-summarized full title for lossless tooltips, triage dedup, and search.
     public var canonicalOriginalTitle: String {
         originalTitle ?? title
+    }
+
+    /// Parsed recording anchor date for deterministic relative-date resolution.
+    public func resolvedSourceAnchorDate(timeZone: TimeZone = .current) -> Date? {
+        guard let raw = sourceDateISO, !raw.isEmpty else { return nil }
+        return MemoryHubFreshness.parseFullDate(raw, timeZone: timeZone)
     }
 
     /// Resolved two-part compact presentation (`<=5` unit title + concise summary).
@@ -160,7 +172,10 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         CandidateSummaryEngine.stableHash(title: canonicalOriginalTitle, nextStep: nextStep)
     }
 
-    public func withCompactSummary(_ summary: CandidateCompactSummary) -> IntentionCandidate {
+    public func withCompactSummary(
+        _ summary: CandidateCompactSummary,
+        sourceDateISO: String? = nil
+    ) -> IntentionCandidate {
         IntentionCandidate(
             id: id,
             taskID: taskID,
@@ -179,7 +194,8 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             isFormalTodo: isFormalTodo,
             displayTitle: summary.title,
             displaySummary: summary.summary.isEmpty ? nil : summary.summary,
-            originalTitle: originalTitle
+            originalTitle: originalTitle,
+            sourceDateISO: sourceDateISO ?? self.sourceDateISO
         )
     }
 
@@ -206,7 +222,8 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             isFormalTodo: isFormalTodo ?? self.isFormalTodo,
             displayTitle: displayTitle,
             displaySummary: displaySummary,
-            originalTitle: originalTitle
+            originalTitle: originalTitle,
+            sourceDateISO: sourceDateISO
         )
     }
 
@@ -229,7 +246,8 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
             isFormalTodo: flag,
             displayTitle: displayTitle,
             displaySummary: displaySummary,
-            originalTitle: originalTitle
+            originalTitle: originalTitle,
+            sourceDateISO: sourceDateISO
         )
     }
 }

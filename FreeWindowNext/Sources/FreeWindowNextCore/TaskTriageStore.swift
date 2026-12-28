@@ -1440,17 +1440,24 @@ public final class TaskTriageStore {
             priority: String,
             nextStep: String,
             isCustom: Bool,
-            status: SearchableTaskItem.AvailabilityStatus
+            status: SearchableTaskItem.AvailabilityStatus,
+            anchorDate: Date? = nil
         ) {
             let key = TaskTriageState.normalizeKey(id)
             guard seen.insert(key).inserted else { return }
             let hash = CandidateSummaryEngine.stableHash(title: title, nextStep: nextStep.isEmpty ? nil : nextStep)
-            let compact = summaryCache?.lookupInMemoryOnly(hash: hash, now: referenceDate)
+            let baseCompact = summaryCache?.lookupInMemoryOnly(hash: hash, now: referenceDate)
                 ?? CandidateSummaryEngine.summarizeDeterministic(
                     rawTitle: title,
                     nextStep: nextStep.isEmpty ? nil : nextStep,
                     project: project.isEmpty ? nil : project
                 )
+            let compact = CandidateSummaryEngine.annotateRelativeDates(
+                in: baseCompact,
+                anchorDate: anchorDate,
+                now: referenceDate,
+                timeZone: timeZone
+            )
             items.append(SearchableTaskItem(
                 id: id,
                 title: title,
@@ -1474,7 +1481,8 @@ public final class TaskTriageStore {
                 priority: c.priority ?? "P1",
                 nextStep: c.nextStep ?? "",
                 isCustom: c.id.hasPrefix("local:"),
-                status: .active
+                status: .active,
+                anchorDate: c.resolvedAnchorDate(timeZone: timeZone)
             )
         }
 

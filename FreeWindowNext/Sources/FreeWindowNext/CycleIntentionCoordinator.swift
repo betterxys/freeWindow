@@ -34,6 +34,7 @@ final class CycleIntentionCoordinator {
         qos: .userInitiated
     )
     private var cachedSnapshot: TaskBoardCachedSnapshot?
+    private var cachedSnapshotDayKey: String?
     private var asyncRefreshGeneration: UInt64 = 0
     private var prebuiltPresentationSnapshot: (snapshot: TaskBoardCachedSnapshot, highPriorityIDs: [String])?
 
@@ -542,9 +543,30 @@ final class CycleIntentionCoordinator {
         )?.ruleConditionDescription
 
         if let cached = cachedSnapshot {
+            let todayKey = MemoryHubFreshness.dayKey(for: nowDate)
+            let freshRecommended: [IntentionCandidate]
+            if cachedSnapshotDayKey != todayKey {
+                // Midnight crossed since snapshot was cached: re-annotate relative dates purely in memory (< 0.5 ms).
+                freshRecommended = cached.recommendedCandidates.map { cand in
+                    let base = summaryCacheStore.lookupInMemoryOnly(hash: cand.summaryCacheKey, now: nowDate)
+                        ?? CandidateSummaryEngine.summarizeDeterministic(
+                            rawTitle: cand.canonicalOriginalTitle,
+                            nextStep: cand.nextStep,
+                            project: cand.project
+                        )
+                    let annotated = CandidateSummaryEngine.annotateRelativeDates(
+                        in: base,
+                        anchorDate: cand.resolvedSourceAnchorDate(),
+                        now: nowDate
+                    )
+                    return cand.withCompactSummary(annotated)
+                }
+            } else {
+                freshRecommended = cached.recommendedCandidates
+            }
             let snapshot = TaskBoardCachedSnapshot(
                 formalTodos: cached.formalTodos,
-                recommendedCandidates: cached.recommendedCandidates,
+                recommendedCandidates: freshRecommended,
                 defaultVisibleRecommendedCount: defaultVisible,
                 pinnedIDs: cached.pinnedIDs,
                 savedRules: cached.savedRules,
@@ -697,6 +719,7 @@ final class CycleIntentionCoordinator {
                     guard let self else { return }
                     guard generation == self.asyncRefreshGeneration else { return }
                     self.cachedSnapshot = snapshot
+                    self.cachedSnapshotDayKey = MemoryHubFreshness.dayKey(for: nowDate)
                     self.lastPresentedWorkspaceSignal = signal
                     if !plan.highPriorityCandidateIDs.isEmpty {
                         var merged = Set(self.lastPresentedHighPriorityIDs)
@@ -724,11 +747,17 @@ final class CycleIntentionCoordinator {
                         DispatchQueue.main.async { [weak self] in
                             guard let self else { return }
                             guard generation == self.asyncRefreshGeneration else { return }
+                            let applyDate = Date()
                             let baseSnap = self.cachedSnapshot ?? snapshot
                             let updatedRecommended = baseSnap.recommendedCandidates.map { cand -> IntentionCandidate in
                                 let key = cand.summaryCacheKey
                                 if let refined = refinedByHash[key] {
-                                    return cand.withCompactSummary(refined)
+                                    let annotated = CandidateSummaryEngine.annotateRelativeDates(
+                                        in: refined,
+                                        anchorDate: cand.resolvedSourceAnchorDate(),
+                                        now: applyDate
+                                    )
+                                    return cand.withCompactSummary(annotated)
                                 }
                                 return cand
                             }
@@ -742,6 +771,7 @@ final class CycleIntentionCoordinator {
                                 rhythmTip: baseSnap.rhythmTip
                             )
                             self.cachedSnapshot = refinedSnapshot
+                            self.cachedSnapshotDayKey = MemoryHubFreshness.dayKey(for: applyDate)
                             guard self.overlayController.isVisible else { return }
                             let combined = refinedSnapshot.formalTodos + refinedSnapshot.recommendedCandidates
                             self.stateMachine.updateActiveCandidates(combined, at: Date().timeIntervalSince1970)

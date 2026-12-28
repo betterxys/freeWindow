@@ -72,6 +72,24 @@ public struct MemoryHubTaskCandidate: Codable, Equatable, Sendable {
         derivedKind != nil
     }
 
+    /// Resolves the task's best recorded anchor date (`derivedDay -> sourceDay -> effectiveDateISO -> updatedAt`)
+    /// so relative date expressions ("明天", "周三") resolve relative to when the task was recorded.
+    public func resolvedAnchorDate(timeZone: TimeZone = .current) -> Date? {
+        for raw in [derivedDay, sourceDay, effectiveDateISO, updatedAt] {
+            guard let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            if let parsed = MemoryHubFreshness.parseFullDate(text, timeZone: timeZone) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    /// Canonical `YYYY-MM-DD` day key for the task's resolved anchor date, if available.
+    public func resolvedAnchorDayKey(timeZone: TimeZone = .current) -> String? {
+        guard let anchor = resolvedAnchorDate(timeZone: timeZone) else { return nil }
+        return MemoryHubFreshness.dayKey(for: anchor, timeZone: timeZone)
+    }
+
     /// Compact <=12-char display tag suitable for FreeWindowNext UI & PetHUD.
     /// Truncates strictly at semantic word boundaries (Chinese/English via `CFStringTokenizer`)
     /// so titles like `"Agent 高打断用户个性化实验"` become `"Agent 高打断用户"` instead of `"Agent 高打断用户个"`.

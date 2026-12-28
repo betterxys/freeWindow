@@ -191,19 +191,38 @@ public enum ProactiveCyclePlanner {
             uniqueKeysWithValues: activeTasks.map { (TaskTriageState.normalizeKey($0.id), $0) }
         )
 
-        func resolveCompactSummary(rawTitle: String, nextStep: String?, project: String?) -> CandidateCompactSummary {
+        func resolveCompactSummary(
+            rawTitle: String,
+            nextStep: String?,
+            project: String?,
+            anchorDate: Date?
+        ) -> CandidateCompactSummary {
+            let base: CandidateCompactSummary
             if let cache = summaryCache {
                 let hash = CandidateSummaryEngine.stableHash(title: rawTitle, nextStep: nextStep)
                 if let cached = allowDiskCacheRead
                     ? cache.lookup(hash: hash, now: input.now)
                     : cache.lookupInMemoryOnly(hash: hash, now: input.now) {
-                    return cached
+                    base = cached
+                } else {
+                    base = CandidateSummaryEngine.summarizeDeterministic(
+                        rawTitle: rawTitle,
+                        nextStep: nextStep,
+                        project: project
+                    )
                 }
+            } else {
+                base = CandidateSummaryEngine.summarizeDeterministic(
+                    rawTitle: rawTitle,
+                    nextStep: nextStep,
+                    project: project
+                )
             }
-            return CandidateSummaryEngine.summarizeDeterministic(
-                rawTitle: rawTitle,
-                nextStep: nextStep,
-                project: project
+            return CandidateSummaryEngine.annotateRelativeDates(
+                in: base,
+                anchorDate: anchorDate,
+                now: input.now,
+                timeZone: input.timeZone
             )
         }
 
@@ -274,10 +293,17 @@ public enum ProactiveCyclePlanner {
         var seenNormTitles: Set<String> = []
 
         for cand in rawPool {
+            let key = TaskTriageState.normalizeKey(cand.taskID ?? cand.id)
+            let rawTask = activeTaskLookup[key]
+            let anchorDate = rawTask?.resolvedAnchorDate(timeZone: input.timeZone)
+                ?? cand.resolvedSourceAnchorDate(timeZone: input.timeZone)
+            let anchorDayISO = rawTask?.resolvedAnchorDayKey(timeZone: input.timeZone)
+                ?? cand.sourceDateISO
             let compact = resolveCompactSummary(
                 rawTitle: cand.title,
                 nextStep: cand.nextStep,
-                project: cand.project
+                project: cand.project,
+                anchorDate: anchorDate
             )
             let compactLine = compact.formattedLine
 
@@ -299,7 +325,6 @@ public enum ProactiveCyclePlanner {
                 onDayKey: todayKey
             ) else { continue }
 
-            let key = TaskTriageState.normalizeKey(cand.taskID ?? cand.id)
             let normTitle = TaskTriageState.normalizeTitleKey(cand.title)
             let normCompact = TaskTriageState.normalizeTitleKey(compactLine)
             guard seenIDs.insert(key).inserted,
@@ -310,9 +335,8 @@ public enum ProactiveCyclePlanner {
 
             let enriched: IntentionCandidate
             if cand.priorityTier != nil {
-                enriched = cand.markedAsFormalTodo(false).withCompactSummary(compact)
+                enriched = cand.markedAsFormalTodo(false).withCompactSummary(compact, sourceDateISO: anchorDayISO)
             } else {
-                let rawTask = activeTaskLookup[key]
                 let matchesWS: Bool = {
                     if cand.source == .activeWorkspace { return true }
                     guard let ws = normActiveWS, ws.count >= 3 else { return false }
@@ -341,7 +365,7 @@ public enum ProactiveCyclePlanner {
                 )
                 enriched = cand
                     .withPriorityAssessment(assessment, adjustedScore: assessment.compositeScore, isFormalTodo: false)
-                    .withCompactSummary(compact)
+                    .withCompactSummary(compact, sourceDateISO: anchorDayISO)
             }
             recommended.append(enriched)
         }

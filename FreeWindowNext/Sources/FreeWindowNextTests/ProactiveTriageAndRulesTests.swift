@@ -1834,4 +1834,156 @@ func runProactiveTriageAndRulesTests() {
     } catch {
         check("Legacy cache invalidation test setup succeeded", false)
     }
+
+    // --- 11. Deterministic Display-Time Relative Date Annotation (`明天（12/29）`) ---
+    let monDec28 = makeDate(2026, 12, 28, 10, 0) // Monday 2026-12-28
+    let tueDec29 = makeDate(2026, 12, 29, 10, 0) // Tuesday 2026-12-29
+    let wedDec30 = makeDate(2026, 12, 30, 10, 0) // Wednesday 2026-12-30
+    let thuDec31 = makeDate(2026, 12, 31, 10, 0) // Thursday 2026-12-31
+    let monJan04 = makeDate(2027, 1, 4, 10, 0)   // Monday 2027-01-04
+    let feb28 = makeDate(2026, 2, 28, 10, 0)     // Non-leap year Feb 28
+
+    // 11a. Standard relative day words (same-day anchor)
+    check("Today / tonight / tomorrow / day-after / yesterday annotate with full-width （M/d）",
+          RelativeDateAnnotator.annotate("今天完成灰度检查", anchorDate: monDec28, now: monDec28, timeZone: tz) == "今天（12/28）完成灰度检查"
+          && RelativeDateAnnotator.annotate("今晚发布监控脚本", anchorDate: monDec28, now: monDec28, timeZone: tz) == "今晚（12/28）发布监控脚本"
+          && RelativeDateAnnotator.annotate("2.4 灰度方案明天 20:00 切流", anchorDate: monDec28, now: monDec28, timeZone: tz) == "2.4 灰度方案明天（12/29） 20:00 切流"
+          && RelativeDateAnnotator.annotate("明晚 20:00 演练", anchorDate: monDec28, now: monDec28, timeZone: tz) == "明晚（12/29） 20:00 演练"
+          && RelativeDateAnnotator.annotate("后天验收接口", anchorDate: monDec28, now: monDec28, timeZone: tz) == "后天（12/30）验收接口"
+          && RelativeDateAnnotator.annotate("大后天复盘", anchorDate: monDec28, now: monDec28, timeZone: tz) == "大后天（12/31）复盘"
+          && RelativeDateAnnotator.annotate("昨晚告警排查", anchorDate: monDec28, now: monDec28, timeZone: tz) == "昨晚（12/27）告警排查")
+
+    // 11b. Specific weekdays vs vague "本周 / 下周"
+    check("Specific weekdays resolve precisely and vague 本周/下周 stay untouched",
+          RelativeDateAnnotator.annotate("周三前交付灰度报告", anchorDate: monDec28, now: monDec28, timeZone: tz) == "周三（12/30）前交付灰度报告"
+          && RelativeDateAnnotator.annotate("本周三评审", anchorDate: monDec28, now: monDec28, timeZone: tz) == "本周三（12/30）评审"
+          && RelativeDateAnnotator.annotate("星期三联调", anchorDate: monDec28, now: monDec28, timeZone: tz) == "星期三（12/30）联调"
+          && RelativeDateAnnotator.annotate("下周一上线", anchorDate: monDec28, now: monDec28, timeZone: tz) == "下周一（1/4）上线"
+          && RelativeDateAnnotator.annotate("下周二复盘", anchorDate: monDec28, now: monDec28, timeZone: tz) == "下周二（1/5）复盘"
+          && RelativeDateAnnotator.annotate("本周完成指标治理", anchorDate: monDec28, now: monDec28, timeZone: tz) == "本周完成指标治理"
+          && RelativeDateAnnotator.annotate("下周启动压测", anchorDate: monDec28, now: monDec28, timeZone: tz) == "下周启动压测")
+
+    // 11c. Cross-month and cross-year Calendar arithmetic (12/31 -> 1/1, Feb 28 -> 3/1)
+    check("Cross-year and cross-month relative dates compute accurately via Calendar",
+          RelativeDateAnnotator.annotate("明天发版", anchorDate: thuDec31, now: thuDec31, timeZone: tz) == "明天（1/1）发版"
+          && RelativeDateAnnotator.annotate("后天回归", anchorDate: thuDec31, now: thuDec31, timeZone: tz) == "后天（1/2）回归"
+          && RelativeDateAnnotator.annotate("明天切流", anchorDate: feb28, now: feb28, timeZone: tz) == "明天（3/1）切流")
+
+    // 11d. Stale recording anchor date prevents mislabeling past "明天" as future
+    check("Task written on 12/28 saying '明天' dynamically shifts to 今天(12/29) on 12/29, 昨天(12/29) on 12/30, and 12/29 on 12/31",
+          RelativeDateAnnotator.annotate("明天 20:00 切流", anchorDate: monDec28, now: monDec28, timeZone: tz) == "明天（12/29） 20:00 切流"
+          && RelativeDateAnnotator.annotate("明天 20:00 切流", anchorDate: monDec28, now: tueDec29, timeZone: tz) == "今天（12/29） 20:00 切流"
+          && RelativeDateAnnotator.annotate("明天 20:00 切流", anchorDate: monDec28, now: wedDec30, timeZone: tz) == "昨天（12/29） 20:00 切流"
+          && RelativeDateAnnotator.annotate("明天 20:00 切流", anchorDate: monDec28, now: thuDec31, timeZone: tz) == "12/29 20:00 切流"
+          && RelativeDateAnnotator.annotate("明晚发版", anchorDate: monDec28, now: tueDec29, timeZone: tz) == "今晚（12/29）发版"
+          && RelativeDateAnnotator.annotate("明晚发版", anchorDate: monDec28, now: wedDec30, timeZone: tz) == "昨晚（12/29）发版"
+          && RelativeDateAnnotator.annotate("明晚发版", anchorDate: monDec28, now: thuDec31, timeZone: tz) == "12/29晚发版"
+          && RelativeDateAnnotator.annotate("下周一联调", anchorDate: monDec28, now: monJan04, timeZone: tz) == "今天（1/4）联调")
+
+    // 11e. Anti-duplication guard (never double-annotates existing dates, never confuses version 2.4 with date)
+    check("Already-explicit dates are never duplicated while version decimals like 2.4 do not block annotation",
+          RelativeDateAnnotator.annotate("明天（12/29）20:00 切流", anchorDate: monDec28, now: monDec28, timeZone: tz) == "明天（12/29）20:00 切流"
+          && RelativeDateAnnotator.annotate("明天 12/29 20:00 切流", anchorDate: monDec28, now: monDec28, timeZone: tz) == "明天 12/29 20:00 切流"
+          && RelativeDateAnnotator.annotate("明天 12-29 切流", anchorDate: monDec28, now: monDec28, timeZone: tz) == "明天 12-29 切流"
+          && RelativeDateAnnotator.annotate("明天 12月29日 切流", anchorDate: monDec28, now: monDec28, timeZone: tz) == "明天 12月29日 切流")
+
+    // 11f. Post-trimming annotation is never truncated even on a near-limit 21-unit summary
+    let nearLimitCompact = CandidateCompactSummary(
+        title: "核心服务",
+        summary: "主网关接口兼容验证与灰度回归方案明天切流",
+        source: .deterministic
+    )
+    let annotatedNearLimit = CandidateSummaryEngine.annotateRelativeDates(
+        in: nearLimitCompact,
+        anchorDate: monDec28,
+        now: monDec28,
+        timeZone: tz
+    )
+    check("Appended （M/d） annotation is never truncated by summary length limit",
+          annotatedNearLimit.title == "核心服务"
+          && annotatedNearLimit.summary.hasSuffix("明天（12/29）切流"))
+
+    // 11g. End-to-end dual-section plan: anchor date resolution, promotion keeps date annotation, archive never rebounds
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("fw-rel-date-e2e-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let triageStore = TaskTriageStore(fileURL: tempDir.appendingPathComponent("task-triage.json"), timeZone: tz)
+        let summaryCache = CandidateSummaryCacheStore(fileURL: tempDir.appendingPathComponent("candidate-summaries.json"))
+
+        let freshCutoverTask = MemoryHubTaskCandidate(
+            id: "mh-reldate-fresh",
+            title: "安排主服务 2.4 灰度方案明天 20:00 切流 (alice)",
+            project: "core",
+            status: "OPEN",
+            updatedAt: "2026-12-28T09:00:00+08:00",
+            priority: "P1",
+            sourceDay: "2026-12-28"
+        )
+        let staleTwoDaysAgoTask = MemoryHubTaskCandidate(
+            id: "mh-reldate-stale",
+            title: "接口回归：明天完成压测指标核对（bob）",
+            project: "core",
+            status: "OPEN",
+            updatedAt: "2026-12-26T14:00:00+08:00",
+            priority: "P1",
+            derivedDay: "2026-12-26"
+        )
+
+        let plan = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [freshCutoverTask, staleTwoDaysAgoTask],
+                triageState: triageStore.loadState(),
+                now: monDec28,
+                timeZone: tz
+            ),
+            summaryCache: summaryCache,
+            allowDiskCacheRead: true
+        )
+        let freshCand = plan.recommendedCandidates.first(where: { $0.taskID == "mh-reldate-fresh" })
+        let staleCand = plan.recommendedCandidates.first(where: { $0.taskID == "mh-reldate-stale" })
+        check("Dual-section plan anchors fresh task to 12/28 -> 明天（12/29） and 12/26 task to 昨天（12/27）",
+              freshCand != nil
+              && (freshCand!.displaySummary ?? "").contains("明天（12/29）")
+              && staleCand != nil
+              && (staleCand!.displaySummary ?? "").contains("昨天（12/27）"))
+
+        if let freshCand {
+            _ = triageStore.promoteCandidateToFormalTodo(candidate: freshCand, insertAtTop: true, now: monDec28)
+            let planAfterPromote = ProactiveCyclePlanner.buildDualSectionPlan(
+                ProactiveCycleEvaluationInput(
+                    memoryHubTasks: [freshCutoverTask, staleTwoDaysAgoTask],
+                    triageState: triageStore.loadState(),
+                    now: monDec28,
+                    timeZone: tz
+                ),
+                summaryCache: summaryCache,
+                allowDiskCacheRead: true
+            )
+            let formal = planAfterPromote.formalTodos.first(where: { $0.taskID == "mh-reldate-fresh" })
+            check("Promoted item preserves 明天（12/29） in Today's Checklist and does not duplicate in recommendations",
+                  formal != nil
+                  && formal!.title.contains("明天（12/29）")
+                  && !planAfterPromote.recommendedCandidates.contains(where: { $0.taskID == "mh-reldate-fresh" }))
+
+            _ = triageStore.archiveTask(taskID: "mh-reldate-fresh", title: formal!.canonicalOriginalTitle, reason: "manual", now: monDec28)
+            let planAfterArchive = ProactiveCyclePlanner.buildDualSectionPlan(
+                ProactiveCycleEvaluationInput(
+                    memoryHubTasks: [freshCutoverTask, staleTwoDaysAgoTask],
+                    triageState: triageStore.loadState(),
+                    now: monDec28,
+                    timeZone: tz
+                ),
+                summaryCache: summaryCache,
+                allowDiskCacheRead: true
+            )
+            check("Archiving promoted date-annotated item never rebounds on refresh",
+                  planAfterArchive.formalTodos.isEmpty
+                  && !planAfterArchive.recommendedCandidates.contains(where: { $0.taskID == "mh-reldate-fresh" }))
+        }
+    } catch {
+        check("Relative date E2E test setup succeeded", false)
+    }
 }

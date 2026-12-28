@@ -394,6 +394,30 @@ public enum CandidateSummaryEngine {
         )
     }
 
+    /// Applies deterministic display-time relative-date annotation (`明天（12/29）`, `周三（12/30）`, etc.)
+    /// anchored to the task's recording date and dynamically recalculated against `now`.
+    /// Runs AFTER summary length trimming so appended `（M/d）` is never truncated, and keeps `title <= 5` units intact.
+    public static func annotateRelativeDates(
+        in compact: CandidateCompactSummary,
+        anchorDate: Date?,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> CandidateCompactSummary {
+        guard !compact.summary.isEmpty else { return compact }
+        let annotatedSummary = RelativeDateAnnotator.annotate(
+            compact.summary,
+            anchorDate: anchorDate ?? now,
+            now: now,
+            timeZone: timeZone
+        )
+        guard annotatedSummary != compact.summary else { return compact }
+        return CandidateCompactSummary(
+            title: compact.title,
+            summary: annotatedSummary,
+            source: compact.source
+        )
+    }
+
     /// Tolerantly parses batch JSON returned by the LLM (`[{"id":"...","title":"...","summary":"..."}]`
     /// or `{"items":[...]}` with optional markdown code fences).
     public static func parseLLMBatchJSON(_ rawContent: String) -> [String: (title: String, summary: String)] {
@@ -1033,6 +1057,287 @@ public enum CandidateSummaryEngine {
     private static func replaceMatches(in text: String, regex: NSRegularExpression, with replacement: String) -> String {
         let range = NSRange(location: 0, length: (text as NSString).length)
         return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+    }
+}
+
+// MARK: - Deterministic Relative Date Annotator (Display-Time Dynamic Calendar Resolution)
+
+/// Pure, zero-I/O calendar annotator converting relative Chinese date expressions
+/// (`今天`/`明天`/`明晚`/`后天`/`大后天`/`昨天`/`周三`/`本周三`/`星期三`/`下周一`...)
+/// into explicit full-width parenthesized `M/d` forms (`明天（12/29）`, `下周一（1/4）`).
+///
+/// Key correctness guarantee:
+/// 1. Anchors the relative word in the task text to the task's recording day (`anchorDate`) to compute the true `targetDate`.
+/// 2. Re-expresses `targetDate` dynamically relative to `now` so a "明天" written on 12/28 automatically becomes
+///    `今天（12/29）` on 12/29, `昨天（12/29）` on 12/30, and `12/29` thereafter — never mislabeling stale dates as future.
+/// 3. Never duplicates dates if the text already mentions that explicit `M/d` (`12/29`, `12-29`, `12月29日`, `（12/29）`).
+/// 4. Leaves vague non-specific ranges (`本周`, `下周` without a weekday) untouched.
+public enum RelativeDateAnnotator {
+    private enum TimeOfDaySuffix {
+        case none
+        case evening
+        case morning
+        case earlyMorning
+    }
+
+    private enum RelativeTokenKind {
+        case dayOffset(offset: Int, suffix: TimeOfDaySuffix, formalDay: Bool)
+        case weekday(prefix: String, weekdayISO: Int) // Monday=1 ... Sunday=7
+    }
+
+    private static let relativeDateRegex = try! NSRegularExpression(
+        pattern: #"(?:大后天|后天|后晚|明天|明晚|明早|明晨|明日|今天|今晚|今早|今日|昨天|昨晚|昨日|(?:本|这|下)?(?:周|星期|礼拜)[一二三四五六日天])"#,
+        options: []
+    )
+    private static let explicitClockAfterRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:\d{1,2}[:：]\d{2}|\d{1,2}\s*[点时])"#,
+        options: []
+    )
+    private static let immediateParenDateRegex = try! NSRegularExpression(
+        pattern: #"^\s*[（(]\s*\d{1,2}\s*[/\-月]\s*\d{1,2}日?\s*[）)]"#,
+        options: []
+    )
+
+    /// Annotates relative date expressions in `text` using `anchorDate` as when the text was recorded
+    /// and `now` as the current viewing date.
+    public static func annotate(
+        _ text: String,
+        anchorDate: Date,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> String {
+        guard !text.isEmpty else { return text }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let anchorDay = cal.startOfDay(for: anchorDate)
+        let nowDay = cal.startOfDay(for: now)
+
+        let ns = text as NSString
+        let matches = relativeDateRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+
+        var result = text
+        for match in matches.reversed() {
+            guard let range = Range(match.range, in: result) else { continue }
+            let word = String(result[range])
+            guard let kind = classifyToken(word) else { continue }
+
+            // Guard: if immediately followed by a parenthesized date like `明天（12/29）` or `明天(12/29)`, skip.
+            let trailingText = String(result[range.upperBound...])
+            let trailingNS = trailingText as NSString
+            if immediateParenDateRegex.firstMatch(in: trailingText, range: NSRange(location: 0, length: trailingNS.length)) != nil {
+                continue
+            }
+
+            guard let targetDay = resolveTargetDay(kind: kind, anchorDay: anchorDay, calendar: cal) else {
+                continue
+            }
+            let targetComps = cal.dateComponents([.month, .day], from: targetDay)
+            guard let month = targetComps.month, let day = targetComps.day else { continue }
+
+            // Guard: if the text already contains this exact explicit date (`12/29`, `12-29`, `12月29日`), do not duplicate.
+            if textAlreadyContainsExplicitDate(result, month: month, day: day) {
+                continue
+            }
+
+            let daysFromNow = cal.dateComponents([.day], from: nowDay, to: targetDay).day ?? 0
+            let hasClockRightAfter = explicitClockAfterRegex.firstMatch(
+                in: trailingText,
+                range: NSRange(location: 0, length: trailingNS.length)
+            ) != nil
+
+            let replacement = renderAnnotatedToken(
+                originalWord: word,
+                kind: kind,
+                targetDay: targetDay,
+                month: month,
+                day: day,
+                daysFromNow: daysFromNow,
+                nowDay: nowDay,
+                anchorDay: anchorDay,
+                hasClockRightAfter: hasClockRightAfter,
+                calendar: cal
+            )
+            result.replaceSubrange(range, with: replacement)
+        }
+        return result
+    }
+
+    private static func classifyToken(_ word: String) -> RelativeTokenKind? {
+        switch word {
+        case "大后天": return .dayOffset(offset: 3, suffix: .none, formalDay: false)
+        case "后天": return .dayOffset(offset: 2, suffix: .none, formalDay: false)
+        case "后晚": return .dayOffset(offset: 2, suffix: .evening, formalDay: false)
+        case "明天": return .dayOffset(offset: 1, suffix: .none, formalDay: false)
+        case "明日": return .dayOffset(offset: 1, suffix: .none, formalDay: true)
+        case "明晚": return .dayOffset(offset: 1, suffix: .evening, formalDay: false)
+        case "明早": return .dayOffset(offset: 1, suffix: .morning, formalDay: false)
+        case "明晨": return .dayOffset(offset: 1, suffix: .earlyMorning, formalDay: false)
+        case "今天": return .dayOffset(offset: 0, suffix: .none, formalDay: false)
+        case "今日": return .dayOffset(offset: 0, suffix: .none, formalDay: true)
+        case "今晚": return .dayOffset(offset: 0, suffix: .evening, formalDay: false)
+        case "今早": return .dayOffset(offset: 0, suffix: .morning, formalDay: false)
+        case "昨天": return .dayOffset(offset: -1, suffix: .none, formalDay: false)
+        case "昨日": return .dayOffset(offset: -1, suffix: .none, formalDay: true)
+        case "昨晚": return .dayOffset(offset: -1, suffix: .evening, formalDay: false)
+        default:
+            guard let lastChar = word.last, let wd = parseISOWeekday(lastChar) else { return nil }
+            let prefix: String
+            if word.hasPrefix("下") {
+                prefix = "下"
+            } else if word.hasPrefix("本") || word.hasPrefix("这") {
+                prefix = "本"
+            } else {
+                prefix = ""
+            }
+            return .weekday(prefix: prefix, weekdayISO: wd)
+        }
+    }
+
+    private static func parseISOWeekday(_ ch: Character) -> Int? {
+        switch ch {
+        case "一": return 1
+        case "二": return 2
+        case "三": return 3
+        case "四": return 4
+        case "五": return 5
+        case "六": return 6
+        case "日", "天": return 7
+        default: return nil
+        }
+    }
+
+    private static func isoWeekday(for date: Date, calendar: Calendar) -> Int {
+        // Foundation weekday: Sunday=1, Monday=2 ... Saturday=7 -> convert to Monday=1 ... Sunday=7
+        let wd = calendar.component(.weekday, from: date)
+        return wd == 1 ? 7 : (wd - 1)
+    }
+
+    private static func chineseWeekdayChar(for isoWD: Int) -> String {
+        switch isoWD {
+        case 1: return "一"
+        case 2: return "二"
+        case 3: return "三"
+        case 4: return "四"
+        case 5: return "五"
+        case 6: return "六"
+        default: return "日"
+        }
+    }
+
+    private static func resolveTargetDay(
+        kind: RelativeTokenKind,
+        anchorDay: Date,
+        calendar: Calendar
+    ) -> Date? {
+        switch kind {
+        case let .dayOffset(offset, _, _):
+            return calendar.date(byAdding: .day, value: offset, to: anchorDay)
+        case let .weekday(prefix, targetWD):
+            let anchorWD = isoWeekday(for: anchorDay, calendar: calendar)
+            let delta: Int
+            if prefix == "下" {
+                let daysToNextMonday = 8 - anchorWD
+                delta = daysToNextMonday + (targetWD - 1)
+            } else if prefix == "本" {
+                delta = targetWD - anchorWD
+            } else {
+                // Bare "周三" / "星期三": upcoming or same day within 0..6 days
+                delta = targetWD >= anchorWD ? (targetWD - anchorWD) : (targetWD - anchorWD + 7)
+            }
+            return calendar.date(byAdding: .day, value: delta, to: anchorDay)
+        }
+    }
+
+    private static func renderAnnotatedToken(
+        originalWord: String,
+        kind: RelativeTokenKind,
+        targetDay: Date,
+        month: Int,
+        day: Int,
+        daysFromNow: Int,
+        nowDay: Date,
+        anchorDay: Date,
+        hasClockRightAfter: Bool,
+        calendar: Calendar
+    ) -> String {
+        let md = "\(month)/\(day)"
+
+        switch kind {
+        case let .dayOffset(_, suffix, formalDay):
+            switch daysFromNow {
+            case 0:
+                switch suffix {
+                case .evening: return "今晚（\(md)）"
+                case .morning, .earlyMorning: return "今早（\(md)）"
+                case .none: return formalDay ? "今日（\(md)）" : "今天（\(md)）"
+                }
+            case 1:
+                switch suffix {
+                case .evening: return "明晚（\(md)）"
+                case .morning: return "明早（\(md)）"
+                case .earlyMorning: return "明晨（\(md)）"
+                case .none: return formalDay ? "明日（\(md)）" : "明天（\(md)）"
+                }
+            case 2:
+                switch suffix {
+                case .evening: return "后晚（\(md)）"
+                case .morning, .earlyMorning, .none: return "后天（\(md)）"
+                }
+            case 3:
+                return "大后天（\(md)）"
+            case -1:
+                switch suffix {
+                case .evening: return "昨晚（\(md)）"
+                case .morning, .earlyMorning, .none: return formalDay ? "昨日（\(md)）" : "昨天（\(md)）"
+                }
+            default:
+                // Stale past date (<= -2 days) or far future: render clean explicit M/d instead of a misleading relative word.
+                if !hasClockRightAfter {
+                    switch suffix {
+                    case .evening: return "\(md)晚"
+                    case .morning, .earlyMorning: return "\(md)早"
+                    case .none: return md
+                    }
+                }
+                return md
+            }
+
+        case let .weekday(prefix, targetWD):
+            // If the target date is already more than 1 day in the past, avoid misleading weekday wording like "周三" / "下周一".
+            if daysFromNow < -1 {
+                return md
+            }
+            // If originally written as "下周X" on an earlier week, check whether `now` has caught up to that week.
+            if prefix == "下" {
+                let nowWD = isoWeekday(for: nowDay, calendar: calendar)
+                let startOfNowWeek = calendar.date(byAdding: .day, value: -(nowWD - 1), to: nowDay) ?? nowDay
+                let startOfNextWeek = calendar.date(byAdding: .day, value: 7, to: startOfNowWeek) ?? nowDay
+                if targetDay < startOfNextWeek {
+                    switch daysFromNow {
+                    case 0: return "今天（\(md)）"
+                    case 1: return "明天（\(md)）"
+                    case -1: return "昨天（\(md)）"
+                    default: return "周\(chineseWeekdayChar(for: targetWD))（\(md)）"
+                    }
+                }
+            }
+            return "\(originalWord)（\(md)）"
+        }
+    }
+
+    /// Checks whether `text` already contains the explicit calendar date `(month, day)` in `M/d`, `M-d`, or `M月d日` format.
+    /// Deliberately excludes dot-separated decimals (`2.4`) so version numbers are never confused with dates.
+    private static func textAlreadyContainsExplicitDate(_ text: String, month: Int, day: Int) -> Bool {
+        let mPad = String(format: "%02d", month)
+        let dPad = String(format: "%02d", day)
+        let mPattern = month < 10 ? "(?:\(mPad)|\(month))" : "\(month)"
+        let dPattern = day < 10 ? "(?:\(dPad)|\(day))" : "\(day)"
+        let pattern = "(?<!\\d)\(mPattern)(?:[/\\-]|\u{6708})\(dPattern)(?:日|号)?(?!\\d)"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return false }
+        let ns = text as NSString
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
     }
 }
 
