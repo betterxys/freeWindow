@@ -306,6 +306,10 @@ private struct DirectionBPalette {
         isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.07)
     }
 
+    var textActionHoverFill: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+    }
+
     var kbdFill: Color {
         isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
     }
@@ -671,8 +675,8 @@ private struct CycleIntentionOverlayView: View {
                             .onHover { hovering in
                                 hoveredCircleID = hovering ? candidate.id : (hoveredCircleID == candidate.id ? nil : hoveredCircleID)
                             }
-                            .help("收入今日清单 (A)")
-                            .accessibilityLabel("收入今日「\(candidate.title)」")
+                            .help("加入今日清单 (A)")
+                            .accessibilityLabel("加入今日清单「\(candidate.title)」")
                         }
 
                         // Single-line spacious Chinese/English system typography (14.5pt)
@@ -711,77 +715,65 @@ private struct CycleIntentionOverlayView: View {
                             }
                         }
 
-                        // Right trailing slot: zero button wall at rest; monochrome SF Symbols on hover/focus
+                        // Right trailing slot: zero visual clutter at rest; clear, quiet Chinese text actions on hover/focus
                         if showActions {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 2) {
                                 if !isFormalSection {
-                                    rowSymbolButton(
-                                        key: "\(candidate.id)-promote",
-                                        systemName: "plus.circle",
-                                        hoverSymbolName: "plus.circle.fill",
-                                        help: "加入今日清单 (A)",
-                                        isDestructive: false
+                                    rowTextActionButton(
+                                        key: "\(candidate.id)-complete",
+                                        title: "完成",
+                                        help: "标为已完成 (E)"
                                     ) {
-                                        onTriageAction(candidate, .promote)
+                                        onTriageAction(candidate, .complete)
                                     }
                                 }
 
-                                rowSymbolButton(
-                                    key: "\(candidate.id)-complete",
-                                    systemName: "checkmark.circle",
-                                    hoverSymbolName: "checkmark.circle.fill",
-                                    help: "已完成 (E)",
-                                    isDestructive: false
-                                ) {
-                                    onTriageAction(candidate, .complete)
-                                }
-
-                                rowSymbolButton(
+                                rowTextActionButton(
                                     key: "\(candidate.id)-snooze",
-                                    systemName: "clock",
-                                    hoverSymbolName: nil,
-                                    help: "今日不做 (H)",
-                                    isDestructive: false
+                                    title: "改天",
+                                    help: "今日不做，明天再看 (H)"
                                 ) {
                                     onTriageAction(candidate, .snoozeToday)
                                 }
 
-                                rowSymbolButton(
+                                rowTextActionButton(
                                     key: "\(candidate.id)-archive",
-                                    systemName: "archivebox",
-                                    hoverSymbolName: nil,
-                                    help: "归档不再推荐 (X)",
-                                    isDestructive: true
+                                    title: isFormalSection ? "归档" : "不再推",
+                                    help: isFormalSection ? "归档移出清单 (X)" : "归档，不再主动推荐 (X)"
                                 ) {
                                     onTriageAction(candidate, .archive)
                                 }
 
                                 if canReorderFormal {
-                                    rowSymbolButton(
-                                        key: "\(candidate.id)-up",
-                                        systemName: "chevron.up",
-                                        hoverSymbolName: nil,
-                                        help: "上移优先级 (⌥↑)",
-                                        isDestructive: false,
-                                        disabled: isFirst,
-                                        compactWidth: 20
-                                    ) {
-                                        onMoveCandidate(candidate, -1)
-                                    }
+                                    HStack(spacing: 1) {
+                                        rowSymbolButton(
+                                            key: "\(candidate.id)-up",
+                                            systemName: "chevron.up",
+                                            hoverSymbolName: nil,
+                                            help: "上移优先级 (⌥↑)",
+                                            isDestructive: false,
+                                            disabled: isFirst,
+                                            compactWidth: 18
+                                        ) {
+                                            onMoveCandidate(candidate, -1)
+                                        }
 
-                                    rowSymbolButton(
-                                        key: "\(candidate.id)-down",
-                                        systemName: "chevron.down",
-                                        hoverSymbolName: nil,
-                                        help: "下移优先级 (⌥↓)",
-                                        isDestructive: false,
-                                        disabled: isLast,
-                                        compactWidth: 20
-                                    ) {
-                                        onMoveCandidate(candidate, 1)
+                                        rowSymbolButton(
+                                            key: "\(candidate.id)-down",
+                                            systemName: "chevron.down",
+                                            hoverSymbolName: nil,
+                                            help: "下移优先级 (⌥↓)",
+                                            isDestructive: false,
+                                            disabled: isLast,
+                                            compactWidth: 18
+                                        ) {
+                                            onMoveCandidate(candidate, 1)
+                                        }
                                     }
+                                    .padding(.leading, 2)
                                 }
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         } else if let calmMeta = model.calmMetaLabel(for: candidate, isFormalSection: isFormalSection) {
                             Text(calmMeta)
                                 .font(.system(size: 11.5, weight: .regular))
@@ -836,16 +828,20 @@ private struct CycleIntentionOverlayView: View {
                     Button("标为已完成 (E)") {
                         onTriageAction(candidate, .complete)
                     }
-                    Button("今日先不做 (H)") {
+                    Button("改天再看 (H)") {
                         onTriageAction(candidate, .snoozeToday)
                     }
-                    Button("归档不再推荐 (X)") {
+                    Button(isFormalSection ? "归档 (X)" : "不再推荐 (X)") {
                         onTriageAction(candidate, .archive)
                     }
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(candidate.title)
-                .accessibilityHint("回车开始，E 完成，H 今日不做，X 归档")
+                .accessibilityHint(
+                    isFormalSection
+                        ? "回车开始，E 完成，H 改天，X 归档"
+                        : "A 加入今日，E 完成，H 改天，X 不再推"
+                )
             }
         }
     }
@@ -934,6 +930,40 @@ private struct CycleIntentionOverlayView: View {
             parts.append("来源：\(candidate.reason)")
         }
         return parts.joined(separator: "\n")
+    }
+
+    private func rowTextActionButton(
+        key: String,
+        title: String,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isBtnHovered = hoveredActionKey == key
+        return Button {
+            onUserInteraction()
+            action()
+        } label: {
+            Text(title)
+                .font(.system(size: OverlayDirectionBLayout.textActionFontSize, weight: .regular))
+                .foregroundColor(isBtnHovered ? palette.primaryText : palette.secondaryText)
+                .padding(.horizontal, OverlayDirectionBLayout.textActionHorizontalPadding)
+                .padding(.vertical, OverlayDirectionBLayout.textActionVerticalPadding)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: OverlayDirectionBLayout.iconButtonCornerRadius,
+                        style: .continuous
+                    )
+                    .fill(isBtnHovered ? palette.textActionHoverFill : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .onHover { hovering in
+            hoveredActionKey = hovering ? key : (hoveredActionKey == key ? nil : hoveredActionKey)
+        }
+        .help(help)
+        .accessibilityLabel(help)
     }
 
     private func rowSymbolButton(
@@ -1179,17 +1209,16 @@ private struct CycleIntentionOverlayView: View {
                     .transition(.opacity)
                 } else {
                     HStack(spacing: 8) {
-                        kbdPair("↑↓", "选择")
                         if model.isFocusedInRecommendedSection() {
-                            kbdPair("A", "加入今日")
-                            kbdPair("↵", primaryEnterHintLabel)
-                            kbdPair("X", "归档")
+                            kbdPair("A", "加入")
+                            kbdPair("E", "完成")
+                            kbdPair("H", "改天")
+                            kbdPair("X", "不再推")
                         } else {
                             kbdPair("↵", primaryEnterHintLabel)
                             kbdPair("E", "完成")
-                            if model.isMorningPlanner && model.formalTodos.count > 1 {
-                                kbdPair("⌥↑↓", "排序")
-                            }
+                            kbdPair("H", "改天")
+                            kbdPair("X", "归档")
                         }
                     }
                 }
@@ -1486,7 +1515,7 @@ final class CycleIntentionOverlayController {
             switch entry.action {
             case .promote: return "已加入今日"
             case .complete: return "已完成"
-            case .snoozeToday: return "已移出今日"
+            case .snoozeToday: return "已改天"
             case .archive: return "已归档"
             case .restore: return "已恢复"
             case .pin: return "已置顶"

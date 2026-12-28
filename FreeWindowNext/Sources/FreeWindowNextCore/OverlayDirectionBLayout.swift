@@ -92,6 +92,14 @@ public enum OverlayDirectionBLayout {
     public static let circleDiameter: CGFloat = 18
     public static let hoverButtonSize: CGFloat = 24
     public static let symbolSize: CGFloat = 13.5
+    public static let textActionFontSize: CGFloat = 12
+    public static let textActionHorizontalPadding: CGFloat = 6
+    public static let textActionVerticalPadding: CGFloat = 3
+
+    /// Clear, minimal Chinese trailing action titles (replacing ambiguous SF Symbols).
+    public static func trailingActionTitles(isFormalSection: Bool) -> [String] {
+        isFormalSection ? ["改天", "归档"] : ["完成", "改天", "不再推"]
+    }
 
     // Dual-section deterministic chrome tokens
     public static let sectionHeaderHeight: CGFloat = 24

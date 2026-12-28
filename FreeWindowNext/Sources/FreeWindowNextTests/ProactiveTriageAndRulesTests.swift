@@ -1188,4 +1188,11 @@ func runProactiveTriageAndRulesTests() {
           && !emptyFormalDual.needsListScroll
           && emptyFormalDual.listViewportHeight == emptyFormalDual.listContentHeight
           && emptyFormalDual.panelHeight == ceil(emptyFormalDual.headerHeight + emptyFormalDual.listViewportHeight + emptyFormalDual.addSectionHeight + emptyFormalDual.footerHeight))
+
+    check("Direction B trailing text action contract uses clear minimal Chinese labels with zero duplicate promote button",
+          OverlayDirectionBLayout.trailingActionTitles(isFormalSection: true) == ["改天", "归档"]
+          && OverlayDirectionBLayout.trailingActionTitles(isFormalSection: false) == ["完成", "改天", "不再推"]
+          && OverlayDirectionBLayout.textActionFontSize == 12
+          && OverlayDirectionBLayout.textActionHorizontalPadding == 6
+          && OverlayDirectionBLayout.textActionVerticalPadding == 3)
 }
