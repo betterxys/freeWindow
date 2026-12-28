@@ -415,6 +415,140 @@ class RhythmMemoryTests(unittest.TestCase):
             self.assertIn("跨屏热键切窗 0 次", md)
             self.assertIn("ChatGPT -> Grok Build(12)", md)
 
+    def test_four_category_time_bill_unpolluted_focus_and_meeting_dedup(self):
+        records = [
+            # Cycle 1: 45m total = 35m Cursor deep focus + 10m WeCom/Mail comms
+            {
+                "ts": "2026-12-26T10:35:00+08:00",
+                "event": "comms_mode_exited",
+                "task_tag": "常规专注",
+                "payload": {
+                    "app": "企业微信",
+                    "duration_s": "600",
+                    "reason": "returned_to_work",
+                    "app_seconds": json.dumps({"企业微信": 420, "Mail": 180}),
+                },
+            },
+            {
+                "ts": "2026-12-26T10:45:00+08:00",
+                "event": "break_started",
+                "task_tag": "常规专注",
+                "payload": {
+                    "work_elapsed_s": "2700",
+                    "deep_focus_seconds": "2100",
+                    "comms_seconds": "600",
+                    "app_seconds": json.dumps({"Cursor": 2100}),
+                },
+            },
+            {
+                "ts": "2026-12-26T10:45:02+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "核心引擎重构",
+                "payload": {"tag": "核心引擎重构", "duration_s": "2100", "source": "ai"},
+            },
+            # Mandatory 5m break completed
+            {
+                "ts": "2026-12-26T10:50:00+08:00",
+                "event": "break_completed",
+                "task_tag": "核心引擎重构",
+                "payload": {"cycles": "1"},
+            },
+            # Post-break 10m buffer ended early at 6m (4m comms + 2m Cursor early-return ramp)
+            {
+                "ts": "2026-12-26T10:56:00+08:00",
+                "event": "post_break_buffer_ended",
+                "task_tag": "核心引擎重构",
+                "payload": {"duration_s": "360", "reason": "returned_to_work", "comms_seconds": "240"},
+            },
+            # Meeting 1 (30m): BOTH paused_meeting->resumed AND post_meeting_capture -> MUST NOT double count!
+            {
+                "ts": "2026-12-26T14:00:00+08:00",
+                "event": "paused_meeting",
+                "task_tag": "核心引擎重构",
+                "payload": {"reason": "meeting_window", "front_app": "TencentMeeting"},
+            },
+            {
+                "ts": "2026-12-26T14:30:00+08:00",
+                "event": "post_meeting_capture",
+                "task_tag": "核心引擎重构",
+                "payload": {"meeting_app": "TencentMeeting", "duration_s": "1800", "duration_min": "30"},
+            },
+            {
+                "ts": "2026-12-26T14:30:05+08:00",
+                "event": "resumed_working",
+                "task_tag": "核心引擎重构",
+                "payload": {"work_elapsed_s": "600"},
+            },
+            # Meeting 2 (10m): legacy paused_meeting without post_meeting_capture -> counted via fallback
+            {
+                "ts": "2026-12-26T15:00:00+08:00",
+                "event": "paused_meeting",
+                "task_tag": "核心引擎重构",
+                "payload": {"reason": "mic_sustained", "front_app": "企业微信"},
+            },
+            {
+                "ts": "2026-12-26T15:10:00+08:00",
+                "event": "resumed_working",
+                "task_tag": "核心引擎重构",
+                "payload": {"work_elapsed_s": "600"},
+            },
+            # Daytime natural break (10m) after pure-comms 45m cycle (deep_focus_seconds=0 -> no fake focus entry)
+            {
+                "ts": "2026-12-26T16:10:00+08:00",
+                "event": "auto_reset_natural_break",
+                "task_tag": "常规专注",
+                "payload": {
+                    "work_elapsed_s": "2700",
+                    "deep_focus_seconds": "0",
+                    "comms_seconds": "2700",
+                    "paused_s": "600",
+                },
+            },
+            # Overnight gap (10h) -> MUST NOT inflate daytime break bill
+            {
+                "ts": "2026-12-26T23:50:00+08:00",
+                "event": "auto_reset_natural_break",
+                "task_tag": "常规专注",
+                "payload": {"work_elapsed_s": "0", "paused_s": "36000"},
+            },
+        ]
+
+        entries, _ = rm.compute_day_task_segments(records)
+        task_bill = rm.aggregate_task_time_bill(entries)
+        # Only 35m deep focus (NOT 45m, and NOT polluted by the pure-comms cycle)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(task_bill[0]["tag"], "核心引擎重构")
+        self.assertEqual(task_bill[0]["minutes"], 35.0)
+
+        four = rm.compute_day_four_category_bill(records, task_entries=entries)
+        by_key = four["by_key"]
+        self.assertEqual(by_key["deep_focus"]["minutes"], 35.0)
+        self.assertEqual(by_key["comms"]["minutes"], 14.0)  # 10m comms_mode + 4m post_break_buffer comms
+        self.assertEqual(by_key["meeting"]["minutes"], 40.0)  # 30m capture (deduped) + 10m legacy paused_meeting
+        self.assertEqual(by_key["break"]["minutes"], 15.0)  # 5m mandatory + 10m daytime natural (overnight excluded)
+        self.assertEqual(four["total_minutes"], 104.0)
+        self.assertEqual(four["breakdown"]["post_break_buffer_early_returns"], 1)
+        self.assertEqual(four["breakdown"]["top_comms_apps"][0], ["企业微信", 7.0])
+
+        # Also verify cross-day window aggregation + markdown rendering
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td)
+            _write_jsonl(logs_dir / "2026-12-26.jsonl", records)
+            stats = rm.aggregate_rhythm_window(
+                logs_dir=logs_dir,
+                days=7,
+                end_date=datetime.date(2026, 12, 26),
+            )
+            self.assertEqual(stats["four_category_time_bill"]["by_key"]["comms"]["minutes"], 14.0)
+            self.assertEqual(stats["four_category_time_bill"]["by_key"]["meeting"]["minutes"], 40.0)
+            md = rm.render_rhythm_markdown({**stats, "morning_tip": "测试策略", "rhythm_insights": []})
+            self.assertIn("## 4. 四分类时间账单（深度专注 / 沟通协作 / 会议 / 休息）", md)
+            self.assertIn("| 深度专注 | 35.0 |", md)
+            self.assertIn("| 沟通协作 | 14.0 |", md)
+            self.assertIn("| 会议 | 40.0 |", md)
+            self.assertIn("| 休息 | 15.0 |", md)
+            self.assertIn("| 核心引擎重构 | 35.0 |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

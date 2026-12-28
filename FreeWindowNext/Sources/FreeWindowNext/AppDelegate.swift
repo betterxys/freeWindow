@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let powerMonitor = PowerSourceMonitor()
     private let thrashDetector = CrossScreenThrashDetector()
     private let flowDetector = FlowStateDetector()
+    private let commsDetector = CommsModeDetector()
     private let memoryHubLoader = MemoryHubContextLoader()
     private lazy var hindsightClient = HindsightRecallClient(configProvider: { [weak self] in
         HindsightClientConfig.resolve(appConfig: self?.config)
@@ -51,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastAutoTagInfo: (tag: String, taggedAt: TimeInterval)?
     private let midFocusTagScheduler = MidFocusAutoTagScheduler()
     private var checkedMorningTipDayKey: String?
+    private var postBreakBufferCommsSeconds: Int = 0
     private var lastLiveSignals = LiveSystemSignals(
         idleSeconds: 0,
         rawAudioInputInUse: false,
@@ -117,16 +119,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        flushCommsSessionIfNeeded(reason: "app_terminated")
         workspaceOrchestrator.stopOverrideTracking()
         powerMonitor.stop()
         camera.stopImmediately(synchronous: true)
         overlay.dismiss()
+        let totalElapsed = Int(round(engine.workElapsed))
+        let deepFocusElapsed = max(0, totalElapsed - stats.commsSeconds)
         logger.log(
             event: "app_terminated",
             taskTag: config.currentTaskTag,
             payload: [
                 "segment_id": midFocusTagScheduler.currentSegmentID,
-                "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
+                "work_elapsed_s": "\(totalElapsed)",
+                "comms_seconds": "\(stats.commsSeconds)",
+                "deep_focus_seconds": "\(deepFocusElapsed)",
                 "app_switches": "\(stats.appSwitches)",
                 "app_switch_pairs": stats.compactAppSwitchPairsJSON(),
                 "app_seconds": stats.compactAppSecondsJSON()
@@ -306,6 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceOrchestrator.onSceneNudgeSuggested = { [weak self] nudge in
             guard let self else { return }
             guard self.engine.phase == .working,
+                  !self.commsDetector.isInCommsMode,
                   !self.lastLiveSignals.isMeetingActive,
                   !self.overlay.isPresented,
                   self.pet.model.resumeHandoffCard == nil else {
@@ -514,14 +522,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontBundle = frontApp?.bundleIdentifier ?? ""
         let isActiveWorkPhase = (engine.phase == .working || engine.phase == .preBreakWarning)
+        let isPostBreakBufferPhase = (engine.phase == .postBreakBuffer)
 
         // Track post-break 20s natural return to primary work window
         if handoffService.outcomeTracker.isTracking {
             _ = handoffService.outcomeTracker.observeFrontmostApp(bundleID: frontBundle, now: nowWall)
         }
 
-        // Accumulate frontmost app duration, single-screen app switches, and sanitized context samples during active work
-        if isActiveWorkPhase {
+        // Full-day communication/inbox mode classifier (active work only; eye-care clock keeps ticking)
+        let commsResult = commsDetector.observe(
+            now: nowWall,
+            frontmostAppName: live.frontmostAppName,
+            frontmostBundleId: frontBundle,
+            idleSeconds: live.idleSeconds,
+            isActiveWorkPhase: isActiveWorkPhase && !live.isMeetingActive && !manualDND
+        )
+        if let transition = commsResult.transition {
+            handleCommsModeTransition(transition)
+        }
+        engine.updatePostBreakWorkSignal(isNonCommsWorkApp: commsResult.isNonCommsWorkApp)
+
+        if isPostBreakBufferPhase && !live.isMeetingActive && !manualDND && live.idleSeconds < 60 && commsResult.isCommsApp {
+            postBreakBufferCommsSeconds += 1
+        }
+
+        // Accumulate frontmost app duration, single-screen app switches, and sanitized trail/title samples during active deep focus (exclude .comms ticks)
+        if isActiveWorkPhase && !commsResult.shouldExcludeFromFocusTagging {
             let safeApp = PhaseStats.sanitizeAppName(live.frontmostAppName)
             stats.appSeconds[safeApp, default: 0] += 1
             let selfBundle = Bundle.main.bundleIdentifier ?? "com.freewindow.next"
@@ -541,13 +567,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Observe flow state (Deep Flow / Steady / Drifting) and feed signals to AutoPomodoroEngine
+        let isDriftExempt = isPostBreakBufferPhase || commsResult.shouldExemptDriftNudge
         let flowAssessment = flowDetector.observe(
             now: nowWall,
             frontmostAppName: live.frontmostAppName,
             frontmostBundleId: frontBundle,
             idleSeconds: live.idleSeconds,
             inFlowGrace: engine.isInFlowGrace,
-            isActiveWork: isActiveWorkPhase && !live.isMeetingActive && !manualDND
+            isActiveWork: isActiveWorkPhase && !live.isMeetingActive && !manualDND,
+            isExemptFromDriftNudge: isDriftExempt
         )
         engine.updateFlowSignals(from: flowAssessment)
         handleFlowAssessmentSideEffects(flowAssessment)
@@ -563,7 +591,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             manualDND: manualDND,
             isDeepFlow: flowAssessment.isDeepFlow,
             hasNaturalBreakpoint: flowAssessment.hasNaturalBreakpoint,
-            voiceDictationActive: live.busyIntent == .voiceDictation
+            voiceDictationActive: live.busyIntent == .voiceDictation,
+            isNonCommsWorkApp: commsResult.isNonCommsWorkApp
         )
 
         let events = engine.tick(nowWallTime: nowWall, signals: snap)
@@ -655,7 +684,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             case .startedBreak(let isLong, let dur):
                 handoffService.clearPendingHandoff()
+                flushCommsSessionIfNeeded(reason: "break_started")
                 let actualElapsed = Int(round(engine.workElapsed))
+                let deepFocusElapsed = max(0, actualElapsed - stats.commsSeconds)
                 if DailyFocusStats.isFullFocusCycle(workElapsedSeconds: actualElapsed) {
                     todayFullFocusCycles += 1
                 }
@@ -691,13 +722,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         )
                     }
                 }
-                if actualElapsed >= 300 {
+                if deepFocusElapsed >= 300 {
                     runAutoTaskTaggingAsync(
                         appSeconds: segmentAppSeconds,
                         sanitizedTitles: segmentTitles,
                         titleWeights: segmentTitleWeights,
                         workspaceNames: segmentWorkspaces,
-                        durationSeconds: actualElapsed,
+                        durationSeconds: deepFocusElapsed,
                         ticket: finalTicket
                     )
                 }
@@ -710,6 +741,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "duration_s": "\(dur)",
                         "focus_minutes": "\(stats.focusMinutes)",
                         "work_elapsed_s": "\(actualElapsed)",
+                        "comms_seconds": "\(stats.commsSeconds)",
+                        "deep_focus_seconds": "\(deepFocusElapsed)",
                         "app_switches": "\(stats.appSwitches)",
                         "app_switch_pairs": stats.compactAppSwitchPairsJSON(),
                         "cross_screen_switches": "\(stats.crossScreenSwitches)",
@@ -742,6 +775,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "handoff_deferred": wasDeferred ? "true" : "false"
                     ]
                 )
+                let enteringBuffer = events.contains {
+                    if case .enteredPostBreakBuffer = $0 { return true }
+                    return false
+                }
                 switch delivery {
                 case .presentNow(let card, let trigger):
                     presentResumeHandoffCard(card, trigger: trigger, nowWall: nowWall)
@@ -749,9 +786,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // User is currently away from desk: suspend silently (no card, no feature_exposed, no 20s timer).
                     break
                 case .expiredAndDiscarded, .none:
-                    pet.showBubble("休息结束！开始新一轮 \(config.workMinutes) 分钟专注")
+                    if enteringBuffer {
+                        let bufMins = max(1, Int(round(engine.settings.postBreakBufferSeconds / 60.0)))
+                        pet.showBubble("休息结束！进入 \(bufMins) 分钟清消息缓冲，回到主工作 2 分钟自动开工", duration: 6.0)
+                    } else {
+                        pet.showBubble("休息结束！开始新一轮 \(config.workMinutes) 分钟专注")
+                    }
+                }
+            case .enteredPostBreakBuffer(let dur):
+                postBreakBufferCommsSeconds = 0
+                logger.log(
+                    event: "post_break_buffer_started",
+                    taskTag: config.currentTaskTag,
+                    payload: ["duration_s": "\(dur)"]
+                )
+                logger.logFeature(
+                    .exposed(
+                        feature: .postBreakCommsBuffer,
+                        trigger: "break_completed",
+                        context: "duration_s=\(dur)"
+                    ),
+                    taskTag: config.currentTaskTag
+                )
+            case .endedPostBreakBuffer(let reason, let dur):
+                let bufferComms = postBreakBufferCommsSeconds
+                postBreakBufferCommsSeconds = 0
+                logger.log(
+                    event: "post_break_buffer_ended",
+                    taskTag: config.currentTaskTag,
+                    payload: [
+                        "duration_s": "\(dur)",
+                        "reason": reason.rawValue,
+                        "comms_seconds": "\(bufferComms)"
+                    ]
+                )
+                switch reason {
+                case .returnedToWork:
+                    logger.logFeature(
+                        .acted(
+                            feature: .postBreakCommsBuffer,
+                            action: "returned_to_work",
+                            latencySeconds: Double(dur)
+                        ),
+                        taskTag: config.currentTaskTag
+                    )
+                    pet.showBubble("已自动切入新一轮 \(config.workMinutes) 分钟深度专注", duration: 4.5)
+                case .timeout:
+                    if bufferComms > 0 {
+                        logger.logFeature(
+                            .acted(
+                                feature: .postBreakCommsBuffer,
+                                action: "used_full_buffer",
+                                latencySeconds: Double(dur)
+                            ),
+                            taskTag: config.currentTaskTag
+                        )
+                    } else {
+                        logger.logFeature(
+                            .ignored(feature: .postBreakCommsBuffer, reason: .timeout),
+                            taskTag: config.currentTaskTag
+                        )
+                    }
+                    pet.showBubble("清消息缓冲已满，平滑切入护眼用屏计时", duration: 4.5)
+                case .manualSkip:
+                    logger.logFeature(
+                        .overridden(
+                            feature: .postBreakCommsBuffer,
+                            override: "manual_skip",
+                            withinSeconds: Double(dur)
+                        ),
+                        taskTag: config.currentTaskTag
+                    )
+                case .interrupted, .naturalBreakReset:
+                    break
                 }
             case .pausedForMeeting:
+                flushCommsSessionIfNeeded(reason: "paused_meeting")
                 stats.meetingPauses += 1
                 var payload: [String: String] = [
                     "segment_id": midFocusTagScheduler.currentSegmentID,
@@ -773,6 +883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     payload: payload
                 )
             case .pausedAway:
+                flushCommsSessionIfNeeded(reason: "paused_away")
                 stats.awayPauses += 1
                 logger.log(
                     event: "paused_away",
@@ -787,6 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ]
                 )
             case .pausedDND:
+                flushCommsSessionIfNeeded(reason: "paused_dnd")
                 logger.log(
                     event: "paused_dnd",
                     taskTag: config.currentTaskTag,
@@ -804,7 +916,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             case .autoResetAfterNaturalBreak(let secs):
+                flushCommsSessionIfNeeded(reason: "natural_break_reset")
                 let prevElapsed = Int(round(engine.lastResetWorkElapsed))
+                let prevComms = stats.commsSeconds
+                let deepFocusElapsed = max(0, prevElapsed - prevComms)
                 let appJson = stats.compactAppSecondsJSON()
                 let segmentAppSwitches = stats.appSwitches
                 let segmentSwitchPairsJson = stats.compactAppSwitchPairsJSON()
@@ -818,13 +933,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
-                if prevElapsed >= 300 {
+                if deepFocusElapsed >= 300 {
                     runAutoTaskTaggingAsync(
                         appSeconds: segmentAppSeconds,
                         sanitizedTitles: segmentTitles,
                         titleWeights: segmentTitleWeights,
                         workspaceNames: segmentWorkspaces,
-                        durationSeconds: prevElapsed,
+                        durationSeconds: deepFocusElapsed,
                         ticket: finalTicket
                     )
                 }
@@ -835,6 +950,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "segment_id": finalTicket.segmentID,
                         "paused_s": "\(secs)",
                         "work_elapsed_s": "\(prevElapsed)",
+                        "comms_seconds": "\(prevComms)",
+                        "deep_focus_seconds": "\(deepFocusElapsed)",
                         "app_switches": "\(segmentAppSwitches)",
                         "app_switch_pairs": segmentSwitchPairsJson,
                         "app_seconds": appJson
@@ -891,6 +1008,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recentTrailSamples.removeAll()
         lastTitleSampleAt = 0
         _ = midFocusTagScheduler.resetForNewSegment()
+        commsDetector.resetForNewCycle()
+    }
+
+    private func flushCommsSessionIfNeeded(reason: String) {
+        if let transition = commsDetector.forceExitIfNeeded(reason: reason) {
+            handleCommsModeTransition(transition)
+        }
+    }
+
+    private func handleCommsModeTransition(_ transition: CommsModeTransition) {
+        switch transition {
+        case .entered(let appName, _, let dwellSeconds, let preTriggerAppSeconds):
+            stats.excludeCommsAppSeconds(preTriggerAppSeconds)
+            logger.log(
+                event: "comms_mode_entered",
+                taskTag: config.currentTaskTag,
+                payload: [
+                    "app": appName,
+                    "dwell_s": "\(dwellSeconds)"
+                ]
+            )
+            logger.logFeature(
+                .exposed(
+                    feature: .commsModeClassifier,
+                    trigger: "sustained_comms_dwell",
+                    context: "app=\(appName);dwell_s=\(dwellSeconds)"
+                ),
+                taskTag: config.currentTaskTag
+            )
+        case .exited(let primaryAppName, let durationSeconds, let commsAppSeconds, let reason):
+            stats.commsSeconds += durationSeconds
+            logger.log(
+                event: "comms_mode_exited",
+                taskTag: config.currentTaskTag,
+                payload: [
+                    "app": primaryAppName,
+                    "duration_s": "\(durationSeconds)",
+                    "reason": reason,
+                    "app_seconds": CommsModeDetector.compactAppSecondsJSON(commsAppSeconds)
+                ]
+            )
+            logger.logFeature(
+                .acted(
+                    feature: .commsModeClassifier,
+                    action: "comms_session:\(reason)",
+                    latencySeconds: Double(durationSeconds)
+                ),
+                taskTag: config.currentTaskTag
+            )
+        }
     }
 
     private func rankedPhaseWorkspaces(limit: Int = 5) -> [String] {
@@ -1194,6 +1361,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if engine.phase == .breaking {
                 return max(1.0, engine.isCurrentBreakLong ? engine.settings.longBreakSeconds : engine.settings.shortBreakSeconds)
             }
+            if engine.phase == .postBreakBuffer {
+                return max(1.0, engine.settings.postBreakBufferSeconds)
+            }
             return max(1.0, engine.activeWorkTarget)
         }()
         let frac = max(0.0, min(1.0, Double(engine.displayRemainingSeconds) / totalSecs))
@@ -1213,14 +1383,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if nowWall < postureAlertUntil {
                 nextMood = .postureAlert
                 nextLabel = "注意坐姿"
+                nextMenuTitle = engine.isInFlowGrace ? "✨ \(clock)" : (commsDetector.isInCommsMode ? "💬 \(clock)" : "🍅 \(clock)")
+            } else if commsDetector.isInCommsMode {
+                nextMood = .commsMode
+                nextLabel = "沟通处理"
+                nextMenuTitle = "💬 \(clock)"
             } else if engine.isInFlowGrace {
                 nextMood = .focused
                 nextLabel = "心流宽限"
+                nextMenuTitle = "✨ \(clock)"
             } else {
                 nextMood = .focused
                 nextLabel = "专注中"
+                nextMenuTitle = "🍅 \(clock)"
             }
-            nextMenuTitle = engine.isInFlowGrace ? "✨ \(clock)" : "🍅 \(clock)"
         case .preBreakWarning:
             nextMood = .warning15s
             nextLabel = "即将休息"
@@ -1230,6 +1406,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             nextLabel = "休息中"
             nextMenuTitle = "☕ \(clock)"
             overlay.updateRemaining(clock)
+        case .postBreakBuffer:
+            if nowWall < postureAlertUntil {
+                nextMood = .postureAlert
+                nextLabel = "注意坐姿"
+            } else {
+                nextMood = .postBreakBuffer
+                nextLabel = "清消息缓冲"
+            }
+            nextMenuTitle = "📬 \(clock)"
         case .pausedMeeting:
             nextMood = .meetingPaused
             nextLabel = "开会暂停"

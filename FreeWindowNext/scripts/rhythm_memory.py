@@ -295,12 +295,14 @@ def deduplicate_segment_entries(entries: List[dict]) -> List[dict]:
 
 def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
     """
-    Attributes focus seconds to task tags for a single day without double counting.
+    Attributes deep-focus seconds to task tags for a single day without double counting.
     Supports:
     - Mid-focus incremental `auto_task_tagged` (`segment_id`, `is_interim=true`) + final (`is_interim=false`) deduplicated per `segment_id`
     - Legacy `auto_task_tagged` (without `segment_id`) before or right after (<=180s async) a cycle-closing event
     - Standalone `auto_task_tagged` with `duration_s`
     - Legacy cycle-closing / mid-cycle `task_tag` + `work_elapsed_s`
+    - Isolates `comms_seconds` / `deep_focus_seconds` / `comms_mode_exited` so comms segments
+      never pollute deep-focus task attribution while remaining 100% backward compatible.
     """
     entries: List[dict] = []
     entries_by_segment_id: Dict[str, dict] = {}
@@ -325,6 +327,7 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
     max_mid_canonical_title: Optional[str] = None
     max_mid_canonical_project: Optional[str] = None
     max_mid_match_source: Optional[str] = None
+    comms_in_current_cycle = 0
 
     manual_overrides = 0
     auto_tag_events = 0
@@ -352,6 +355,10 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
 
         if ev == "feature_overridden" and payload.get("feature") == "auto_task_tagger":
             manual_overrides += 1
+            continue
+
+        if ev == "comms_mode_exited":
+            comms_in_current_cycle += max(0, _safe_int(payload.get("duration_s"), 0))
             continue
 
         if ev == "auto_task_tagged":
@@ -424,7 +431,10 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                     and last["ts"] is not None
                     and abs((dt - last["ts"]).total_seconds()) <= 180
                 )
-                close_in_dur = dur > 0 and abs(last["seconds"] - dur) <= 30
+                raw_last_elapsed = last.get("raw_work_elapsed_s", last["seconds"])
+                close_in_dur = dur > 0 and (
+                    abs(last["seconds"] - dur) <= 30 or abs(raw_last_elapsed - dur) <= 30
+                )
                 if close_in_time or close_in_dur:
                     last["tag"] = tag
                     last["auto_tagged"] = True
@@ -471,6 +481,15 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
 
         elapsed = max(0, _safe_int(payload.get("work_elapsed_s"), 0))
         if ev in CYCLE_CLOSING_EVENTS:
+            if "deep_focus_seconds" in payload:
+                deep_sec = max(0, _safe_int(payload.get("deep_focus_seconds"), 0))
+            elif "comms_seconds" in payload:
+                deep_sec = max(0, elapsed - max(0, _safe_int(payload.get("comms_seconds"), 0)))
+            elif comms_in_current_cycle > 0 and elapsed > 0:
+                deep_sec = max(0, elapsed - comms_in_current_cycle)
+            else:
+                deep_sec = elapsed
+
             closing_seg_id = (payload.get("segment_id") or "").strip() or active_segment_id
             explicit_auto = (payload.get("auto_tag") or "").strip()
             entry_cid = (payload.get("canonical_task_id") or "").strip() or None
@@ -478,10 +497,18 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
             entry_cproj = (payload.get("canonical_project") or "").strip() or None
             entry_msrc = (payload.get("tag_match_source") or "").strip() or None
 
+            has_explicit_comms_split = (
+                "deep_focus_seconds" in payload
+                or "comms_seconds" in payload
+                or comms_in_current_cycle > 0
+            )
             if closing_seg_id and closing_seg_id in entries_by_segment_id:
                 existing = entries_by_segment_id[closing_seg_id]
-                if elapsed > 0:
-                    existing["seconds"] = max(existing["seconds"], elapsed)
+                if deep_sec > 0:
+                    existing["seconds"] = deep_sec if has_explicit_comms_split else max(existing["seconds"], deep_sec)
+                elif has_explicit_comms_split:
+                    existing["seconds"] = 0
+                existing["raw_work_elapsed_s"] = elapsed
                 existing["is_interim"] = False
                 if dt is not None:
                     existing["ts"] = dt
@@ -499,7 +526,7 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                     existing["canonical_project"] = entry_cproj
                 if entry_msrc:
                     existing["tag_match_source"] = entry_msrc
-            elif elapsed > 0:
+            elif deep_sec > 0:
                 if explicit_auto:
                     chosen_tag = explicit_auto
                     is_auto = True
@@ -516,7 +543,8 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                     is_auto = (chosen_tag != "常规专注" and auto_tag_events > 0)
                 new_entry = {
                     "tag": chosen_tag,
-                    "seconds": elapsed,
+                    "seconds": deep_sec,
+                    "raw_work_elapsed_s": elapsed,
                     "ts": dt,
                     "hour": hour,
                     "auto_tagged": is_auto,
@@ -533,6 +561,7 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
 
             active_segment_id = None
             _reset_mid()
+            comms_in_current_cycle = 0
         else:
             if active_segment_id and active_segment_id in entries_by_segment_id:
                 existing = entries_by_segment_id[active_segment_id]
@@ -560,10 +589,12 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                 max_mid_ts = dt
                 max_mid_hour = hour
 
-    if max_mid_elapsed > 0:
+    mid_deep_sec = max(0, max_mid_elapsed - comms_in_current_cycle) if max_mid_elapsed > 0 else 0
+    if mid_deep_sec > 0:
         entries.append({
             "tag": max_mid_tag,
-            "seconds": max_mid_elapsed,
+            "seconds": mid_deep_sec,
+            "raw_work_elapsed_s": max_mid_elapsed,
             "ts": max_mid_ts,
             "hour": max_mid_hour,
             "auto_tagged": max_mid_auto,
@@ -696,6 +727,375 @@ def aggregate_task_time_bill(
     return bill
 
 
+FOUR_CATEGORY_SPECS = [
+    ("deep_focus", "深度专注"),
+    ("comms", "沟通协作"),
+    ("meeting", "会议"),
+    ("break", "休息"),
+]
+DEFAULT_MANDATORY_BREAK_SECONDS = 300
+MIN_DAYTIME_NATURAL_BREAK_SECONDS = 300
+MAX_DAYTIME_NATURAL_BREAK_SECONDS = 3600
+MEETING_CLOSING_EVENTS = {
+    "resumed_working",
+    "break_started",
+    "auto_reset_natural_break",
+    "paused_away",
+    "paused_dnd",
+    "app_terminated",
+    "post_meeting_capture",
+}
+
+
+def _intervals_overlap_or_near(
+    a_start: datetime.datetime,
+    a_end: datetime.datetime,
+    b_start: datetime.datetime,
+    b_end: datetime.datetime,
+    tolerance_seconds: float = 90.0,
+) -> bool:
+    tol = datetime.timedelta(seconds=tolerance_seconds)
+    return (a_start <= b_end + tol) and (b_start <= a_end + tol)
+
+
+def _format_four_category_bill(
+    seconds_by_key: Dict[str, int],
+    sessions_by_key: Dict[str, int],
+    breakdown: dict,
+) -> dict:
+    total_secs = sum(max(0, seconds_by_key.get(k, 0)) for k, _ in FOUR_CATEGORY_SPECS)
+    categories: List[dict] = []
+    by_key: Dict[str, dict] = {}
+    for key, label in FOUR_CATEGORY_SPECS:
+        sec = max(0, int(seconds_by_key.get(key, 0)))
+        mins = round(sec / 60.0, 1)
+        pct = round(sec * 100.0 / total_secs, 1) if total_secs > 0 else 0.0
+        sess = max(0, int(sessions_by_key.get(key, 0)))
+        row = {
+            "key": key,
+            "label": label,
+            "seconds": sec,
+            "minutes": mins,
+            "share_pct": pct,
+            "sessions": sess,
+        }
+        categories.append(row)
+        by_key[key] = {
+            "label": label,
+            "seconds": sec,
+            "minutes": mins,
+            "share_pct": pct,
+            "sessions": sess,
+        }
+    return {
+        "total_seconds": total_secs,
+        "total_minutes": round(total_secs / 60.0, 1),
+        "categories": categories,
+        "by_key": by_key,
+        "breakdown": breakdown,
+    }
+
+
+def compute_day_four_category_bill(
+    records: list,
+    task_entries: Optional[List[dict]] = None,
+) -> dict:
+    """
+    Aggregates a single day's events into four mutually-exclusive time categories:
+    1. deep_focus (深度专注) — aligned with unpolluted deep-focus task segments
+    2. comms (沟通协作) — `comms_mode_exited` + `post_break_buffer_ended`
+    3. meeting (会议) — `post_meeting_capture` + non-overlapping `paused_meeting` spans
+    4. break (休息) — mandatory `break_started`->{`break_completed`,`break_escape`} + daytime `auto_reset_natural_break`
+    """
+    if task_entries is None:
+        task_entries, _ = compute_day_task_segments(records)
+
+    deep_focus_seconds = sum(max(0, _safe_int(e.get("seconds"), 0)) for e in task_entries)
+    deep_focus_sessions = sum(1 for e in task_entries if _safe_int(e.get("seconds"), 0) > 0)
+
+    comms_mode_seconds = 0
+    comms_mode_sessions = 0
+    post_break_buffer_total_seconds = 0
+    post_break_buffer_comms_seconds = 0
+    post_break_buffer_sessions = 0
+    post_break_buffer_early_returns = 0
+    post_break_buffer_timeouts = 0
+    comms_app_seconds: Dict[str, int] = collections.Counter()
+
+    meeting_capture_seconds = 0
+    meeting_capture_sessions = 0
+    meeting_capture_intervals: List[Tuple[datetime.datetime, datetime.datetime]] = []
+
+    paused_meeting_spans: List[Tuple[Optional[datetime.datetime], Optional[datetime.datetime], int]] = []
+    open_meeting_start: Optional[datetime.datetime] = None
+
+    mandatory_break_seconds = 0
+    mandatory_break_sessions = 0
+    natural_break_seconds = 0
+    natural_break_sessions = 0
+    open_break_start: Optional[datetime.datetime] = None
+    open_break_expected_s: int = DEFAULT_MANDATORY_BREAK_SECONDS
+    has_open_break = False
+
+    for r in records:
+        ev = r.get("event", "")
+        payload = r.get("payload") or {}
+        dt = parse_iso_to_local(r.get("ts"))
+
+        # --- Comms & Post-break buffer ---
+        if ev == "comms_mode_exited":
+            dur = max(0, _safe_int(payload.get("duration_s"), 0))
+            if dur > 0:
+                comms_mode_seconds += dur
+                comms_mode_sessions += 1
+                app_map = _parse_app_seconds(payload.get("app_seconds"))
+                if app_map:
+                    for app_name, secs in app_map.items():
+                        comms_app_seconds[app_name] += secs
+                else:
+                    app_name = (payload.get("app") or "").strip()
+                    if app_name:
+                        comms_app_seconds[app_name] += dur
+
+        elif ev == "post_break_buffer_ended":
+            dur = max(0, _safe_int(payload.get("duration_s"), 0))
+            reason = (payload.get("reason") or "").strip()
+            has_explicit_comms = "comms_seconds" in payload and str(payload.get("comms_seconds")).strip() != ""
+            credited = max(0, _safe_int(payload.get("comms_seconds"), 0)) if has_explicit_comms else dur
+            if dur > 0 or credited > 0:
+                post_break_buffer_sessions += 1
+                post_break_buffer_total_seconds += dur
+                post_break_buffer_comms_seconds += credited
+                if reason == "returned_to_work":
+                    post_break_buffer_early_returns += 1
+                elif reason == "timeout":
+                    post_break_buffer_timeouts += 1
+
+        # --- Meetings ---
+        if ev == "post_meeting_capture":
+            dur = max(0, _safe_int(payload.get("duration_s"), 0))
+            if dur <= 0:
+                dur = max(0, _safe_int(payload.get("duration_min"), 0) * 60)
+            if dur > 0:
+                meeting_capture_seconds += dur
+                meeting_capture_sessions += 1
+                if dt is not None:
+                    start_dt = dt - datetime.timedelta(seconds=min(dur, 4 * 3600))
+                    meeting_capture_intervals.append((start_dt, dt))
+
+        if ev == "paused_meeting":
+            if open_meeting_start is None and dt is not None:
+                open_meeting_start = dt
+        elif ev in MEETING_CLOSING_EVENTS and open_meeting_start is not None:
+            if dt is not None:
+                span = int(round((dt - open_meeting_start).total_seconds()))
+                if 0 < span <= 4 * 3600:
+                    paused_meeting_spans.append((open_meeting_start, dt, span))
+            open_meeting_start = None
+
+        # --- Breaks ---
+        if ev == "break_started":
+            has_open_break = True
+            open_break_start = dt
+            open_break_expected_s = max(60, _safe_int(payload.get("break_duration_s"), DEFAULT_MANDATORY_BREAK_SECONDS))
+        elif ev == "break_completed":
+            if has_open_break and open_break_start is not None and dt is not None:
+                span = int(round((dt - open_break_start).total_seconds()))
+                dur = span if 60 <= span <= 1800 else open_break_expected_s
+            else:
+                dur = open_break_expected_s if has_open_break else DEFAULT_MANDATORY_BREAK_SECONDS
+            mandatory_break_seconds += dur
+            mandatory_break_sessions += 1
+            has_open_break = False
+            open_break_start = None
+        elif ev == "break_escape":
+            rem = max(0, _safe_int(payload.get("remaining_s"), 0))
+            if has_open_break and open_break_start is not None and dt is not None:
+                span = int(round((dt - open_break_start).total_seconds()))
+                dur = span if 0 <= span <= 1800 else max(0, open_break_expected_s - rem)
+            else:
+                base_s = open_break_expected_s if has_open_break else DEFAULT_MANDATORY_BREAK_SECONDS
+                dur = max(0, base_s - rem)
+            if dur > 0:
+                mandatory_break_seconds += dur
+                mandatory_break_sessions += 1
+            has_open_break = False
+            open_break_start = None
+        elif ev == "auto_reset_natural_break":
+            paused_s = max(0, _safe_int(payload.get("paused_s"), 0))
+            if MIN_DAYTIME_NATURAL_BREAK_SECONDS <= paused_s <= MAX_DAYTIME_NATURAL_BREAK_SECONDS:
+                natural_break_seconds += paused_s
+                natural_break_sessions += 1
+
+    meeting_paused_fallback_seconds = 0
+    meeting_paused_fallback_sessions = 0
+    for s_dt, e_dt, span in paused_meeting_spans:
+        overlaps = False
+        if s_dt is not None and e_dt is not None:
+            for c_start, c_end in meeting_capture_intervals:
+                if _intervals_overlap_or_near(s_dt, e_dt, c_start, c_end):
+                    overlaps = True
+                    break
+        if not overlaps:
+            meeting_paused_fallback_seconds += span
+            meeting_paused_fallback_sessions += 1
+
+    comms_seconds = comms_mode_seconds + post_break_buffer_comms_seconds
+    comms_sessions = comms_mode_sessions + (post_break_buffer_sessions if post_break_buffer_comms_seconds > 0 else 0)
+    meeting_seconds = meeting_capture_seconds + meeting_paused_fallback_seconds
+    meeting_sessions = meeting_capture_sessions + meeting_paused_fallback_sessions
+    break_seconds = mandatory_break_seconds + natural_break_seconds
+    break_sessions = mandatory_break_sessions + natural_break_sessions
+
+    top_comms_apps = [
+        [name, round(secs / 60.0, 1)]
+        for name, secs in comms_app_seconds.most_common(6)
+        if secs > 0
+    ]
+
+    breakdown = {
+        "comms_mode_seconds": comms_mode_seconds,
+        "comms_mode_minutes": round(comms_mode_seconds / 60.0, 1),
+        "comms_mode_sessions": comms_mode_sessions,
+        "post_break_buffer_total_seconds": post_break_buffer_total_seconds,
+        "post_break_buffer_minutes": round(post_break_buffer_total_seconds / 60.0, 1),
+        "post_break_buffer_comms_seconds": post_break_buffer_comms_seconds,
+        "post_break_buffer_comms_minutes": round(post_break_buffer_comms_seconds / 60.0, 1),
+        "post_break_buffer_sessions": post_break_buffer_sessions,
+        "post_break_buffer_early_returns": post_break_buffer_early_returns,
+        "post_break_buffer_timeouts": post_break_buffer_timeouts,
+        "top_comms_apps": top_comms_apps,
+        "comms_app_seconds": dict(comms_app_seconds),
+        "meeting_capture_seconds": meeting_capture_seconds,
+        "meeting_capture_minutes": round(meeting_capture_seconds / 60.0, 1),
+        "meeting_paused_fallback_seconds": meeting_paused_fallback_seconds,
+        "meeting_paused_fallback_minutes": round(meeting_paused_fallback_seconds / 60.0, 1),
+        "mandatory_break_seconds": mandatory_break_seconds,
+        "mandatory_break_minutes": round(mandatory_break_seconds / 60.0, 1),
+        "natural_break_seconds": natural_break_seconds,
+        "natural_break_minutes": round(natural_break_seconds / 60.0, 1),
+    }
+
+    return _format_four_category_bill(
+        seconds_by_key={
+            "deep_focus": deep_focus_seconds,
+            "comms": comms_seconds,
+            "meeting": meeting_seconds,
+            "break": break_seconds,
+        },
+        sessions_by_key={
+            "deep_focus": deep_focus_sessions,
+            "comms": comms_sessions,
+            "meeting": meeting_sessions,
+            "break": break_sessions,
+        },
+        breakdown=breakdown,
+    )
+
+
+def aggregate_four_category_time_bill(day_bills: List[dict]) -> dict:
+    """Sums daily four-category bills cleanly across a multi-day window."""
+    seconds_by_key = {k: 0 for k, _ in FOUR_CATEGORY_SPECS}
+    sessions_by_key = {k: 0 for k, _ in FOUR_CATEGORY_SPECS}
+    comms_mode_seconds = 0
+    comms_mode_sessions = 0
+    post_break_buffer_total_seconds = 0
+    post_break_buffer_comms_seconds = 0
+    post_break_buffer_sessions = 0
+    post_break_buffer_early_returns = 0
+    post_break_buffer_timeouts = 0
+    meeting_capture_seconds = 0
+    meeting_paused_fallback_seconds = 0
+    mandatory_break_seconds = 0
+    natural_break_seconds = 0
+    comms_app_seconds: Dict[str, int] = collections.Counter()
+
+    for b in day_bills:
+        if not isinstance(b, dict):
+            continue
+        by_key = b.get("by_key") or {}
+        for k, _ in FOUR_CATEGORY_SPECS:
+            entry = by_key.get(k) or {}
+            seconds_by_key[k] += max(0, _safe_int(entry.get("seconds"), 0))
+            sessions_by_key[k] += max(0, _safe_int(entry.get("sessions"), 0))
+        bd = b.get("breakdown") or {}
+        comms_mode_seconds += max(0, _safe_int(bd.get("comms_mode_seconds"), 0))
+        comms_mode_sessions += max(0, _safe_int(bd.get("comms_mode_sessions"), 0))
+        post_break_buffer_total_seconds += max(0, _safe_int(bd.get("post_break_buffer_total_seconds"), 0))
+        post_break_buffer_comms_seconds += max(0, _safe_int(bd.get("post_break_buffer_comms_seconds"), 0))
+        post_break_buffer_sessions += max(0, _safe_int(bd.get("post_break_buffer_sessions"), 0))
+        post_break_buffer_early_returns += max(0, _safe_int(bd.get("post_break_buffer_early_returns"), 0))
+        post_break_buffer_timeouts += max(0, _safe_int(bd.get("post_break_buffer_timeouts"), 0))
+        meeting_capture_seconds += max(0, _safe_int(bd.get("meeting_capture_seconds"), 0))
+        meeting_paused_fallback_seconds += max(0, _safe_int(bd.get("meeting_paused_fallback_seconds"), 0))
+        mandatory_break_seconds += max(0, _safe_int(bd.get("mandatory_break_seconds"), 0))
+        natural_break_seconds += max(0, _safe_int(bd.get("natural_break_seconds"), 0))
+        for app_name, secs in (bd.get("comms_app_seconds") or {}).items():
+            if _safe_int(secs, 0) > 0:
+                comms_app_seconds[str(app_name)] += _safe_int(secs, 0)
+
+    top_comms_apps = [
+        [name, round(secs / 60.0, 1)]
+        for name, secs in comms_app_seconds.most_common(6)
+        if secs > 0
+    ]
+    breakdown = {
+        "comms_mode_seconds": comms_mode_seconds,
+        "comms_mode_minutes": round(comms_mode_seconds / 60.0, 1),
+        "comms_mode_sessions": comms_mode_sessions,
+        "post_break_buffer_total_seconds": post_break_buffer_total_seconds,
+        "post_break_buffer_minutes": round(post_break_buffer_total_seconds / 60.0, 1),
+        "post_break_buffer_comms_seconds": post_break_buffer_comms_seconds,
+        "post_break_buffer_comms_minutes": round(post_break_buffer_comms_seconds / 60.0, 1),
+        "post_break_buffer_sessions": post_break_buffer_sessions,
+        "post_break_buffer_early_returns": post_break_buffer_early_returns,
+        "post_break_buffer_timeouts": post_break_buffer_timeouts,
+        "top_comms_apps": top_comms_apps,
+        "comms_app_seconds": dict(comms_app_seconds),
+        "meeting_capture_seconds": meeting_capture_seconds,
+        "meeting_capture_minutes": round(meeting_capture_seconds / 60.0, 1),
+        "meeting_paused_fallback_seconds": meeting_paused_fallback_seconds,
+        "meeting_paused_fallback_minutes": round(meeting_paused_fallback_seconds / 60.0, 1),
+        "mandatory_break_seconds": mandatory_break_seconds,
+        "mandatory_break_minutes": round(mandatory_break_seconds / 60.0, 1),
+        "natural_break_seconds": natural_break_seconds,
+        "natural_break_minutes": round(natural_break_seconds / 60.0, 1),
+    }
+    return _format_four_category_bill(seconds_by_key, sessions_by_key, breakdown)
+
+
+def render_four_category_markdown_lines(bill: Optional[dict]) -> List[str]:
+    if not bill or bill.get("total_seconds", 0) <= 0:
+        return ["- 暂无可归类的四分类时间记录。"]
+    lines = [
+        "| 类别 | 时长（分钟） | 段数/次数 | 占比 |",
+        "|---|---:|---:|---:|",
+    ]
+    for row in bill.get("categories") or []:
+        lines.append(
+            f"| {row['label']} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |"
+        )
+    bd = bill.get("breakdown") or {}
+    notes = []
+    if bd.get("comms_mode_sessions", 0) > 0 or bd.get("post_break_buffer_sessions", 0) > 0:
+        comms_detail = (
+            f"沟通协作拆分：全天沟通态 {bd.get('comms_mode_minutes', 0)}m（{bd.get('comms_mode_sessions', 0)} 次）"
+            f" + 休后清消息缓冲 {bd.get('post_break_buffer_comms_minutes', 0)}m"
+            f"（缓冲触发 {bd.get('post_break_buffer_sessions', 0)} 次，2m 回归提前切入 {bd.get('post_break_buffer_early_returns', 0)} 次 / 满 10m 切换 {bd.get('post_break_buffer_timeouts', 0)} 次）"
+        )
+        top_apps = bd.get("top_comms_apps") or []
+        if top_apps:
+            comms_detail += "；主要沟通应用：" + ", ".join(f"{n}({m}m)" for n, m in top_apps[:4])
+        notes.append(comms_detail)
+    if bd.get("mandatory_break_minutes", 0) > 0 or bd.get("natural_break_minutes", 0) > 0:
+        notes.append(
+            f"休息拆分：强制离屏休息 {bd.get('mandatory_break_minutes', 0)}m + 自然离席休息 {bd.get('natural_break_minutes', 0)}m"
+        )
+    for n in notes:
+        lines.append(f"- {n}")
+    return lines
+
+
 def format_hour_slot(hour: int) -> str:
     return f"{hour:02d}:00-{(hour + 1) % 24:02d}:00"
 
@@ -757,6 +1157,7 @@ def aggregate_rhythm_window(
     filtered_e2e_records = 0
 
     all_task_entries: List[dict] = []
+    day_four_bills: List[dict] = []
     agg_auto_stats = {
         "total_segments": 0,
         "auto_tagged_segments": 0,
@@ -786,6 +1187,7 @@ def aggregate_rhythm_window(
 
         day_entries, day_auto = compute_day_task_segments(records)
         all_task_entries.extend(day_entries)
+        day_four_bills.append(compute_day_four_category_bill(records, task_entries=day_entries))
         for k in agg_auto_stats:
             agg_auto_stats[k] += day_auto[k]
 
@@ -980,8 +1382,9 @@ def aggregate_rhythm_window(
     posture_candidates.sort(key=lambda t: (-t[0], -t[1], t[2]))
     posture_risk_hours = sorted(t[2] for t in posture_candidates[:3])
 
-    # 4) Real project time bill (canonical Memory Hub tasks prioritized)
+    # 4) Real project time bill (canonical Memory Hub tasks prioritized) & four-category time bill
     project_time_bill = aggregate_task_time_bill(all_task_entries, limit=12, task_index=task_index)
+    four_category_time_bill = aggregate_four_category_time_bill(day_four_bills)
 
     top_app_minutes = [
         [name, round(secs / 60.0, 1)]
@@ -1027,6 +1430,7 @@ def aggregate_rhythm_window(
         "baseline_hourly_app_switches": baseline_hourly_app_switches,
         "posture_risk_hours": posture_risk_hours,
         "posture_issue_counts": dict(posture_issue_counts),
+        "four_category_time_bill": four_category_time_bill,
         "project_time_bill": project_time_bill,
         "top_app_minutes": top_app_minutes,
         "im_app_minutes": im_app_minutes,
@@ -1081,6 +1485,7 @@ def build_rhythm_ai_payload(stats: dict, model: str) -> dict:
         "top_interrupt_sources": stats["top_interrupt_sources"][:4],
         "posture_risk_hours": [format_hour_slot(h) for h in stats["posture_risk_hours"]],
         "posture_issue_counts": stats["posture_issue_counts"],
+        "four_category_time_bill": stats.get("four_category_time_bill"),
         "project_time_bill": stats["project_time_bill"][:6],
         "top_app_minutes": stats["top_app_minutes"][:6],
     }
@@ -1336,7 +1741,13 @@ def render_rhythm_markdown(memory: dict) -> str:
         f"- **高风险时段**：{format_hour_list(memory.get('posture_risk_hours') or [])}",
         f"- **坐姿告警分布**：`{json.dumps(memory.get('posture_issue_counts') or {}, ensure_ascii=False)}`",
         "",
-        "## 4. 按自动任务标签归类的真实项目时间账单",
+        "## 4. 四分类时间账单（深度专注 / 沟通协作 / 会议 / 休息）",
+    ])
+    lines.extend(render_four_category_markdown_lines(memory.get("four_category_time_bill")))
+
+    lines.extend([
+        "",
+        "## 5. 按自动任务标签归类的真实项目时间账单（深度专注拆解）",
     ])
     bill = memory.get("project_time_bill") or []
     if bill:
@@ -1354,7 +1765,7 @@ def render_rhythm_markdown(memory: dict) -> str:
     lines.extend([
         f"- 自动打标覆盖率：{auto_stats.get('coverage_pct', 0)}%（非默认标签 {auto_stats.get('non_default_segments', 0)}/{auto_stats.get('total_segments', 0)} 段，权威任务对齐 {auto_stats.get('canonical_coverage_pct', 0)}%，人工覆写率 {auto_stats.get('override_rate_pct', 0)}%）",
         "",
-        "## 5. 跨天节律洞察与次日安排",
+        "## 6. 跨天节律洞察与次日安排",
     ])
     for ins in memory.get("rhythm_insights") or []:
         lines.append(f"- {ins}")

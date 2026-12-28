@@ -146,6 +146,7 @@ public struct FlowAssessment: Equatable {
     public let naturalBreakpointReason: NaturalBreakpointReason?
     public let driftNudge: DriftNudge?
     public let driftFeedback: DriftNudgeFeedback?
+    public let isDriftNudgeExempt: Bool
 
     public init(
         state: FlowState,
@@ -158,7 +159,8 @@ public struct FlowAssessment: Equatable {
         hasNaturalBreakpoint: Bool,
         naturalBreakpointReason: NaturalBreakpointReason?,
         driftNudge: DriftNudge?,
-        driftFeedback: DriftNudgeFeedback?
+        driftFeedback: DriftNudgeFeedback?,
+        isDriftNudgeExempt: Bool = false
     ) {
         self.state = state
         self.flowScore = flowScore
@@ -172,6 +174,7 @@ public struct FlowAssessment: Equatable {
         self.naturalBreakpointReason = naturalBreakpointReason
         self.driftNudge = driftNudge
         self.driftFeedback = driftFeedback
+        self.isDriftNudgeExempt = isDriftNudgeExempt
     }
 }
 
@@ -510,7 +513,8 @@ public final class FlowStateDetector {
         idleSeconds: TimeInterval,
         isDeepCreativeApp: Bool? = nil,
         inFlowGrace: Bool = false,
-        isActiveWork: Bool = true
+        isActiveWork: Bool = true,
+        isExemptFromDriftNudge: Bool = false
     ) -> FlowAssessment {
         let normalizedApp = DeepCreativeAppClassifier.normalizeAppName(frontmostAppName)
         let creative = isDeepCreativeApp ?? DeepCreativeAppClassifier.isDeepCreativeApp(
@@ -612,7 +616,7 @@ public final class FlowStateDetector {
 
         // Drift nudge trigger with sustained threshold & exponential backoff
         var emittedNudge: DriftNudge?
-        if isActiveWork && !inFlowGrace {
+        if isActiveWork && !inFlowGrace && !isExemptFromDriftNudge {
             if scoreResult.state == .drifting {
                 if driftingSince == nil {
                     driftingSince = now
@@ -658,7 +662,8 @@ public final class FlowStateDetector {
             hasNaturalBreakpoint: breakpointReason != nil,
             naturalBreakpointReason: breakpointReason,
             driftNudge: emittedNudge,
-            driftFeedback: emittedFeedback
+            driftFeedback: emittedFeedback,
+            isDriftNudgeExempt: isExemptFromDriftNudge
         )
     }
 

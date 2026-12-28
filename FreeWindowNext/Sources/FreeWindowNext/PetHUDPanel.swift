@@ -6,6 +6,8 @@ enum PetMood: Equatable {
     case focused
     case warning15s
     case breaking
+    case postBreakBuffer
+    case commsMode
     case meetingPaused
     case awayPaused
     case postureAlert
@@ -32,6 +34,8 @@ final class PetHUDModel: ObservableObject {
         case .focused: return Color(red: 0.24, green: 0.86, blue: 0.65)
         case .warning15s: return Color(red: 0.99, green: 0.54, blue: 0.20)
         case .breaking: return Color(red: 0.36, green: 0.70, blue: 1.0)
+        case .postBreakBuffer: return Color(red: 0.24, green: 0.80, blue: 0.92)
+        case .commsMode: return Color(red: 0.96, green: 0.74, blue: 0.30)
         case .meetingPaused: return Color(red: 0.68, green: 0.56, blue: 0.98)
         case .awayPaused: return Color(red: 0.56, green: 0.64, blue: 0.75)
         case .postureAlert: return Color(red: 0.98, green: 0.40, blue: 0.42)
@@ -43,6 +47,8 @@ final class PetHUDModel: ObservableObject {
         case .focused: return Color(red: 0.09, green: 0.62, blue: 0.48)
         case .warning15s: return Color(red: 0.88, green: 0.26, blue: 0.18)
         case .breaking: return Color(red: 0.18, green: 0.46, blue: 0.88)
+        case .postBreakBuffer: return Color(red: 0.12, green: 0.56, blue: 0.72)
+        case .commsMode: return Color(red: 0.78, green: 0.52, blue: 0.16)
         case .meetingPaused: return Color(red: 0.48, green: 0.36, blue: 0.82)
         case .awayPaused: return Color(red: 0.38, green: 0.46, blue: 0.58)
         case .postureAlert: return Color(red: 0.80, green: 0.22, blue: 0.28)
@@ -216,6 +222,8 @@ private struct PetHUDView: View {
         case .focused: return "hare.fill"
         case .warning15s: return "bell.badge.fill"
         case .breaking: return "cup.and.saucer.fill"
+        case .postBreakBuffer: return "tray.full.fill"
+        case .commsMode: return "bubble.left.and.bubble.right.fill"
         case .meetingPaused: return "mic.fill"
         case .awayPaused: return "moon.zzz.fill"
         case .postureAlert: return "figure.stand"

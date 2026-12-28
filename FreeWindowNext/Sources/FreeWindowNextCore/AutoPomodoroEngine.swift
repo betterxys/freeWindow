@@ -4,6 +4,7 @@ public enum AutoPomodoroPhase: String, Codable, Equatable {
     case working
     case preBreakWarning
     case breaking
+    case postBreakBuffer
     case pausedAway
     case pausedMeeting
     case pausedDND
@@ -23,6 +24,8 @@ public struct PresenceSnapshot: Equatable {
     /// True when the user is actively speaking into a voice dictation / IME process so long dictation
     /// (>60s without HID events while camera is released) does not falsely trigger `paused_away`.
     public var voiceDictationActive: Bool
+    /// Optional per-tick non-comms work app flag used during `.postBreakBuffer` for zero-click early return.
+    public var isNonCommsWorkApp: Bool?
 
     public init(
         idleSeconds: TimeInterval = 0,
@@ -34,7 +37,8 @@ public struct PresenceSnapshot: Equatable {
         manualDND: Bool = false,
         isDeepFlow: Bool? = nil,
         hasNaturalBreakpoint: Bool? = nil,
-        voiceDictationActive: Bool = false
+        voiceDictationActive: Bool = false,
+        isNonCommsWorkApp: Bool? = nil
     ) {
         self.idleSeconds = idleSeconds
         self.cameraEnabled = cameraEnabled
@@ -46,6 +50,7 @@ public struct PresenceSnapshot: Equatable {
         self.isDeepFlow = isDeepFlow
         self.hasNaturalBreakpoint = hasNaturalBreakpoint
         self.voiceDictationActive = voiceDictationActive
+        self.isNonCommsWorkApp = isNonCommsWorkApp
     }
 
     /// Meeting detection strictly uses live active signals (NEVER background process presence).
@@ -80,6 +85,9 @@ public struct AutoPomodoroSettings: Codable, Equatable {
     public var naturalBreakResetSeconds: TimeInterval
     public var enableFlowNaturalBreak: Bool
     public var maxFlowGraceSeconds: TimeInterval
+    public var enablePostBreakBuffer: Bool
+    public var postBreakBufferSeconds: TimeInterval
+    public var postBreakEarlyReturnSeconds: TimeInterval
 
     public init(
         workSeconds: TimeInterval = 45 * 60,
@@ -91,7 +99,10 @@ public struct AutoPomodoroSettings: Codable, Equatable {
         idlePauseThresholdSeconds: TimeInterval = 60,
         naturalBreakResetSeconds: TimeInterval = 5 * 60,
         enableFlowNaturalBreak: Bool = true,
-        maxFlowGraceSeconds: TimeInterval = 600
+        maxFlowGraceSeconds: TimeInterval = 600,
+        enablePostBreakBuffer: Bool = true,
+        postBreakBufferSeconds: TimeInterval = 10 * 60,
+        postBreakEarlyReturnSeconds: TimeInterval = 2 * 60
     ) {
         self.workSeconds = workSeconds
         self.shortBreakSeconds = shortBreakSeconds
@@ -103,6 +114,9 @@ public struct AutoPomodoroSettings: Codable, Equatable {
         self.naturalBreakResetSeconds = naturalBreakResetSeconds
         self.enableFlowNaturalBreak = enableFlowNaturalBreak
         self.maxFlowGraceSeconds = max(0, maxFlowGraceSeconds)
+        self.enablePostBreakBuffer = enablePostBreakBuffer
+        self.postBreakBufferSeconds = max(0, postBreakBufferSeconds)
+        self.postBreakEarlyReturnSeconds = max(0, postBreakEarlyReturnSeconds)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -116,6 +130,9 @@ public struct AutoPomodoroSettings: Codable, Equatable {
         case naturalBreakResetSeconds
         case enableFlowNaturalBreak
         case maxFlowGraceSeconds
+        case enablePostBreakBuffer
+        case postBreakBufferSeconds
+        case postBreakEarlyReturnSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -131,6 +148,9 @@ public struct AutoPomodoroSettings: Codable, Equatable {
         self.naturalBreakResetSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .naturalBreakResetSeconds) ?? defaults.naturalBreakResetSeconds
         self.enableFlowNaturalBreak = try c.decodeIfPresent(Bool.self, forKey: .enableFlowNaturalBreak) ?? defaults.enableFlowNaturalBreak
         self.maxFlowGraceSeconds = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .maxFlowGraceSeconds) ?? defaults.maxFlowGraceSeconds)
+        self.enablePostBreakBuffer = try c.decodeIfPresent(Bool.self, forKey: .enablePostBreakBuffer) ?? defaults.enablePostBreakBuffer
+        self.postBreakBufferSeconds = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .postBreakBufferSeconds) ?? defaults.postBreakBufferSeconds)
+        self.postBreakEarlyReturnSeconds = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .postBreakEarlyReturnSeconds) ?? defaults.postBreakEarlyReturnSeconds)
     }
 }
 
@@ -140,6 +160,8 @@ public enum AutoPomodoroEvent: Equatable {
     case startedBreak(isLongBreak: Bool, durationSeconds: Int)
     case startedBreakFromFlowGrace(reason: FlowBreakTriggerReason, graceUsedSeconds: Int)
     case breakCompleted(completedCycles: Int)
+    case enteredPostBreakBuffer(durationSeconds: Int)
+    case endedPostBreakBuffer(reason: PostBreakBufferEndReason, durationSeconds: Int)
     case pausedForMeeting
     case pausedAway
     case pausedDND
@@ -164,9 +186,16 @@ public final class AutoPomodoroEngine {
     public private(set) var flowGraceHardCapTarget: TimeInterval = 0
     public private(set) var lastBreakReason: FlowBreakTriggerReason = .scheduled
     public private(set) var lastFlowGraceUsedSeconds: TimeInterval = 0
+    public private(set) var postBreakBufferElapsed: TimeInterval = 0
+    public private(set) var postBreakBufferRemaining: TimeInterval = 0
+    public private(set) var postBreakWorkDwellSeconds: TimeInterval = 0
+    public private(set) var lastPostBreakBufferDuration: TimeInterval = 0
+    public private(set) var lastPostBreakBufferEndReason: PostBreakBufferEndReason?
     private var flowGraceConsumedInCycle: Bool = false
     private var storedIsDeepFlow: Bool = false
     private var storedHasNaturalBreakpoint: Bool = false
+    private var storedIsNonCommsWorkApp: Bool = false
+    private var resumePostBreakBufferAfterAway: Bool = false
     private var currentDayKey: String?
 
     public init(settings: AutoPomodoroSettings = AutoPomodoroSettings()) {
@@ -188,6 +217,11 @@ public final class AutoPomodoroEngine {
         )
     }
 
+    /// Update persistent non-comms work app flag used when `PresenceSnapshot.isNonCommsWorkApp` is nil.
+    public func updatePostBreakWorkSignal(isNonCommsWorkApp: Bool) {
+        self.storedIsNonCommsWorkApp = isNonCommsWorkApp
+    }
+
     /// Update pomodoro settings live and synchronize currentWorkTarget for active/paused non-breaking cycles.
     public func updateSettings(_ newSettings: AutoPomodoroSettings) {
         let oldWorkSeconds = settings.workSeconds
@@ -199,6 +233,14 @@ public final class AutoPomodoroEngine {
             // Preserve remaining snooze extension relative to updated work duration if already snoozed
             let extra = max(0, currentWorkTarget - oldWorkSeconds)
             currentWorkTarget = newSettings.workSeconds + extra
+        }
+        if phase == .postBreakBuffer {
+            if !newSettings.enablePostBreakBuffer || newSettings.postBreakBufferSeconds <= 0 {
+                postBreakBufferRemaining = 0
+            } else {
+                postBreakBufferRemaining = max(0, newSettings.postBreakBufferSeconds - postBreakBufferElapsed)
+            }
+            return
         }
         if isInFlowGrace {
             if !newSettings.enableFlowNaturalBreak || newSettings.maxFlowGraceSeconds <= 0 {
@@ -249,6 +291,8 @@ public final class AutoPomodoroEngine {
         switch phase {
         case .breaking:
             return max(0, Int(ceil(breakRemaining)))
+        case .postBreakBuffer:
+            return max(0, Int(ceil(postBreakBufferRemaining)))
         case .working, .preBreakWarning, .pausedAway, .pausedMeeting, .pausedDND:
             return max(0, Int(ceil(workRemaining)))
         }
@@ -278,6 +322,9 @@ public final class AutoPomodoroEngine {
             } else {
                 // Slept/locked >= 5 minutes: natural break achieved, reset cycle cleanly
                 let prevPhase = phase
+                if phase == .postBreakBuffer || resumePostBreakBufferAfterAway {
+                    endBufferOnReset(reason: .naturalBreakReset, events: &events)
+                }
                 let hadWork = workElapsed > 0
                 lastResetWorkElapsed = workElapsed
                 workElapsed = 0
@@ -304,7 +351,7 @@ public final class AutoPomodoroEngine {
                     case .pausedMeeting: events.append(.pausedForMeeting)
                     case .pausedAway: events.append(.pausedAway)
                     case .working: events.append(.resumedWorking)
-                    case .preBreakWarning, .breaking: break
+                    case .preBreakWarning, .breaking, .postBreakBuffer: break
                     }
                 }
                 return events
@@ -322,6 +369,9 @@ public final class AutoPomodoroEngine {
 
         // 3. Priority check: Manual DND -> Meeting -> Presence
         if signals.manualDND {
+            if phase == .postBreakBuffer || resumePostBreakBufferAfterAway {
+                endBufferOnReset(reason: .interrupted, events: &events)
+            }
             if phase != .pausedDND {
                 phase = .pausedDND
                 pausedDuration = 0
@@ -333,6 +383,9 @@ public final class AutoPomodoroEngine {
         }
 
         if signals.isMeetingActive {
+            if phase == .postBreakBuffer || resumePostBreakBufferAfterAway {
+                endBufferOnReset(reason: .interrupted, events: &events)
+            }
             if phase != .pausedMeeting {
                 phase = .pausedMeeting
                 pausedDuration = 0
@@ -347,7 +400,12 @@ public final class AutoPomodoroEngine {
         if !present {
             if phase != .pausedAway {
                 let wasWorking = (phase == .working || phase == .preBreakWarning)
+                let wasInBuffer = (phase == .postBreakBuffer)
                 phase = .pausedAway
+                if wasInBuffer {
+                    resumePostBreakBufferAfterAway = true
+                    postBreakWorkDwellSeconds = 0
+                }
                 if !signals.cameraEnabled && wasWorking {
                     // Roll back the idle tail that elapsed before threshold triggered, and credit true idle duration
                     let rollback = min(workElapsed, min(signals.idleSeconds, settings.idlePauseThresholdSeconds))
@@ -362,19 +420,65 @@ public final class AutoPomodoroEngine {
             } else {
                 pausedDuration += dt
             }
-            if pausedDuration >= settings.naturalBreakResetSeconds && workElapsed > 0 {
-                let totalPaused = Int(pausedDuration)
-                lastResetWorkElapsed = workElapsed
-                workElapsed = 0
-                currentWorkTarget = settings.workSeconds
-                pausedDuration = 0
-                resetFlowGraceState(resetCycleFlag: true)
-                events.append(.autoResetAfterNaturalBreak(pausedSeconds: totalPaused))
+            if pausedDuration >= settings.naturalBreakResetSeconds {
+                if resumePostBreakBufferAfterAway {
+                    endBufferOnReset(reason: .naturalBreakReset, events: &events)
+                    pausedDuration = 0
+                } else if workElapsed > 0 {
+                    let totalPaused = Int(pausedDuration)
+                    lastResetWorkElapsed = workElapsed
+                    workElapsed = 0
+                    currentWorkTarget = settings.workSeconds
+                    pausedDuration = 0
+                    resetFlowGraceState(resetCycleFlag: true)
+                    events.append(.autoResetAfterNaturalBreak(pausedSeconds: totalPaused))
+                }
             }
             return events
         }
 
-        // 4. User is present and not in meeting / DND -> resume or continue working
+        // 4. User is present and not in meeting / DND -> resume or continue post-break buffer / working
+        if phase == .pausedAway && resumePostBreakBufferAfterAway {
+            if pausedDuration >= settings.naturalBreakResetSeconds {
+                endBufferOnReset(reason: .naturalBreakReset, events: &events)
+                pausedDuration = 0
+                phase = .working
+                events.append(.resumedWorking)
+            } else {
+                pausedDuration = 0
+                resumePostBreakBufferAfterAway = false
+                phase = .postBreakBuffer
+            }
+        }
+
+        if phase == .postBreakBuffer {
+            if !settings.enablePostBreakBuffer || settings.postBreakBufferSeconds <= 0 {
+                finishPostBreakBuffer(reason: .manualSkip, nextPhase: .working, events: &events)
+                return events
+            }
+            postBreakBufferElapsed += dt
+            postBreakBufferRemaining = max(0, settings.postBreakBufferSeconds - postBreakBufferElapsed)
+
+            let effectiveIsNonCommsWorkApp = signals.isNonCommsWorkApp ?? storedIsNonCommsWorkApp
+            if effectiveIsNonCommsWorkApp {
+                postBreakWorkDwellSeconds += dt
+            } else {
+                postBreakWorkDwellSeconds = 0
+            }
+
+            if settings.postBreakEarlyReturnSeconds > 0
+                && postBreakWorkDwellSeconds >= settings.postBreakEarlyReturnSeconds {
+                finishPostBreakBuffer(reason: .returnedToWork, nextPhase: .working, events: &events)
+                return events
+            }
+
+            if postBreakBufferRemaining <= 0 {
+                finishPostBreakBuffer(reason: .timeout, nextPhase: .working, events: &events)
+                return events
+            }
+            return events
+        }
+
         if phase == .pausedAway || phase == .pausedMeeting || phase == .pausedDND {
             // ONLY true away pause counts as a natural break; meetings/DND preserve workElapsed!
             if phase == .pausedAway && pausedDuration >= settings.naturalBreakResetSeconds && workElapsed > 0 {
@@ -451,6 +555,15 @@ public final class AutoPomodoroEngine {
         return events
     }
 
+    /// Manually exits `.postBreakBuffer` early and enters `.working` immediately.
+    @discardableResult
+    public func endPostBreakBufferEarly(reason: PostBreakBufferEndReason = .manualSkip) -> [AutoPomodoroEvent] {
+        guard phase == .postBreakBuffer else { return [] }
+        var events: [AutoPomodoroEvent] = []
+        finishPostBreakBuffer(reason: reason, nextPhase: .working, events: &events)
+        return events
+    }
+
     /// Triggered by 1-click "正忙/开会，推迟 15 分钟" during 15s pre-break warning (or work phase).
     @discardableResult
     public func snooze15Minutes() -> [AutoPomodoroEvent] {
@@ -470,6 +583,7 @@ public final class AutoPomodoroEngine {
         workElapsed = 0
         currentWorkTarget = settings.workSeconds
         pausedDuration = 0
+        resetPostBreakBufferState()
         resetFlowGraceState(resetCycleFlag: true)
         phase = .working
         return [.escapedBreak(remainingSeconds: rem)]
@@ -479,6 +593,9 @@ public final class AutoPomodoroEngine {
     @discardableResult
     public func forceStartBreakNow() -> [AutoPomodoroEvent] {
         var events: [AutoPomodoroEvent] = []
+        if phase == .postBreakBuffer || resumePostBreakBufferAfterAway {
+            endBufferOnReset(reason: .interrupted, events: &events)
+        }
         resetFlowGraceState(resetCycleFlag: true)
         startBreak(reason: .manual, graceUsed: 0, events: &events)
         return events
@@ -511,8 +628,48 @@ public final class AutoPomodoroEngine {
         currentWorkTarget = settings.workSeconds
         pausedDuration = 0
         resetFlowGraceState(resetCycleFlag: true)
-        phase = .working
         events.append(.breakCompleted(completedCycles: completedCycles))
+        if settings.enablePostBreakBuffer && settings.postBreakBufferSeconds > 0 {
+            phase = .postBreakBuffer
+            postBreakBufferElapsed = 0
+            postBreakBufferRemaining = settings.postBreakBufferSeconds
+            postBreakWorkDwellSeconds = 0
+            resumePostBreakBufferAfterAway = false
+            events.append(.enteredPostBreakBuffer(durationSeconds: Int(round(settings.postBreakBufferSeconds))))
+        } else {
+            resetPostBreakBufferState()
+            phase = .working
+        }
+    }
+
+    private func finishPostBreakBuffer(
+        reason: PostBreakBufferEndReason,
+        nextPhase: AutoPomodoroPhase,
+        events: inout [AutoPomodoroEvent]
+    ) {
+        let elapsed = postBreakBufferElapsed
+        lastPostBreakBufferDuration = elapsed
+        lastPostBreakBufferEndReason = reason
+        resetPostBreakBufferState()
+        workElapsed = 0
+        currentWorkTarget = settings.workSeconds
+        phase = nextPhase
+        events.append(.endedPostBreakBuffer(reason: reason, durationSeconds: Int(round(elapsed))))
+    }
+
+    private func endBufferOnReset(reason: PostBreakBufferEndReason, events: inout [AutoPomodoroEvent]) {
+        let elapsed = postBreakBufferElapsed
+        lastPostBreakBufferDuration = elapsed
+        lastPostBreakBufferEndReason = reason
+        resetPostBreakBufferState()
+        events.append(.endedPostBreakBuffer(reason: reason, durationSeconds: Int(round(elapsed))))
+    }
+
+    private func resetPostBreakBufferState() {
+        postBreakBufferElapsed = 0
+        postBreakBufferRemaining = 0
+        postBreakWorkDwellSeconds = 0
+        resumePostBreakBufferAfterAway = false
     }
 
     private func resetFlowGraceState(resetCycleFlag: Bool) {

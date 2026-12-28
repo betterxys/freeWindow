@@ -63,7 +63,7 @@ class EvolutionReviewTests(unittest.TestCase):
             {"event": "feature_acted", "payload": {"feature": "auto_task_tagger", "action": "kept", "latency_s": "0.5"}},
         ]
         ai = er.summarize_ai_features(records)
-        self.assertEqual(len(ai), 9)
+        self.assertEqual(len(ai), 11)
 
         nl = ai["workspace_nl_layout"]
         self.assertEqual(nl["exposed"], 4)
@@ -468,6 +468,55 @@ class EvolutionReviewTests(unittest.TestCase):
             ai_summary = er.summarize_ai_features(records)
             self.assertEqual(ai_summary["busy_intent_classifier"]["exposed"], 0)
             self.assertEqual(ai_summary["break_context_handoff"]["exposed"], 1)
+
+    def test_comms_buffer_features_and_four_category_bill_in_evolution_review(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td)
+            _write_jsonl(logs_dir / "2026-12-26.jsonl", [
+                {"ts": "2026-12-26T10:30:00+08:00", "event": "comms_mode_exited", "payload": {"app": "企业微信", "duration_s": "600", "reason": "returned_to_work"}},
+                {"ts": "2026-12-26T10:45:00+08:00", "event": "break_started", "payload": {"work_elapsed_s": "2700", "deep_focus_seconds": "2100", "comms_seconds": "600"}},
+                {"ts": "2026-12-26T10:50:00+08:00", "event": "break_completed", "payload": {"cycles": "1"}},
+                {"ts": "2026-12-26T10:55:00+08:00", "event": "post_break_buffer_ended", "payload": {"duration_s": "300", "reason": "returned_to_work", "comms_seconds": "180"}},
+                {"ts": "2026-12-26T14:30:00+08:00", "event": "post_meeting_capture", "payload": {"meeting_app": "TencentMeeting", "duration_s": "1800"}},
+                # post_break_comms_buffer telemetry (3 exposed, 3 acted -> 保留)
+                {"event": "feature_exposed", "payload": {"feature": "post_break_comms_buffer", "trigger": "break_completed"}},
+                {"event": "feature_acted", "payload": {"feature": "post_break_comms_buffer", "action": "returned_to_work", "latency_s": "300"}},
+                {"event": "feature_exposed", "payload": {"feature": "post_break_comms_buffer", "trigger": "break_completed"}},
+                {"event": "feature_acted", "payload": {"feature": "post_break_comms_buffer", "action": "returned_to_work", "latency_s": "240"}},
+                {"event": "feature_exposed", "payload": {"feature": "post_break_comms_buffer", "trigger": "break_completed"}},
+                {"event": "feature_acted", "payload": {"feature": "post_break_comms_buffer", "action": "used_full_buffer", "latency_s": "600"}},
+                # comms_mode_classifier telemetry (3 exposed, 3 acted -> 保留)
+                {"event": "feature_exposed", "payload": {"feature": "comms_mode_classifier", "trigger": "comms_dwell_120s"}},
+                {"event": "feature_acted", "payload": {"feature": "comms_mode_classifier", "action": "isolated_comms_session", "latency_s": "600"}},
+                {"event": "feature_exposed", "payload": {"feature": "comms_mode_classifier", "trigger": "comms_dwell_120s"}},
+                {"event": "feature_acted", "payload": {"feature": "comms_mode_classifier", "action": "isolated_comms_session", "latency_s": "480"}},
+                {"event": "feature_exposed", "payload": {"feature": "comms_mode_classifier", "trigger": "comms_dwell_120s"}},
+                {"event": "feature_acted", "payload": {"feature": "comms_mode_classifier", "action": "isolated_comms_session", "latency_s": "360"}},
+            ])
+            summary = er.build_evolution_summary(
+                logs_dir=logs_dir,
+                end_date=datetime.date(2026, 12, 26),
+                days=2,
+                baseline_days=7,
+            )
+            by_id = {v["id"]: v for v in summary["verdicts"]}
+            self.assertEqual(by_id["post_break_comms_buffer"]["verdict"], er.VERDICT_KEEP)
+            self.assertEqual(by_id["comms_mode_classifier"]["verdict"], er.VERDICT_KEEP)
+
+            recent_four = summary["four_category_time_bill"]["recent"]["by_key"]
+            self.assertEqual(recent_four["deep_focus"]["minutes"], 35.0)
+            self.assertEqual(recent_four["comms"]["minutes"], 13.0)
+            self.assertEqual(recent_four["meeting"]["minutes"], 30.0)
+            self.assertEqual(recent_four["break"]["minutes"], 5.0)
+
+            md = er.render_markdown(
+                summary,
+                ai_text=None,
+                ai_meta={"used_ai": False, "error_kind": "no_api_key", "model": "hy4", "http_status": None, "latency_ms": 0},
+            )
+            self.assertIn("四分类时间账单对照", md)
+            self.assertIn("休后清消息缓冲窗", md)
+            self.assertIn("全天沟通协作态识别", md)
 
 
 if __name__ == "__main__":

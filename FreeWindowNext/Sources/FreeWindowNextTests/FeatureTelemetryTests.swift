@@ -2,7 +2,7 @@ import Foundation
 import FreeWindowNextCore
 
 func runFeatureTelemetryTests() {
-    // 1. All 9 standard AIFeatureID enum values match ai-native-v2.plan.md exactly
+    // 1. All 11 standard AIFeatureID enum values match canonical telemetry schema
     let expectedRawIDs: [String] = [
         "flow_natural_break",
         "flow_drift_nudge",
@@ -13,9 +13,11 @@ func runFeatureTelemetryTests() {
         "workspace_nl_layout",
         "busy_intent_classifier",
         "post_meeting_capture",
+        "post_break_comms_buffer",
+        "comms_mode_classifier",
     ]
-    check("FeatureTelemetry AIFeatureID contains all 9 plan values in canonical raw format",
-          AIFeatureID.allCases.count == 9
+    check("FeatureTelemetry AIFeatureID contains all 11 canonical values in raw format",
+          AIFeatureID.allCases.count == 11
           && AIFeatureID.allCases.map(\.rawValue) == expectedRawIDs
           && AIFeatureID.allCases.allSatisfy { !$0.displayName.isEmpty })
 
@@ -107,8 +109,8 @@ func runFeatureTelemetryTests() {
           && nlSummary.cooldownMultiplier == 1.0)
 
     let allEmpty = FeatureTelemetry.summarizeAll(events: [])
-    check("FeatureTelemetry summarizeAll initializes all 9 features cleanly with 0 rates when empty",
-          allEmpty.count == 9
+    check("FeatureTelemetry summarizeAll initializes all 11 features cleanly with 0 rates when empty",
+          allEmpty.count == 11
           && allEmpty.values.allSatisfy { !$0.hasActivity && $0.adoptionRate == 0 && !$0.shouldAutoBackoff })
 
     // 5. Auto-backoff: 3 consecutive ignores (interleaved with exposures) triggers silence; acted resets streak

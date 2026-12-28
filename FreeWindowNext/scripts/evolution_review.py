@@ -3,7 +3,7 @@
 FreeWindowNext 48-Hour AI Evolution Review & Behavior Verdict Engine (Workstream A)
 - Aggregates recent N days (default: 2) vs baseline M days (default: 7) from ~/.freewindow/logs/*.jsonl
 - Evaluates both base features (hotkeys/window mgmt, QuickSwitcher, PetHUD, forced break, posture)
-  and all 9 AI-Native v2 features (`feature_exposed`, `feature_acted`, `feature_ignored`, `feature_overridden`)
+  and all 11 AI-Native v2 features (`feature_exposed`, `feature_acted`, `feature_ignored`, `feature_overridden`)
 - Connects directly to TokenLink `hy4` (auto `reasoning_effort: "no_think"`, `max_tokens: 65536`, 60s timeout,
   automatic proxy bypass for `*.woa.com`), with graceful offline local rule-based fallback
 - Writes `~/.freewindow/reviews/evolution-YYYY-MM-DD.md` (0600) or prints without writing on `--dry-run`
@@ -27,7 +27,8 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import memory_integrations
+import memory_integrations  # noqa: E402
+import rhythm_memory  # noqa: E402
 
 BASE_DIR = pathlib.Path.home() / ".freewindow"
 LOGS_DIR = BASE_DIR / "logs"
@@ -66,6 +67,8 @@ AI_FEATURE_CATALOG = [
     ("workspace_nl_layout", "QuickSwitcher 自然语言排布", "执行成功率 >= 90%，30s 内手拖覆写率 < 20%"),
     ("busy_intent_classifier", "意图级忙碌判断", "AI 口述误暂停趋近 0%，真实会议 <= 5s 暂停"),
     ("post_meeting_capture", "会后轻量记录", "会议 >= 3m 自动归档，轻提示零打扰"),
+    ("post_break_comms_buffer", "休后清消息缓冲窗", "休后 10m 自适应缓冲，2m 回归主工作零点击提前切入，采纳率 >= 50%"),
+    ("comms_mode_classifier", "全天沟通协作态识别", "连续 2m 沟通自动独立记账且豁免漂移，护眼底线不放松"),
 ]
 
 AI_FEATURE_LABELS = {fid: label for fid, label, _ in AI_FEATURE_CATALOG}
@@ -466,7 +469,7 @@ def summarize_ai_features(
     ignore_backoff_threshold: int = DEFAULT_BACKOFF_IGNORE_THRESHOLD,
     override_backoff_threshold: int = DEFAULT_BACKOFF_OVERRIDE_THRESHOLD,
 ) -> dict:
-    # Seed all 9 canonical features so zero-usage ones are always tracked explicitly.
+    # Seed all 11 canonical features so zero-usage ones are always tracked explicitly.
     buckets = {}
     for fid, label, _ in AI_FEATURE_CATALOG:
         buckets[fid] = {
@@ -1017,6 +1020,15 @@ def evaluate_ai_verdicts(
     return verdicts
 
 
+def summarize_window_four_category_bill(logs_dir: pathlib.Path, dates: list) -> dict:
+    day_bills = []
+    for ds in dates:
+        recs = parse_jsonl(logs_dir / f"{ds}.jsonl")
+        if recs:
+            day_bills.append(rhythm_memory.compute_day_four_category_bill(recs))
+    return rhythm_memory.aggregate_four_category_time_bill(day_bills)
+
+
 def build_evolution_summary(
     logs_dir: pathlib.Path,
     end_date: datetime.date,
@@ -1049,6 +1061,9 @@ def build_evolution_summary(
 
     recent_ai = summarize_ai_features(recent_records)
     baseline_ai = summarize_ai_features(baseline_records)
+
+    recent_four_bill = summarize_window_four_category_bill(logs_dir, recent_sel["active_dates"])
+    baseline_four_bill = summarize_window_four_category_bill(logs_dir, baseline_sel["active_dates"])
 
     base_verdicts = evaluate_base_verdicts(
         recent_base,
@@ -1123,6 +1138,10 @@ def build_evolution_summary(
             "per_day_user_event_counts": baseline_sel["per_day_user_event_counts"],
             "total_events": len(baseline_records),
         },
+        "four_category_time_bill": {
+            "recent": recent_four_bill,
+            "baseline": baseline_four_bill,
+        },
         "base_features": {
             "recent": recent_base,
             "baseline": baseline_base,
@@ -1153,6 +1172,7 @@ def build_evolution_prompt_payload(summary: dict, model: str) -> dict:
         "skipped_inactive_dates": summary["skipped_inactive_dates"],
         "recent_window": summary["recent_window"],
         "baseline_window": summary["baseline_window"],
+        "four_category_time_bill": summary.get("four_category_time_bill"),
         "base_features": summary["base_features"],
         "ai_features": summary["ai_features"],
         "rule_verdicts": [
@@ -1175,7 +1195,7 @@ def build_evolution_prompt_payload(summary: dict, model: str) -> dict:
         "当有效活跃天不足或功能前置触发事件未发生时，必须尊重样本不足保护，使用 `样本不足 / 继续观察`，不得误判为 `建议下线`。"
         "请用简洁、信息密度高的中文 Markdown 输出以下 3 个严格分节（不要重复输出文件级大标题）：\n"
         "### A. 行为裁决复核与深度洞察\n"
-        "- 对全部基础功能（5 项）与 AI 功能（9 项）逐类复核裁决（严格使用 `保留` / `调优` / `样本不足 / 继续观察` / `建议下线` 四选一），"
+        f"- 对全部基础功能（{len(BASE_FEATURES)} 项）与 AI 功能（{len(AI_FEATURES)} 项）逐类复核裁决（严格使用 `保留` / `调优` / `样本不足 / 继续观察` / `建议下线` 四选一），"
         "必须引用近 N 个活跃天 vs 基线活跃天的真实数据（曝光、采纳率、忽略率、覆写率、使用频次、取消率、暂停频次等）。\n"
         "- 若某 AI 功能零曝光，需明确区分「样本不足/前置事件未发生」与「满样本且有触发机会但零价值」。\n"
         "### B. 零使用与低效功能根因诊断\n"
@@ -1444,12 +1464,35 @@ def render_markdown(summary: dict, ai_text: str, ai_meta: dict) -> str:
         f"- **基线活跃天（`active_days_analyzed={bw['active_days_analyzed']}/{bw['target_active_days']}`）**：纳入 {baseline_active_str}（共 {bw['total_events']} 条事件；跳过无活跃日：{baseline_skipped_str}）",
         f"- **裁决汇总**：{VERDICT_KEEP} **{vc[VERDICT_KEEP]}** | {VERDICT_TUNE} **{vc[VERDICT_TUNE]}** | {VERDICT_INSUFFICIENT_SAMPLE} **{vc.get(VERDICT_INSUFFICIENT_SAMPLE, 0)}** | {VERDICT_DEPRECATE} **{vc[VERDICT_DEPRECATE]}**（绝不自动改代码，需人工确认）",
         f"- **复盘引擎**：{engine_line}",
+    ]
+
+    four_bill = summary.get("four_category_time_bill") or {}
+    recent_four = four_bill.get("recent") or {}
+    baseline_four = four_bill.get("baseline") or {}
+    if recent_four.get("total_seconds", 0) > 0 or baseline_four.get("total_seconds", 0) > 0:
+        lines.extend([
+            "",
+            f"### 四分类时间账单对照（近 {rw['days']} 天 vs 近 {bw['days']} 天基线）",
+            "",
+            "| 类别 | 近 N 天时长（占比） | 基线时长（占比） |",
+            "|---|---:|---:|",
+        ])
+        r_by = recent_four.get("by_key") or {}
+        b_by = baseline_four.get("by_key") or {}
+        for key, label in rhythm_memory.FOUR_CATEGORY_SPECS:
+            rm_item = r_by.get(key) or {"minutes": 0.0, "share_pct": 0.0}
+            bm_item = b_by.get(key) or {"minutes": 0.0, "share_pct": 0.0}
+            lines.append(
+                f"| {label} | {rm_item['minutes']}m ({rm_item['share_pct']}%) | {bm_item['minutes']}m ({bm_item['share_pct']}%) |"
+            )
+
+    lines.extend([
         "",
         "## 一、全量功能量化裁决表（保留 / 调优 / 样本不足 / 建议下线）",
         "",
         "| 类别 | 功能 | 裁决 | 行为证据（近 N 活跃天 vs 基线活跃天） | 建议动作 |",
         "|---|---|---|---|---|",
-    ]
+    ])
     for v in summary["verdicts"]:
         cat_label = "基础" if v["category"] == "base" else "AI"
         ev_cell = v["evidence"].replace("|", "\\|")

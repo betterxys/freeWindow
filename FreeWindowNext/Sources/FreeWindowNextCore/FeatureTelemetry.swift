@@ -11,6 +11,8 @@ public enum AIFeatureID: String, Codable, CaseIterable, Hashable, Sendable {
     case workspaceNLLayout = "workspace_nl_layout"
     case busyIntentClassifier = "busy_intent_classifier"
     case postMeetingCapture = "post_meeting_capture"
+    case postBreakCommsBuffer = "post_break_comms_buffer"
+    case commsModeClassifier = "comms_mode_classifier"
 
     public var displayName: String {
         switch self {
@@ -23,6 +25,8 @@ public enum AIFeatureID: String, Codable, CaseIterable, Hashable, Sendable {
         case .workspaceNLLayout: return "QuickSwitcher 自然语言排布"
         case .busyIntentClassifier: return "意图级忙碌判断"
         case .postMeetingCapture: return "会后轻量记录"
+        case .postBreakCommsBuffer: return "休后清消息缓冲窗"
+        case .commsModeClassifier: return "全天沟通协作态识别"
         }
     }
 }
