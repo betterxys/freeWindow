@@ -28,7 +28,7 @@ final class CycleIntentionCoordinator {
 
     private var lastPresentedHighPriorityIDs: [String] = []
     private var lastPresentedWorkspaceSignal: WorkspaceRuleSignal = WorkspaceRuleSignal()
-    private var activeFocusUndoSnapshot: ActiveFocusUndoSnapshot?
+    private var activeFocusUndoSnapshotsByID: [String: ActiveFocusUndoSnapshot] = [:]
     private let backgroundRefreshQueue = DispatchQueue(
         label: "com.freewindow.next.taskboard.refresh",
         qos: .userInitiated
@@ -571,7 +571,8 @@ final class CycleIntentionCoordinator {
                 pinnedIDs: cached.pinnedIDs,
                 savedRules: cached.savedRules,
                 suggestedRuleCondition: suggestedCondition ?? cached.suggestedRuleCondition,
-                rhythmTip: cached.rhythmTip
+                rhythmTip: cached.rhythmTip,
+                completedTasks: cached.completedTasks
             )
             return (snapshot, lastPresentedHighPriorityIDs, signal)
         }
@@ -603,6 +604,7 @@ final class CycleIntentionCoordinator {
             allowDiskCacheRead: false
         )
         let pinned = Set(triageState.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+        let completed = TaskTriageStore.extractRecentCompletedTasks(from: triageState, now: nowDate)
         let snapshot = TaskBoardCachedSnapshot(
             formalTodos: plan.formalTodos,
             recommendedCandidates: plan.recommendedCandidates,
@@ -610,7 +612,8 @@ final class CycleIntentionCoordinator {
             pinnedIDs: pinned,
             savedRules: rules,
             suggestedRuleCondition: suggestedCondition,
-            rhythmTip: nil
+            rhythmTip: nil,
+            completedTasks: completed
         )
         return (snapshot, plan.highPriorityCandidateIDs, signal)
     }
@@ -705,6 +708,7 @@ final class CycleIntentionCoordinator {
                     targetTaskTitle: "焦点任务"
                 )?.ruleConditionDescription
 
+                let completed = TaskTriageStore.extractRecentCompletedTasks(from: effectiveTriageState, now: nowDate)
                 let snapshot = TaskBoardCachedSnapshot(
                     formalTodos: plan.formalTodos,
                     recommendedCandidates: plan.recommendedCandidates,
@@ -712,7 +716,8 @@ final class CycleIntentionCoordinator {
                     pinnedIDs: pinned,
                     savedRules: rules,
                     suggestedRuleCondition: suggestedCondition,
-                    rhythmTip: rhythmTip
+                    rhythmTip: rhythmTip,
+                    completedTasks: completed
                 )
 
                 DispatchQueue.main.async { [weak self] in
@@ -768,7 +773,8 @@ final class CycleIntentionCoordinator {
                                 pinnedIDs: baseSnap.pinnedIDs,
                                 savedRules: baseSnap.savedRules,
                                 suggestedRuleCondition: baseSnap.suggestedRuleCondition,
-                                rhythmTip: baseSnap.rhythmTip
+                                rhythmTip: baseSnap.rhythmTip,
+                                completedTasks: baseSnap.completedTasks
                             )
                             self.cachedSnapshot = refinedSnapshot
                             self.cachedSnapshotDayKey = MemoryHubFreshness.dayKey(for: applyDate)
@@ -877,6 +883,7 @@ final class CycleIntentionCoordinator {
                 targetTaskID: nil,
                 targetTaskTitle: "焦点任务"
             )?.ruleConditionDescription
+            let completed = TaskTriageStore.extractRecentCompletedTasks(from: input.triageState, now: nowDate)
             let snap = TaskBoardCachedSnapshot(
                 formalTodos: plan.formalTodos,
                 recommendedCandidates: plan.recommendedCandidates,
@@ -884,7 +891,8 @@ final class CycleIntentionCoordinator {
                 pinnedIDs: pinned,
                 savedRules: input.deterministicRules,
                 suggestedRuleCondition: suggestedCondition,
-                rhythmTip: rhythmTip
+                rhythmTip: rhythmTip,
+                completedTasks: completed
             )
             cachedSnapshot = snap
             prebuiltPresentationSnapshot = (snap, highPriorityIDs)
@@ -903,6 +911,7 @@ final class CycleIntentionCoordinator {
                 targetTaskID: nil,
                 targetTaskTitle: "焦点任务"
             )?.ruleConditionDescription
+            let completed = TaskTriageStore.extractRecentCompletedTasks(from: input.triageState, now: nowDate)
             let snap = TaskBoardCachedSnapshot(
                 formalTodos: plan.formalTodos,
                 recommendedCandidates: plan.recommendedCandidates,
@@ -910,7 +919,8 @@ final class CycleIntentionCoordinator {
                 pinnedIDs: pinned,
                 savedRules: input.deterministicRules,
                 suggestedRuleCondition: suggestedCondition,
-                rhythmTip: input.rhythmTip
+                rhythmTip: input.rhythmTip,
+                completedTasks: completed
             )
             cachedSnapshot = snap
             prebuiltPresentationSnapshot = (snap, highPriorityIDs)
@@ -945,6 +955,7 @@ final class CycleIntentionCoordinator {
             targetTaskID: nil,
             targetTaskTitle: "焦点任务"
         )?.ruleConditionDescription
+        let completed = TaskTriageStore.extractRecentCompletedTasks(from: input.triageState, now: nowDate)
         cachedSnapshot = TaskBoardCachedSnapshot(
             formalTodos: plan.formalTodos,
             recommendedCandidates: plan.recommendedCandidates,
@@ -952,7 +963,8 @@ final class CycleIntentionCoordinator {
             pinnedIDs: pinned,
             savedRules: input.deterministicRules,
             suggestedRuleCondition: suggestedCondition,
-            rhythmTip: input.rhythmTip
+            rhythmTip: input.rhythmTip,
+            completedTasks: completed
         )
         return plan
     }
@@ -1000,6 +1012,7 @@ final class CycleIntentionCoordinator {
         stateMachine.updateActiveCandidates(combined, at: nowDate.timeIntervalSince1970)
         let state = taskTriageStore.loadState()
         let pinned = Set(state.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
+        let completed = TaskTriageStore.extractRecentCompletedTasks(from: state, now: nowDate)
         let rules = taskRulesStore.loadRules()
         let activeFocus = currentActiveFocusMetadata()
         overlayController.updateLiveState(
@@ -1010,7 +1023,8 @@ final class CycleIntentionCoordinator {
             preferredFocusID: preferredFocusID,
             activeFocusTaskID: activeFocus.id,
             activeFocusTaskTitle: activeFocus.title,
-            activeFocusCanonicalTitle: activeFocus.canonicalTitle
+            activeFocusCanonicalTitle: activeFocus.canonicalTitle,
+            completedTasks: completed
         )
     }
 
@@ -1306,7 +1320,12 @@ final class CycleIntentionCoordinator {
                 )
                 preferredFocusIDAfterRefresh = targetID
             case .complete:
-                undoEntry = self.taskTriageStore.markCompleted(taskID: targetID, title: candidate.canonicalOriginalTitle, now: nowDate)
+                undoEntry = self.taskTriageStore.markCompleted(
+                    taskID: targetID,
+                    title: candidate.title,
+                    originalTitle: candidate.canonicalOriginalTitle,
+                    now: nowDate
+                )
             case .snoozeToday:
                 undoEntry = self.taskTriageStore.snoozeForToday(taskID: targetID, title: candidate.canonicalOriginalTitle, now: nowDate)
             case .archive:
@@ -1367,13 +1386,23 @@ final class CycleIntentionCoordinator {
 
             if clearedLocked || matchedConfigTag {
                 if let undoEntry {
-                    self.activeFocusUndoSnapshot = ActiveFocusUndoSnapshot(
+                    self.activeFocusUndoSnapshotsByID[undoEntry.id] = ActiveFocusUndoSnapshot(
                         undoID: undoEntry.id,
                         previousTaskTag: prevTaskTag,
                         previousCanonicalTitle: prevCanonical,
                         previousLocked: prevLocked,
                         previousLastLocked: prevLastLocked
                     )
+                    if self.activeFocusUndoSnapshotsByID.count > TaskTriageStore.maxUndoDepth {
+                        self.activeFocusUndoSnapshotsByID.removeAll()
+                        self.activeFocusUndoSnapshotsByID[undoEntry.id] = ActiveFocusUndoSnapshot(
+                            undoID: undoEntry.id,
+                            previousTaskTag: prevTaskTag,
+                            previousCanonicalTitle: prevCanonical,
+                            previousLocked: prevLocked,
+                            previousLastLocked: prevLastLocked
+                        )
+                    }
                 }
                 // Only smoothly switch to the next formal Todo; never auto-promote a raw recommendation
                 if let nextFormal = self.stateMachine.activeCandidates.first(where: { $0.isFormalTodo }) {
@@ -1381,12 +1410,13 @@ final class CycleIntentionCoordinator {
                 } else {
                     self.onActiveFocusChanged?("常规专注", nil)
                 }
-            } else {
-                self.activeFocusUndoSnapshot = nil
             }
 
-            if let undoEntry {
-                self.overlayController.showUndoBanner(undoEntry)
+            if undoEntry != nil {
+                self.overlayController.syncUndoBanner(
+                    self.taskTriageStore.activeUndoEntry(at: nowDate),
+                    count: self.taskTriageStore.undoCount
+                )
             }
         }
 
@@ -1394,15 +1424,17 @@ final class CycleIntentionCoordinator {
             guard let self else { return }
             let nowDate = Date()
             if let reverted = self.taskTriageStore.undoLastAction(at: nowDate) {
-                if let snap = self.activeFocusUndoSnapshot, snap.undoID == reverted.id {
+                if let snap = self.activeFocusUndoSnapshotsByID.removeValue(forKey: reverted.id) {
                     self.stateMachine.restoreLockedFocus(
                         previousLocked: snap.previousLocked,
                         previousLastLocked: snap.previousLastLocked
                     )
                     self.onActiveFocusChanged?(snap.previousTaskTag, snap.previousCanonicalTitle)
                 }
-                self.activeFocusUndoSnapshot = nil
-                self.overlayController.clearUndoBanner()
+                self.overlayController.syncUndoBanner(
+                    self.taskTriageStore.activeUndoEntry(at: nowDate),
+                    count: self.taskTriageStore.undoCount
+                )
                 self.refreshVisibleOverlay(nowDate: nowDate)
                 self.logger.log(
                     event: "task_triage_undone",
@@ -1414,8 +1446,30 @@ final class CycleIntentionCoordinator {
                     now: nowDate
                 )
             } else {
-                self.activeFocusUndoSnapshot = nil
-                self.overlayController.clearUndoBanner()
+                self.activeFocusUndoSnapshotsByID.removeAll()
+                self.overlayController.syncUndoBanner(nil, count: 0)
+            }
+        }
+
+        overlayController.onRestoreCompleted = { [weak self] item in
+            guard let self else { return }
+            let nowDate = Date()
+            if let entry = self.taskTriageStore.restoreCompletedTask(taskID: item.id, now: nowDate) {
+                self.overlayController.syncUndoBanner(
+                    self.taskTriageStore.activeUndoEntry(at: nowDate),
+                    count: self.taskTriageStore.undoCount
+                )
+                self.refreshVisibleOverlay(nowDate: nowDate, preferredFocusID: item.id)
+                self.logger.log(
+                    event: "task_triage_action",
+                    taskTag: PhaseStats.sanitizeTaskTag(item.title),
+                    payload: [
+                        "action": TaskTriageActionKind.restore.rawValue,
+                        "task_id": entry.taskID,
+                        "was_formal": item.wasFormalTodo ? "true" : "false",
+                    ],
+                    now: nowDate
+                )
             }
         }
 
@@ -1461,7 +1515,8 @@ final class CycleIntentionCoordinator {
                     pinnedIDs: snap.pinnedIDs,
                     savedRules: snap.savedRules,
                     suggestedRuleCondition: snap.suggestedRuleCondition,
-                    rhythmTip: snap.rhythmTip
+                    rhythmTip: snap.rhythmTip,
+                    completedTasks: snap.completedTasks
                 )
             }
             self.logger.logFeature(
@@ -1564,6 +1619,7 @@ final class CycleIntentionCoordinator {
                         targetTaskID: nil,
                         targetTaskTitle: "焦点任务"
                     )?.ruleConditionDescription
+                    let completed = TaskTriageStore.extractRecentCompletedTasks(from: state, now: nowDate)
                     snapshot = TaskBoardCachedSnapshot(
                         formalTodos: dualPlan.formalTodos,
                         recommendedCandidates: dualPlan.recommendedCandidates,
@@ -1571,7 +1627,8 @@ final class CycleIntentionCoordinator {
                         pinnedIDs: pinned,
                         savedRules: rules,
                         suggestedRuleCondition: suggestedCondition,
-                        rhythmTip: nil
+                        rhythmTip: nil,
+                        completedTasks: completed
                     )
                 }
 
@@ -1600,7 +1657,10 @@ final class CycleIntentionCoordinator {
                     savedRules: snapshot.savedRules,
                     activeFocusTaskID: activeFocus.id,
                     activeFocusTaskTitle: activeFocus.title,
-                    activeFocusCanonicalTitle: activeFocus.canonicalTitle
+                    activeFocusCanonicalTitle: activeFocus.canonicalTitle,
+                    completedTasks: snapshot.completedTasks,
+                    latestUndo: taskTriageStore.activeUndoEntry(at: nowDate),
+                    undoCount: taskTriageStore.undoCount
                 )
 
             case .dismissOverlay:

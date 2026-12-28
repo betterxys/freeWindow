@@ -6,7 +6,7 @@ import FreeWindowNextCore
 struct UndoBannerState: Equatable {
     let id: String
     let message: String
-    let expiresAt: Date
+    let undoCount: Int
 }
 
 final class CycleIntentionOverlayModel: ObservableObject {
@@ -15,6 +15,9 @@ final class CycleIntentionOverlayModel: ObservableObject {
     @Published var formalTodos: [IntentionCandidate] = []
     /// Bottom section: Importance × Urgency ranked Candidate Recommendations ("候选推荐").
     @Published var recommendedCandidates: [IntentionCandidate] = []
+    /// Collapsible bottom section: recently completed tasks restorable anytime (persists across restarts).
+    @Published var completedTasks: [CompletedTaskDisplayItem] = []
+    @Published var isCompletedExpanded: Bool = false
     @Published var defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit
     @Published var isRecommendedExpanded: Bool = false
 
@@ -40,10 +43,8 @@ final class CycleIntentionOverlayModel: ObservableObject {
     @Published var editingTitleText: String = ""
     @Published var editingNextStepText: String = ""
 
-    // 5-second Undo state hosted inside the unified bottom bar (pauses on hover)
+    // Unlimited multi-step Undo state hosted inside the unified bottom bar (never auto-expires)
     @Published var undoBanner: UndoBannerState? = nil
-    @Published var undoRemainingSeconds: Int = 5
-    @Published var isHoveringUndo: Bool = false
 
     // Quiet deterministic workspace rule toggle & collapsible drawer
     @Published var suggestedRuleCondition: String? = nil
@@ -124,7 +125,9 @@ final class CycleIntentionOverlayModel: ObservableObject {
             isEditingAnyRow: editingCandidateID != nil,
             isRulesDrawerExpanded: isRulesDrawerExpanded,
             savedRuleCount: savedRules.count,
-            maxAvailableScreenHeight: maxAvailableScreenHeight
+            maxAvailableScreenHeight: maxAvailableScreenHeight,
+            completedCount: completedTasks.count,
+            isCompletedExpanded: isCompletedExpanded
         )
         self.layoutMetrics = metrics
         return metrics
@@ -140,11 +143,15 @@ final class CycleIntentionOverlayModel: ObservableObject {
         savedRules: [DeterministicTaskRule],
         activeFocusTaskID: String? = nil,
         activeFocusTaskTitle: String? = nil,
-        activeFocusCanonicalTitle: String? = nil
+        activeFocusCanonicalTitle: String? = nil,
+        completedTasks: [CompletedTaskDisplayItem] = [],
+        undoBanner: UndoBannerState? = nil
     ) {
         self.mode = mode
         self.formalTodos = formalTodos
         self.recommendedCandidates = recommendedCandidates
+        self.completedTasks = completedTasks
+        self.isCompletedExpanded = false
         self.defaultVisibleRecommendedCount = max(1, defaultVisibleRecommendedCount)
         self.isRecommendedExpanded = false
         self.pinnedIDs = pinnedIDs
@@ -162,9 +169,7 @@ final class CycleIntentionOverlayModel: ObservableObject {
         self.editingCandidateID = nil
         self.editingTitleText = ""
         self.editingNextStepText = ""
-        self.undoBanner = nil
-        self.undoRemainingSeconds = 5
-        self.isHoveringUndo = false
+        self.undoBanner = undoBanner
         self.suggestedRuleCondition = suggestedRuleCondition
         self.rememberWorkspaceRule = suggestedRuleCondition != nil
         self.isRulesDrawerExpanded = false
@@ -176,7 +181,8 @@ final class CycleIntentionOverlayModel: ObservableObject {
         recommendedCandidates updatedRecommended: [IntentionCandidate],
         pinnedIDs: Set<String>,
         savedRules: [DeterministicTaskRule]? = nil,
-        preferredFocusID: String? = nil
+        preferredFocusID: String? = nil,
+        completedTasks updatedCompleted: [CompletedTaskDisplayItem]? = nil
     ) {
         let prevNav = navigableItems
         let prevFocusIndex = prevNav.firstIndex(where: { $0.id == focusedCandidateID })
@@ -186,6 +192,12 @@ final class CycleIntentionOverlayModel: ObservableObject {
         self.pinnedIDs = pinnedIDs
         if let savedRules {
             self.savedRules = savedRules
+        }
+        if let updatedCompleted {
+            self.completedTasks = updatedCompleted
+            if updatedCompleted.isEmpty {
+                self.isCompletedExpanded = false
+            }
         }
         if updatedRecommended.count <= defaultVisibleRecommendedCount {
             self.isRecommendedExpanded = false
@@ -427,6 +439,7 @@ private struct CycleIntentionOverlayView: View {
     let onAddCustomTask: (String, String) -> Void
     let onSaveEditTask: (IntentionCandidate, String, String) -> Void
     let onUndo: () -> Void
+    let onRestoreCompleted: (CompletedTaskDisplayItem) -> Void
     let onDeleteRule: (DeterministicTaskRule) -> Void
     let onUserInteraction: () -> Void
     let onWindowDragEnded: () -> Void
@@ -440,6 +453,7 @@ private struct CycleIntentionOverlayView: View {
     @FocusState private var editTitleFocused: Bool
     @State private var draggedCandidateID: String? = nil
     @State private var hoveredCircleID: String? = nil
+    @State private var hoveredCompletedID: String? = nil
     @State private var hoveredActionKey: String? = nil
     @State private var isHoveringCloseButton: Bool = false
 
@@ -671,6 +685,26 @@ private struct CycleIntentionOverlayView: View {
                 }
                 .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
             }
+
+            // 3. Collapsible Bottom Section: Recently Completed ("已完成 N", collapsed by default, restorable anytime)
+            if !model.completedTasks.isEmpty {
+                Rectangle()
+                    .fill(palette.separator)
+                    .frame(height: 1)
+                    .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+                    .padding(.vertical, 6)
+
+                VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
+                    completedExpandToggleRow
+
+                    if model.isCompletedExpanded {
+                        ForEach(model.completedTasks) { item in
+                            completedTaskRow(item)
+                        }
+                    }
+                }
+                .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
+            }
         }
         .padding(.vertical, 2)
     }
@@ -714,6 +748,96 @@ private struct CycleIntentionOverlayView: View {
         }
         .buttonStyle(.plain)
         .help(model.isRecommendedExpanded ? "折叠低优先级候选" : "查看其余较低优先级候选")
+    }
+
+    private var completedExpandToggleRow: some View {
+        Button {
+            onUserInteraction()
+            model.isCompletedExpanded.toggle()
+            onLayoutChange()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: model.isCompletedExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(palette.tertiaryText)
+                Text("已完成 \(model.completedTasks.count)")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundColor(palette.tertiaryText)
+                Spacer()
+            }
+            .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
+            .frame(height: OverlayDirectionBLayout.expandToggleRowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(model.isCompletedExpanded ? "收起已完成记录" : "展开已完成记录，可随时撤销还原")
+    }
+
+    private func completedTaskRow(_ item: CompletedTaskDisplayItem) -> some View {
+        let isHovered = hoveredCompletedID == item.id
+        let isCircleHovered = hoveredCircleID == "done-\(item.id)"
+        let tooltipLines = [
+            item.canonicalOriginalTitle,
+            item.wasFormalTodo ? "原属：今日清单（点击撤销还原）" : "原属：候选推荐（点击撤销还原）",
+        ]
+
+        return ZStack(alignment: .leading) {
+            RoundedRectangle(
+                cornerRadius: OverlayDirectionBLayout.rowHighlightCornerRadius,
+                style: .continuous
+            )
+            .fill(isHovered ? palette.rowHoverFill : Color.clear)
+
+            HStack(alignment: .center, spacing: 11) {
+                Button {
+                    onUserInteraction()
+                    onRestoreCompleted(item)
+                } label: {
+                    Image(systemName: isCircleHovered ? "arrow.uturn.backward.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: OverlayDirectionBLayout.circleDiameter - 1, weight: .light))
+                        .foregroundColor(isCircleHovered ? palette.accent : palette.tertiaryText.opacity(0.75))
+                        .frame(width: 20, height: 20)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    let key = "done-\(item.id)"
+                    hoveredCircleID = hovering ? key : (hoveredCircleID == key ? nil : hoveredCircleID)
+                }
+                .help("撤销完成并还原")
+                .accessibilityLabel("撤销完成「\(item.title)」")
+
+                Text(item.title)
+                    .font(.system(size: OverlayDirectionBLayout.rowFontSize - 0.5, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                    .strikethrough(true, color: palette.tertiaryText.opacity(0.6))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isHovered {
+                    rowTextActionButton(
+                        key: "restore-\(item.id)",
+                        title: "撤销",
+                        help: "撤销完成并还原至原位置",
+                        emphasized: true
+                    ) {
+                        onRestoreCompleted(item)
+                    }
+                }
+            }
+            .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
+            .frame(height: OverlayDirectionBLayout.rowHeight)
+        }
+        .contentShape(Rectangle())
+        .help(tooltipLines.joined(separator: "\n"))
+        .onHover { hovering in
+            if hovering {
+                hoveredCompletedID = item.id
+            } else if hoveredCompletedID == item.id {
+                hoveredCompletedID = nil
+            }
+        }
     }
 
     private func taskRow(index: Int, candidate: IntentionCandidate, isFormalSection: Bool) -> some View {
@@ -1378,16 +1502,14 @@ private struct CycleIntentionOverlayView: View {
                         Button {
                             onUndo()
                         } label: {
-                            Text("撤销")
+                            Text(undo.undoCount > 1 ? "撤销 (\(undo.undoCount))" : "撤销")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(palette.accent)
                         }
                         .buttonStyle(.plain)
+                        .help("撤销最近操作（不限时，⌘Z 可连续撤回）")
 
                         kbdBadge("⌘Z")
-                    }
-                    .onHover { hovering in
-                        model.isHoveringUndo = hovering
                     }
                     .transition(.opacity)
                 } else {
@@ -1576,9 +1698,6 @@ final class CycleIntentionOverlayController {
     private var keyMonitor: Any?
     private var moveObserver: NSObjectProtocol?
     private var moveClampWorkItem: DispatchWorkItem?
-    private var undoCountdownTimer: Timer?
-    private var undoRemainingTime: TimeInterval = 0
-    private var lastUndoTickDate: Date?
     private weak var previouslyActiveApp: NSRunningApplication?
     private var visibilityAnimationToken: UInt64 = 0
     private var isDismissing: Bool = false
@@ -1601,11 +1720,11 @@ final class CycleIntentionOverlayController {
     var onAddCustomTask: ((String, String) -> Void)?
     var onSaveEditTask: ((IntentionCandidate, String, String, Bool) -> Void)?
     var onUndoRequested: (() -> Void)?
+    var onRestoreCompleted: ((CompletedTaskDisplayItem) -> Void)?
     var onDeleteRuleRequested: ((DeterministicTaskRule) -> Void)?
 
     deinit {
         removeKeyMonitor()
-        undoCountdownTimer?.invalidate()
         moveClampWorkItem?.cancel()
         if let moveObserver {
             NotificationCenter.default.removeObserver(moveObserver)
@@ -1650,7 +1769,10 @@ final class CycleIntentionOverlayController {
         savedRules: [DeterministicTaskRule] = [],
         activeFocusTaskID: String? = nil,
         activeFocusTaskTitle: String? = nil,
-        activeFocusCanonicalTitle: String? = nil
+        activeFocusCanonicalTitle: String? = nil,
+        completedTasks: [CompletedTaskDisplayItem] = [],
+        latestUndo: TaskTriageUndoEntry? = nil,
+        undoCount: Int = 0
     ) {
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
@@ -1658,7 +1780,7 @@ final class CycleIntentionOverlayController {
         }
 
         deferredAsyncSnapshot = nil
-        clearUndoBanner(shouldResize: false)
+        let initialUndo = Self.makeUndoBannerState(entry: latestUndo, count: undoCount)
         model.reset(
             mode: mode,
             formalTodos: formalTodos,
@@ -1669,7 +1791,9 @@ final class CycleIntentionOverlayController {
             savedRules: savedRules,
             activeFocusTaskID: activeFocusTaskID,
             activeFocusTaskTitle: activeFocusTaskTitle,
-            activeFocusCanonicalTitle: activeFocusCanonicalTitle
+            activeFocusCanonicalTitle: activeFocusCanonicalTitle,
+            completedTasks: completedTasks,
+            undoBanner: initialUndo
         )
 
         let targetScreen = preferredDisplayScreen()
@@ -1768,7 +1892,8 @@ final class CycleIntentionOverlayController {
         preferredFocusID: String? = nil,
         activeFocusTaskID: String? = nil,
         activeFocusTaskTitle: String? = nil,
-        activeFocusCanonicalTitle: String? = nil
+        activeFocusCanonicalTitle: String? = nil,
+        completedTasks: [CompletedTaskDisplayItem]? = nil
     ) {
         deferredAsyncSnapshot = nil
         let wasAddingTask = model.isAddingTask
@@ -1782,7 +1907,8 @@ final class CycleIntentionOverlayController {
             recommendedCandidates: recommendedCandidates,
             pinnedIDs: pinnedIDs,
             savedRules: savedRules,
-            preferredFocusID: preferredFocusID
+            preferredFocusID: preferredFocusID,
+            completedTasks: completedTasks
         )
         resizeAndPositionPanel(on: preferredDisplayScreen(), animated: true)
         if wasAddingTask && model.isAddingTask {
@@ -1800,7 +1926,8 @@ final class CycleIntentionOverlayController {
             pinnedIDs: model.pinnedIDs,
             savedRules: model.savedRules,
             suggestedRuleCondition: model.suggestedRuleCondition,
-            rhythmTip: model.rhythmTip
+            rhythmTip: model.rhythmTip,
+            completedTasks: model.completedTasks
         )
     }
 
@@ -1850,7 +1977,8 @@ final class CycleIntentionOverlayController {
             recommendedCandidates: snapshot.recommendedCandidates,
             pinnedIDs: snapshot.pinnedIDs,
             savedRules: snapshot.savedRules,
-            preferredFocusID: nil
+            preferredFocusID: nil,
+            completedTasks: snapshot.completedTasks
         )
         let targetScreen = preferredDisplayScreen()
         let nextMetrics = model.recomputeLayoutMetrics(maxAvailableScreenHeight: targetScreen.visibleFrame.height)
@@ -1922,67 +2050,28 @@ final class CycleIntentionOverlayController {
         return (screens.map(\.visibleFrame), primary.visibleFrame)
     }
 
-    func showUndoBanner(_ entry: TaskTriageUndoEntry) {
+    private static func makeUndoBannerState(entry: TaskTriageUndoEntry?, count: Int) -> UndoBannerState? {
+        guard let entry, count > 0 else { return nil }
         let calmMessage: String = {
             switch entry.action {
             case .promote: return "已加入今日"
             case .complete: return "已完成"
             case .snoozeToday: return "已改天"
             case .archive: return "已归档"
-            case .restore: return "已恢复"
+            case .restore: return "已还原"
             case .pin: return "已置顶"
             case .unpin: return "已取消置顶"
             }
         }()
-        let duration = max(1.0, entry.remainingSeconds(at: Date()))
-        undoRemainingTime = duration
-        lastUndoTickDate = Date()
-        model.isHoveringUndo = false
-        model.undoBanner = UndoBannerState(id: entry.id, message: calmMessage, expiresAt: entry.expiresAt)
-        model.undoRemainingSeconds = max(1, Int(ceil(duration)))
-
-        undoCountdownTimer?.invalidate()
-        undoCountdownTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            guard self.model.undoBanner != nil else {
-                timer.invalidate()
-                return
-            }
-            let now = Date()
-            let delta = self.lastUndoTickDate.map { now.timeIntervalSince($0) } ?? 0.15
-            self.lastUndoTickDate = now
-            // Pause 5s countdown while user hovers over the Undo area
-            if !self.model.isHoveringUndo {
-                self.undoRemainingTime -= max(0, delta)
-            }
-            if self.undoRemainingTime <= 0 {
-                self.clearUndoBanner(shouldResize: false)
-                timer.invalidate()
-            } else {
-                self.model.undoRemainingSeconds = max(1, Int(ceil(self.undoRemainingTime)))
-            }
-        }
+        return UndoBannerState(id: entry.id, message: calmMessage, undoCount: count)
     }
 
-    func clearUndoBanner(shouldResize: Bool = false) {
-        undoCountdownTimer?.invalidate()
-        undoCountdownTimer = nil
-        undoRemainingTime = 0
-        lastUndoTickDate = nil
-        model.isHoveringUndo = false
-        if model.undoBanner != nil {
-            model.undoBanner = nil
-            if shouldResize {
-                resizeAndPositionPanel(on: preferredDisplayScreen(), animated: false)
-            }
-        }
+    func syncUndoBanner(_ entry: TaskTriageUndoEntry?, count: Int) {
+        model.undoBanner = Self.makeUndoBannerState(entry: entry, count: count)
     }
 
     func dismiss(external: Bool = false) {
-        clearUndoBanner(shouldResize: false)
+        // Keep the multi-step Undo stack intact across board close/reopen; only remove the panel key monitor.
         removeKeyMonitor()
         guard let panel, panel.isVisible, !isDismissing else { return }
 
@@ -2053,6 +2142,10 @@ final class CycleIntentionOverlayController {
             onUndo: { [weak self] in
                 self?.onUserInteraction?()
                 self?.onUndoRequested?()
+            },
+            onRestoreCompleted: { [weak self] item in
+                self?.onUserInteraction?()
+                self?.onRestoreCompleted?(item)
             },
             onDeleteRule: { [weak self] rule in
                 self?.onUserInteraction?()

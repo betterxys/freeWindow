@@ -17,12 +17,71 @@ public struct TaskTriageRecord: Codable, Equatable, Sendable {
     public var title: String
     public var reason: String
     public var updatedAtISO: String
+    /// Optional restoration metadata persisted so completed tasks can be restored accurately across restarts
+    /// while remaining 100% backward compatible with legacy `~/.freewindow/task-triage.json` files.
+    public var originalTitle: String?
+    public var wasFormalTodo: Bool?
+    public var previousFormalIndex: Int?
+    public var previousFormalSource: String?
+    public var previousFormalProject: String?
+    public var previousFormalPriority: String?
+    public var previousFormalNextStep: String?
+    public var previousFormalDayKey: String?
 
-    public init(taskID: String, title: String, reason: String = "manual", updatedAtISO: String? = nil) {
+    public init(
+        taskID: String,
+        title: String,
+        reason: String = "manual",
+        updatedAtISO: String? = nil,
+        originalTitle: String? = nil,
+        wasFormalTodo: Bool? = nil,
+        previousFormalIndex: Int? = nil,
+        previousFormalSource: String? = nil,
+        previousFormalProject: String? = nil,
+        previousFormalPriority: String? = nil,
+        previousFormalNextStep: String? = nil,
+        previousFormalDayKey: String? = nil
+    ) {
         self.taskID = taskID
         self.title = title
         self.reason = reason
         self.updatedAtISO = updatedAtISO ?? ISO8601DateFormatter().string(from: Date())
+        self.originalTitle = originalTitle
+        self.wasFormalTodo = wasFormalTodo
+        self.previousFormalIndex = previousFormalIndex
+        self.previousFormalSource = previousFormalSource
+        self.previousFormalProject = previousFormalProject
+        self.previousFormalPriority = previousFormalPriority
+        self.previousFormalNextStep = previousFormalNextStep
+        self.previousFormalDayKey = previousFormalDayKey
+    }
+}
+
+/// Display model for recently completed tasks shown inside the collapsible "已完成 N" section.
+public struct CompletedTaskDisplayItem: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let originalTitle: String?
+    public let completedAtISO: String
+    public let wasFormalTodo: Bool
+
+    public init(
+        id: String,
+        title: String,
+        originalTitle: String? = nil,
+        completedAtISO: String,
+        wasFormalTodo: Bool
+    ) {
+        self.id = id
+        self.title = title
+        self.originalTitle = originalTitle
+        self.completedAtISO = completedAtISO
+        self.wasFormalTodo = wasFormalTodo
+    }
+
+    public var canonicalOriginalTitle: String {
+        if let orig = originalTitle, !orig.isEmpty { return orig }
+        return title
     }
 }
 
@@ -685,8 +744,9 @@ public struct TaskTriageUndoEntry: Equatable, Sendable {
     public let createdAt: Date
     public let expiresAt: Date
 
+    /// Undo is unlimited in time — users can revert triage actions whenever they notice a misclick.
     public func isValid(at now: Date) -> Bool {
-        now <= expiresAt
+        true
     }
 
     public func remainingSeconds(at now: Date) -> TimeInterval {
@@ -698,12 +758,20 @@ public struct TaskTriageUndoEntry: Equatable, Sendable {
 /// Read-only MemoryHub files are NEVER modified; all state mutations are merged locally.
 public final class TaskTriageStore {
     public static let defaultUndoWindowSeconds: TimeInterval = 5.0
+    public static let maxUndoDepth: Int = 30
 
     public let fileURL: URL
     public let timeZone: TimeZone
     private let lock = NSLock()
     private let fileManager: FileManager
-    private var latestUndo: TaskTriageUndoEntry?
+    private var undoStack: [TaskTriageUndoEntry] = []
+
+    private func pushUndoLocked(_ entry: TaskTriageUndoEntry) {
+        undoStack.append(entry)
+        if undoStack.count > Self.maxUndoDepth {
+            undoStack.removeFirst(undoStack.count - Self.maxUndoDepth)
+        }
+    }
 
     public init(
         fileURL: URL? = nil,
@@ -740,6 +808,7 @@ public final class TaskTriageStore {
     public func markCompleted(
         taskID: String,
         title: String,
+        originalTitle: String? = nil,
         now: Date = Date(),
         undoWindowSeconds: TimeInterval = defaultUndoWindowSeconds
     ) -> TaskTriageUndoEntry {
@@ -748,11 +817,46 @@ public final class TaskTriageStore {
         let before = loadStateLocked()
         var after = before
         let key = TaskTriageState.normalizeKey(taskID)
+        let normTitle = TaskTriageState.normalizeTitleKey(title)
+        let normOrigTitle = originalTitle.map { TaskTriageState.normalizeTitleKey($0) } ?? ""
+        let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
         let nowISO = ISO8601DateFormatter().string(from: now)
-        after.completed[key] = TaskTriageRecord(taskID: taskID, title: title, reason: "manual", updatedAtISO: nowISO)
+
+        // Capture Formal Todo origin metadata before removing so cross-restart restoration preserves exact placement & titles.
+        let todayFormals = before.formalTodos.filter { $0.dayKey == todayKey }
+        let formalMatchIndex = todayFormals.firstIndex(where: { item in
+            let iKey = TaskTriageState.normalizeKey(item.id)
+            let oKey = item.originTaskID.map { TaskTriageState.normalizeKey($0) }
+            let iTitle = TaskTriageState.normalizeTitleKey(item.title)
+            let iOrig = item.originalTitle.map { TaskTriageState.normalizeTitleKey($0) } ?? ""
+            return iKey == key
+                || oKey == key
+                || (normTitle.count >= 2 && (iTitle == normTitle || iOrig == normTitle))
+                || (normOrigTitle.count >= 2 && (iTitle == normOrigTitle || iOrig == normOrigTitle))
+        })
+        let matchedFormal = formalMatchIndex.map { todayFormals[$0] }
+        let matchedCustom = before.customTasks.first(where: { TaskTriageState.normalizeKey($0.id) == key })
+        let wasFormal = (matchedFormal != nil) || (matchedCustom != nil)
+        let storedTitle = matchedFormal?.title ?? title
+        let storedOriginalTitle = matchedFormal?.originalTitle ?? originalTitle ?? (storedTitle != title ? title : nil)
+
+        after.completed[key] = TaskTriageRecord(
+            taskID: taskID,
+            title: storedTitle,
+            reason: "manual",
+            updatedAtISO: nowISO,
+            originalTitle: storedOriginalTitle,
+            wasFormalTodo: wasFormal,
+            previousFormalIndex: formalMatchIndex,
+            previousFormalSource: matchedFormal?.source ?? (matchedCustom != nil ? "custom" : nil),
+            previousFormalProject: matchedFormal?.project ?? matchedCustom?.project,
+            previousFormalPriority: matchedFormal?.priority ?? matchedCustom?.priority,
+            previousFormalNextStep: matchedFormal?.nextStep ?? matchedCustom?.nextStep,
+            previousFormalDayKey: matchedFormal?.dayKey ?? (wasFormal ? todayKey : nil)
+        )
         after.snoozed.removeValue(forKey: key)
         after.archived.removeValue(forKey: key)
-        removeFromActivePlanLocked(taskID: taskID, title: title, state: &after)
+        removeFromActivePlanLocked(taskID: taskID, title: storedOriginalTitle ?? storedTitle, state: &after)
         after.updatedAtISO = nowISO
         saveStateLocked(after)
 
@@ -760,13 +864,13 @@ public final class TaskTriageStore {
             id: UUID().uuidString,
             action: .complete,
             taskID: taskID,
-            taskTitle: title,
-            message: "已标为完成：\(shortLabel(title))",
+            taskTitle: storedTitle,
+            message: "已标为完成：\(shortLabel(storedTitle))",
             previousState: before,
             createdAt: now,
-            expiresAt: now.addingTimeInterval(undoWindowSeconds)
+            expiresAt: .distantFuture
         )
-        latestUndo = entry
+        pushUndoLocked(entry)
         return entry
     }
 
@@ -797,9 +901,9 @@ public final class TaskTriageStore {
             message: "今日先不做：\(shortLabel(title))",
             previousState: before,
             createdAt: now,
-            expiresAt: now.addingTimeInterval(undoWindowSeconds)
+            expiresAt: .distantFuture
         )
-        latestUndo = entry
+        pushUndoLocked(entry)
         return entry
     }
 
@@ -837,9 +941,9 @@ public final class TaskTriageStore {
             message: "已归档不再推荐：\(shortLabel(title))",
             previousState: before,
             createdAt: now,
-            expiresAt: now.addingTimeInterval(undoWindowSeconds)
+            expiresAt: .distantFuture
         )
-        latestUndo = entry
+        pushUndoLocked(entry)
         return entry
     }
 
@@ -923,9 +1027,9 @@ public final class TaskTriageStore {
             message: "已加入今日：\(shortLabel(candidate.title))",
             previousState: before,
             createdAt: now,
-            expiresAt: now.addingTimeInterval(undoWindowSeconds)
+            expiresAt: .distantFuture
         )
-        latestUndo = entry
+        pushUndoLocked(entry)
         return entry
     }
 
@@ -1008,35 +1112,208 @@ public final class TaskTriageStore {
         saveStateLocked(state)
     }
 
-    /// Returns the active Undo entry if within the 5-second window; otherwise `nil`.
-    public func activeUndoEntry(at now: Date = Date()) -> TaskTriageUndoEntry? {
+    /// Returns the most recent completed tasks (newest first) for the collapsible "已完成 N" section.
+    public func recentCompletedTasks(
+        limit: Int = 20,
+        maxAgeDays: Int = 7,
+        now: Date = Date()
+    ) -> [CompletedTaskDisplayItem] {
         lock.lock()
         defer { lock.unlock() }
-        guard let entry = latestUndo, entry.isValid(at: now) else {
-            latestUndo = nil
+        let state = loadStateLocked()
+        return Self.extractRecentCompletedTasks(from: state, limit: limit, maxAgeDays: maxAgeDays, now: now, timeZone: timeZone)
+    }
+
+    /// Pure helper to derive the collapsible "已完成 N" list from an already-loaded `TaskTriageState`.
+    public static func extractRecentCompletedTasks(
+        from state: TaskTriageState,
+        limit: Int = 20,
+        maxAgeDays: Int = 7,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> [CompletedTaskDisplayItem] {
+        guard !state.completed.isEmpty else { return [] }
+        let customKeys = Set(state.customTasks.map { TaskTriageState.normalizeKey($0.id) })
+        let cutoff = now.addingTimeInterval(-TimeInterval(max(1, maxAgeDays)) * 86_400)
+        var parsed: [(date: Date, item: CompletedTaskDisplayItem)] = []
+        for (key, rec) in state.completed {
+            let parsedDate = MemoryHubFreshness.parseFullDate(rec.updatedAtISO, timeZone: timeZone) ?? .distantPast
+            if parsedDate != .distantPast && parsedDate < cutoff {
+                continue
+            }
+            let inferredFormal = rec.wasFormalTodo ?? customKeys.contains(key)
+            let item = CompletedTaskDisplayItem(
+                id: rec.taskID.isEmpty ? key : rec.taskID,
+                title: rec.title,
+                originalTitle: rec.originalTitle,
+                completedAtISO: rec.updatedAtISO,
+                wasFormalTodo: inferredFormal
+            )
+            parsed.append((parsedDate, item))
+        }
+        parsed.sort { lhs, rhs in
+            if lhs.date != rhs.date { return lhs.date > rhs.date }
+            return lhs.item.completedAtISO > rhs.item.completedAtISO
+        }
+        return Array(parsed.prefix(max(1, limit)).map(\.item))
+    }
+
+    /// Restores a previously completed task anytime (even after closing the board or restarting the app).
+    /// - If the task originally belonged to Formal Today's Checklist (or is a local custom task), puts it back into
+    ///   `formalTodos` at its original index (clamped) or top, preserving `title` and `originalTitle`.
+    /// - If it originated from Candidate Recommendations, removes its completion record so it reappears cleanly.
+    @discardableResult
+    public func restoreCompletedTask(
+        taskID: String,
+        now: Date = Date()
+    ) -> TaskTriageUndoEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+        let before = loadStateLocked()
+        var after = before
+        let key = TaskTriageState.normalizeKey(taskID)
+        let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
+        let nowISO = ISO8601DateFormatter().string(from: now)
+
+        let matchedEntry: (key: String, record: TaskTriageRecord)? = {
+            if let exact = after.completed[key] {
+                return (key, exact)
+            }
+            if let found = after.completed.first(where: { TaskTriageState.normalizeKey($0.value.taskID) == key }) {
+                return (found.key, found.value)
+            }
+            return nil
+        }()
+        guard let (matchedKey, record) = matchedEntry else {
             return nil
         }
+
+        let canonicalID = record.taskID.isEmpty ? taskID : record.taskID
+        let normTitle = TaskTriageState.normalizeTitleKey(record.title)
+        let normOrig = record.originalTitle.map { TaskTriageState.normalizeTitleKey($0) } ?? ""
+
+        after.completed.removeValue(forKey: matchedKey)
+        after.completed.removeValue(forKey: key)
+        after.archived.removeValue(forKey: matchedKey)
+        after.archived.removeValue(forKey: key)
+        after.snoozed.removeValue(forKey: matchedKey)
+        after.snoozed.removeValue(forKey: key)
+
+        for titleKey in [normTitle, normOrig] where titleKey.count >= 2 {
+            after.completed = after.completed.filter { k, rec in
+                k != "tag:\(titleKey)"
+                    && k != "custom:\(titleKey)"
+                    && TaskTriageState.normalizeTitleKey(rec.title) != titleKey
+            }
+            after.archived = after.archived.filter { k, rec in
+                k != "tag:\(titleKey)"
+                    && k != "custom:\(titleKey)"
+                    && TaskTriageState.normalizeTitleKey(rec.title) != titleKey
+            }
+            after.snoozed = after.snoozed.filter { k, rec in
+                k != "tag:\(titleKey)"
+                    && k != "custom:\(titleKey)"
+                    && TaskTriageState.normalizeTitleKey(rec.title) != titleKey
+            }
+        }
+
+        let matchedCustom = after.customTasks.first(where: { TaskTriageState.normalizeKey($0.id) == key || TaskTriageState.normalizeKey($0.id) == matchedKey })
+        let shouldRestoreToFormal = record.wasFormalTodo ?? (matchedCustom != nil)
+
+        if shouldRestoreToFormal {
+            // Avoid duplicates in today's formal checklist
+            after.formalTodos.removeAll { existing in
+                guard existing.dayKey == todayKey else { return false }
+                let eKey = TaskTriageState.normalizeKey(existing.id)
+                let eOrig = existing.originTaskID.map { TaskTriageState.normalizeKey($0) }
+                return eKey == key || eOrig == key || eKey == matchedKey || eOrig == matchedKey
+            }
+            let restoredItem = FormalTodoItem(
+                id: canonicalID,
+                title: record.title,
+                originalTitle: record.originalTitle,
+                project: record.previousFormalProject ?? matchedCustom?.project ?? "",
+                priority: record.previousFormalPriority ?? matchedCustom?.priority ?? "P1",
+                nextStep: record.previousFormalNextStep ?? matchedCustom?.nextStep ?? "",
+                source: record.previousFormalSource ?? (matchedCustom != nil ? "custom" : "promoted"),
+                originTaskID: canonicalID,
+                dayKey: todayKey,
+                addedAtISO: nowISO,
+                updatedAtISO: nowISO
+            )
+
+            // Split other days vs today so `previousFormalIndex` maps cleanly to today's list
+            var otherDayItems: [FormalTodoItem] = []
+            var todayItems: [FormalTodoItem] = []
+            for item in after.formalTodos {
+                if item.dayKey == todayKey {
+                    todayItems.append(item)
+                } else {
+                    otherDayItems.append(item)
+                }
+            }
+            let targetIndex = max(0, min(todayItems.count, record.previousFormalIndex ?? 0))
+            todayItems.insert(restoredItem, at: targetIndex)
+            after.formalTodos = otherDayItems + todayItems
+
+            var plan = after.dailyPlan?.dayKey == todayKey ? after.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
+            plan.orderedTaskIDs.removeAll {
+                let norm = TaskTriageState.normalizeKey($0)
+                return norm == key || norm == matchedKey
+            }
+            let orderIdx = max(0, min(plan.orderedTaskIDs.count, record.previousFormalIndex ?? 0))
+            plan.orderedTaskIDs.insert(canonicalID, at: orderIdx)
+            after.dailyPlan = plan
+        }
+
+        after.lastAdoptedAtByKey[key] = nowISO
+        after.updatedAtISO = nowISO
+        saveStateLocked(after)
+
+        let entry = TaskTriageUndoEntry(
+            id: UUID().uuidString,
+            action: .restore,
+            taskID: canonicalID,
+            taskTitle: record.title,
+            message: "已撤销完成：\(shortLabel(record.title))",
+            previousState: before,
+            createdAt: now,
+            expiresAt: .distantFuture
+        )
+        pushUndoLocked(entry)
         return entry
     }
 
-    /// Reverts the latest triage action if still within the 5-second Undo window.
+    /// Returns the latest available Undo entry (unlimited time; persists across board close/reopen).
+    public func activeUndoEntry(at now: Date = Date()) -> TaskTriageUndoEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+        return undoStack.last
+    }
+
+    /// Current number of undoable triage operations stacked in memory (up to `maxUndoDepth`).
+    public var undoCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return undoStack.count
+    }
+
+    /// Reverts the latest triage action from the multi-step Undo stack without any time expiration.
     @discardableResult
     public func undoLastAction(at now: Date = Date()) -> TaskTriageUndoEntry? {
         lock.lock()
         defer { lock.unlock() }
-        guard let entry = latestUndo, entry.isValid(at: now) else {
-            latestUndo = nil
+        guard let entry = undoStack.popLast() else {
             return nil
         }
         saveStateLocked(entry.previousState)
-        latestUndo = nil
         return entry
     }
 
     public func clearUndo() {
         lock.lock()
         defer { lock.unlock() }
-        latestUndo = nil
+        undoStack.removeAll()
     }
 
     // MARK: - Create / Edit / Pin / Reorder / Daily Plan

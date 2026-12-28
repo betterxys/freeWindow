@@ -114,13 +114,15 @@ public enum OverlayDirectionBLayout {
         isMorningPlanner ? morningPanelWidth : cyclePromptPanelWidth
     }
 
-    /// Exact natural height for the unified Dual-Section list ("今日清单" + "候选推荐" + optional expand row).
+    /// Exact natural height for the unified Dual-Section list ("今日清单" + "候选推荐" + optional collapsible "已完成").
     public static func dualSectionContentHeight(
         formalCount: Int,
         recommendedTotalCount: Int,
         defaultVisibleRecommendedCount: Int = defaultVisibleRecommendedLimit,
         isRecommendedExpanded: Bool = false,
-        isEditingAnyRow: Bool = false
+        isEditingAnyRow: Bool = false,
+        completedCount: Int = 0,
+        isCompletedExpanded: Bool = false
     ) -> (
         formalSectionHeight: CGFloat,
         recommendedSectionHeight: CGFloat,
@@ -150,8 +152,18 @@ public enum OverlayDirectionBLayout {
             recommendedSectionH = sectionDividerBlockHeight + sectionHeaderHeight + recRowsH + toggleH
         }
 
+        let completedSectionH: CGFloat
+        if completedCount <= 0 {
+            completedSectionH = 0
+        } else if isCompletedExpanded {
+            let compRowsH = CGFloat(completedCount) * rowHeight + CGFloat(completedCount) * rowSpacing
+            completedSectionH = sectionDividerBlockHeight + expandToggleRowHeight + compRowsH
+        } else {
+            completedSectionH = sectionDividerBlockHeight + expandToggleRowHeight
+        }
+
         let editExtra: CGFloat = (isEditingAnyRow && (formalCount > 0 || visibleRec > 0)) ? inlineEditExtraHeight : 0
-        let total = formalSectionH + recommendedSectionH + listVerticalPadding + editExtra
+        let total = formalSectionH + recommendedSectionH + completedSectionH + listVerticalPadding + editExtra
         return (formalSectionH, recommendedSectionH, visibleRec, hiddenRec, total)
     }
 
@@ -168,7 +180,9 @@ public enum OverlayDirectionBLayout {
         isEditingAnyRow: Bool = false,
         isRulesDrawerExpanded: Bool = false,
         savedRuleCount: Int = 0,
-        maxAvailableScreenHeight: CGFloat? = nil
+        maxAvailableScreenHeight: CGFloat? = nil,
+        completedCount: Int = 0,
+        isCompletedExpanded: Bool = false
     ) -> OverlayDirectionBMetrics {
         let width = panelWidth(isMorningPlanner: isMorningPlanner)
         let headerH = hasSubtitle ? headerHeightWithSubtitle : headerHeightNoSubtitle
@@ -181,7 +195,9 @@ public enum OverlayDirectionBLayout {
             recommendedTotalCount: recommendedTotalCount,
             defaultVisibleRecommendedCount: defaultVisibleRecommendedCount,
             isRecommendedExpanded: isRecommendedExpanded,
-            isEditingAnyRow: isEditingAnyRow
+            isEditingAnyRow: isEditingAnyRow,
+            completedCount: completedCount,
+            isCompletedExpanded: isCompletedExpanded
         )
         let fullContentH = parts.totalContentHeight
         let capByDefault = maxDualUnscrolledContentHeight + (isEditingAnyRow ? inlineEditExtraHeight : 0)
@@ -415,6 +431,7 @@ public struct TaskBoardCachedSnapshot: Equatable {
     public let suggestedRuleCondition: String?
     public let rhythmTip: String?
     public let highPriorityIDs: [String]
+    public let completedTasks: [CompletedTaskDisplayItem]
 
     public init(
         formalTodos: [IntentionCandidate],
@@ -424,7 +441,8 @@ public struct TaskBoardCachedSnapshot: Equatable {
         savedRules: [DeterministicTaskRule] = [],
         suggestedRuleCondition: String? = nil,
         rhythmTip: String? = nil,
-        highPriorityIDs: [String] = []
+        highPriorityIDs: [String] = [],
+        completedTasks: [CompletedTaskDisplayItem] = []
     ) {
         self.formalTodos = formalTodos
         self.recommendedCandidates = recommendedCandidates
@@ -434,6 +452,7 @@ public struct TaskBoardCachedSnapshot: Equatable {
         self.suggestedRuleCondition = suggestedRuleCondition
         self.rhythmTip = rhythmTip
         self.highPriorityIDs = highPriorityIDs
+        self.completedTasks = completedTasks
     }
 
     /// True when visible content is identical so an async refresh can skip re-rendering completely (zero flicker).
@@ -445,6 +464,7 @@ public struct TaskBoardCachedSnapshot: Equatable {
             && savedRules == other.savedRules
             && suggestedRuleCondition == other.suggestedRuleCondition
             && rhythmTip == other.rhythmTip
+            && completedTasks == other.completedTasks
     }
 }
 

@@ -314,14 +314,17 @@ func runProactiveTriageAndRulesTests() {
           undoStore.loadState().isSnoozed("t4", onDayKey: todayKey)
           && !undoStore.loadState().isSnoozed("t4", onDayKey: tomorrowKey))
 
-    // 3c. Archive (X) + Undo expires strictly after 5.0 seconds
+    // 3c. Archive (X): Undo remains available past 5 seconds (unlimited multi-step Undo)
     _ = undoStore.archiveTask(taskID: "t5", title: "端侧坐姿算法微调", reason: "manual", now: t0)
-    check("P0-3 Archive takes effect immediately and Undo expires after 5 seconds",
+    check("P0-3 Archive takes effect immediately and Undo stays valid past 5 seconds",
           undoStore.loadState().isArchived("t5")
           && undoStore.activeUndoEntry(at: t0.addingTimeInterval(4.9)) != nil
-          && undoStore.activeUndoEntry(at: t0.addingTimeInterval(5.1)) == nil
-          && undoStore.undoLastAction(at: t0.addingTimeInterval(5.2)) == nil
-          && undoStore.loadState().isArchived("t5"))
+          && undoStore.activeUndoEntry(at: t0.addingTimeInterval(5.1)) != nil
+          && undoStore.activeUndoEntry(at: t0.addingTimeInterval(7200)) != nil)
+    _ = undoStore.undoLastAction(at: t0.addingTimeInterval(7200))
+    _ = undoStore.archiveTask(taskID: "t5", title: "端侧坐姿算法微调", reason: "manual", now: t0, recordUndo: false)
+    check("P0-3 Re-archived task remains archived",
+          undoStore.loadState().isArchived("t5"))
 
     // 3d. Archiving custom task via X hides it cleanly and Undo within 5s restores it
     let tempCustom = undoStore.addCustomTask(title: "临时评审准备", priority: "P1", pinned: true, now: t0)!
@@ -2167,4 +2170,223 @@ func runProactiveTriageAndRulesTests() {
               isAddingTask: false,
               isFocusedInRecommended: true
           )) == .promoteFocusedCandidate)
+
+    // --- 13. Unlimited Multi-Step Undo & Cross-Restart Collapsible "已完成" Restoration ---
+    do {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("fw-unlimited-undo-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let triageURL = tempDir.appendingPathComponent("task-triage.json")
+        let store1 = TaskTriageStore(fileURL: triageURL, timeZone: tz)
+        let baseNow = makeDate(2026, 12, 28, 10, 0)
+
+        // 13a. Multi-step Undo stack works past 5s and across hours (3 consecutive actions undone in LIFO order)
+        let stepA = store1.addCustomTask(title: "合成任务甲", priority: "P1", insertAtTop: false, now: baseNow)!
+        let stepB = store1.addCustomTask(title: "合成任务乙", priority: "P1", insertAtTop: false, now: baseNow.addingTimeInterval(1))!
+        let stepC = store1.addCustomTask(title: "合成任务丙", priority: "P1", insertAtTop: false, now: baseNow.addingTimeInterval(2))!
+
+        _ = store1.markCompleted(taskID: stepA.id, title: stepA.title, originalTitle: stepA.title, now: baseNow.addingTimeInterval(10))
+        _ = store1.snoozeForToday(taskID: stepB.id, title: stepB.title, now: baseNow.addingTimeInterval(20))
+        _ = store1.archiveTask(taskID: stepC.id, title: stepC.title, reason: "manual", now: baseNow.addingTimeInterval(30))
+
+        check("Multi-step Undo stack holds all 3 recent triage actions with no 5s timeout",
+              store1.undoCount == 3
+              && store1.activeUndoEntry(at: baseNow.addingTimeInterval(3600))?.taskID == stepC.id)
+
+        let u1 = store1.undoLastAction(at: baseNow.addingTimeInterval(3600))
+        let u2 = store1.undoLastAction(at: baseNow.addingTimeInterval(3601))
+        let u3 = store1.undoLastAction(at: baseNow.addingTimeInterval(3602))
+        let stateAfter3Undos = store1.loadState()
+        check("Three consecutive Cmd+Z undos after 1 hour restore archive, snooze, and completion in LIFO order",
+              u1?.taskID == stepC.id && !stateAfter3Undos.isArchived(stepC.id)
+              && u2?.taskID == stepB.id && !stateAfter3Undos.isSnoozed(stepB.id, onDayKey: "2026-12-28")
+              && u3?.taskID == stepA.id && !stateAfter3Undos.isCompleted(stepA.id)
+              && store1.undoCount == 0
+              && stateAfter3Undos.formalTodos.count == 3)
+
+        // 13b. Cross-restart restoration from collapsible "已完成" preserves Formal Todo index & originalTitle AND restores Candidate Recommendations
+        let promotedCand = IntentionCandidate(
+            id: "mh-promo-1",
+            taskID: "mh-promo-1",
+            title: "安排主服务 2.4 灰度方案明天 20:00 切流",
+            reason: "MemoryHub",
+            source: .memoryHub,
+            displayTitle: "主服务切流",
+            displaySummary: "2.4 灰度方案明天（12/29） 20:00 切流",
+            originalTitle: "安排主服务 2.4 灰度方案明天 20:00 切流"
+        )
+        _ = store1.promoteCandidateToFormalTodo(candidate: promotedCand, insertAtTop: false, now: baseNow.addingTimeInterval(60))
+        // Now formalTodos order is [stepA (0), stepB (1), stepC (2), mh-promo-1 (3)]
+        // Complete stepB (formal index 1) and a raw candidate recommendation "mh-rec-only"
+        _ = store1.markCompleted(
+            taskID: stepB.id,
+            title: stepB.title,
+            originalTitle: stepB.title,
+            now: baseNow.addingTimeInterval(120)
+        )
+        _ = store1.markCompleted(
+            taskID: "mh-rec-only",
+            title: "推荐任务：核对接口限流阈值",
+            originalTitle: "推荐任务：核对接口限流阈值",
+            now: baseNow.addingTimeInterval(125)
+        )
+
+        // Simulate app restart: fresh TaskTriageStore instance (empty in-memory undo stack) reading 0600 JSON from disk
+        let restartedStore = TaskTriageStore(fileURL: triageURL, timeZone: tz)
+        let perms = ((try? fm.attributesOfItem(atPath: triageURL.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        let completedList = restartedStore.recentCompletedTasks(now: baseNow.addingTimeInterval(7200))
+        check("After restart, recentCompletedTasks lists completed items newest-first with strict 0600 file permissions",
+              perms == 0o600
+              && completedList.count == 2
+              && completedList[0].id == "mh-rec-only" && completedList[0].wasFormalTodo == false
+              && completedList[1].id == stepB.id && completedList[1].wasFormalTodo == true)
+
+        // Restore Formal Todo (stepB) -> must return cleanly to formalTodos at index 1
+        _ = restartedStore.restoreCompletedTask(taskID: stepB.id, now: baseNow.addingTimeInterval(7210))
+        let stateAfterFormalRestore = restartedStore.loadState()
+        let todayFormals = stateAfterFormalRestore.formalTodos.filter { $0.dayKey == "2026-12-28" }
+        check("Restoring a completed Formal Todo after restart puts it back into formalTodos at its original index",
+              !stateAfterFormalRestore.isCompleted(stepB.id)
+              && todayFormals.count == 4
+              && todayFormals[1].id == stepB.id)
+
+        // Restore Candidate Recommendation (mh-rec-only) -> must reappear in recommendedCandidates (NOT formalTodos)
+        _ = restartedStore.restoreCompletedTask(taskID: "mh-rec-only", now: baseNow.addingTimeInterval(7220))
+        let recTask = MemoryHubTaskCandidate(
+            id: "mh-rec-only",
+            title: "推荐任务：核对接口限流阈值",
+            project: "core",
+            status: "OPEN",
+            updatedAt: "2026-12-28T09:00:00+08:00",
+            priority: "P1"
+        )
+        let dualAfterRecRestore = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [recTask],
+                triageState: restartedStore.loadState(),
+                now: baseNow.addingTimeInterval(7225),
+                timeZone: tz
+            )
+        )
+        check("Restoring a completed Candidate Recommendation returns it to recommendedCandidates without re-hiding",
+              !restartedStore.loadState().isCompleted("mh-rec-only")
+              && dualAfterRecRestore.recommendedCandidates.contains(where: { $0.taskID == "mh-rec-only" })
+              && !dualAfterRecRestore.formalTodos.contains(where: { $0.taskID == "mh-rec-only" }))
+
+        // 13c. Backward compatibility with legacy task-triage.json (completed record without new metadata fields)
+        let legacyURL = tempDir.appendingPathComponent("legacy-triage.json")
+        let legacyJSON = """
+        {
+          "schemaVersion": 2,
+          "updatedAtISO": "2026-12-28T10:00:00Z",
+          "completed": {
+            "local:legacy01": {
+              "taskID": "local:legacy01",
+              "title": "旧版自建任务",
+              "reason": "manual",
+              "updatedAtISO": "2026-12-28T09:50:00Z"
+            },
+            "mh-legacy-rec": {
+              "taskID": "mh-legacy-rec",
+              "title": "旧版推荐任务",
+              "reason": "manual",
+              "updatedAtISO": "2026-12-28T09:40:00Z"
+            }
+          },
+          "snoozed": {},
+          "archived": {},
+          "pinnedIDs": [],
+          "customTasks": [
+            {
+              "id": "local:legacy01",
+              "title": "旧版自建任务",
+              "project": "",
+              "priority": "P1",
+              "nextStep": "",
+              "pinned": false,
+              "createdAtISO": "2026-12-28T09:00:00Z",
+              "updatedAtISO": "2026-12-28T09:00:00Z"
+            }
+          ],
+          "overrides": {},
+          "lastAdoptedAtByKey": {},
+          "formalTodos": []
+        }
+        """
+        try legacyJSON.write(to: legacyURL, atomically: true, encoding: .utf8)
+        let legacyStore = TaskTriageStore(fileURL: legacyURL, timeZone: tz)
+        let legacyCompleted = legacyStore.recentCompletedTasks(now: baseNow)
+        _ = legacyStore.restoreCompletedTask(taskID: "local:legacy01", now: baseNow)
+        _ = legacyStore.restoreCompletedTask(taskID: "mh-legacy-rec", now: baseNow)
+        let legacyStateAfter = legacyStore.loadState()
+        check("Legacy task-triage.json decodes cleanly and restores legacy custom task to formalTodos & recommendation to pool",
+              legacyCompleted.count == 2
+              && legacyCompleted[0].wasFormalTodo == true
+              && legacyCompleted[1].wasFormalTodo == false
+              && legacyStateAfter.formalTodos.contains(where: { $0.id == "local:legacy01" })
+              && !legacyStateAfter.isCompleted("local:legacy01")
+              && !legacyStateAfter.isCompleted("mh-legacy-rec"))
+    } catch {
+        check("Unlimited Undo & completed restoration test setup succeeded", false)
+    }
+
+    // 13d. Cmd+Z never hijacks text Undo in add/edit mode, and works anytime outside text mode
+    check("Cmd+Z passes through to TextField while adding/editing and triggers task Undo in list mode",
+          OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: 6,
+              charactersLowercased: "z",
+              hasCommand: true,
+              isAddingTask: true,
+              isTextInputFirstResponder: true,
+              hasUndoBanner: true
+          )) == .passThroughToSystem
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: 6,
+              charactersLowercased: "z",
+              hasCommand: true,
+              isEditingInlineRow: true,
+              isTextInputFirstResponder: true,
+              hasUndoBanner: true
+          )) == .passThroughToSystem
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: 6,
+              charactersLowercased: "z",
+              hasCommand: true,
+              isAddingTask: false,
+              isEditingInlineRow: false,
+              isTextInputFirstResponder: false,
+              hasUndoBanner: true
+          )) == .undo)
+
+    // 13e. Layout metrics smoothly account for collapsed & expanded "已完成 N" section
+    let metricsNoComp = OverlayDirectionBLayout.computeDualSectionMetrics(
+        isMorningPlanner: true,
+        formalCount: 2,
+        recommendedTotalCount: 2,
+        hasSubtitle: false,
+        completedCount: 0,
+        isCompletedExpanded: false
+    )
+    let metricsCompCollapsed = OverlayDirectionBLayout.computeDualSectionMetrics(
+        isMorningPlanner: true,
+        formalCount: 2,
+        recommendedTotalCount: 2,
+        hasSubtitle: false,
+        completedCount: 3,
+        isCompletedExpanded: false
+    )
+    let metricsCompExpanded = OverlayDirectionBLayout.computeDualSectionMetrics(
+        isMorningPlanner: true,
+        formalCount: 2,
+        recommendedTotalCount: 2,
+        hasSubtitle: false,
+        completedCount: 3,
+        isCompletedExpanded: true
+    )
+    check("Dual-section layout height expands smoothly when toggling collapsible '已完成' section without clipping",
+          metricsCompCollapsed.panelHeight > metricsNoComp.panelHeight
+          && metricsCompExpanded.panelHeight > metricsCompCollapsed.panelHeight
+          && metricsCompExpanded.listContentHeight > metricsCompCollapsed.listContentHeight)
 }
