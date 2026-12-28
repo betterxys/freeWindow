@@ -248,6 +248,11 @@ public final class AutoPomodoroEngine {
         }
     }
 
+    /// Advances wall-clock reference without accumulating focus seconds while an opening intention gate holds the cycle.
+    public func holdWallClockAtCycleStart(nowWallTime: TimeInterval) {
+        lastTickWallTime = nowWallTime
+    }
+
     /// Wall-clock tick. Handles normal 1s ticks AND Mac sleep/lock wake jumps cleanly.
     @discardableResult
     public func tick(nowWallTime: TimeInterval, signals: PresenceSnapshot) -> [AutoPomodoroEvent] {

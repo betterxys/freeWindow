@@ -20,6 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var handoffService = BreakContextHandoffService(hindsightClient: hindsightClient)
     private let rhythmMemoryStore = RhythmMemoryStore()
     private let workspaceOrchestrator = WorkspaceOrchestrator()
+    private lazy var cycleIntention = CycleIntentionCoordinator(
+        enabled: config.cycleIntentionEnabled,
+        memoryHubLoader: memoryHubLoader,
+        rhythmMemoryStore: rhythmMemoryStore,
+        logger: logger
+    )
     private lazy var engine = AutoPomodoroEngine(settings: config.toPomodoroSettings())
     private lazy var postureEval = PostureEvaluator(baseline: config.postureBaseline)
 
@@ -41,6 +47,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var phaseSanitizedTitles: [String] = []
     private var phaseTitleWeights: [String: Int] = [:]
     private var phaseWorkspaceWeights: [String: Int] = [:]
+    private var lastObservedSanitizedTitle: String?
+    private var lastObservedWorkspace: String?
     private var lastTitleSampleAt: TimeInterval = 0
     private var preBreakCachedSnapshot: PreBreakContextSnapshot?
     private var lastMatchedTask: MemoryHubTaskCandidate?
@@ -82,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupMenuBar()
         setupPet()
+        setupCycleIntention()
         setupWindowCoordinator()
         setupWorkspaceOrchestrator()
         setupBusySignalIntegration()
@@ -117,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceOrchestrator.stopOverrideTracking()
         powerMonitor.stop()
         camera.stopImmediately(synchronous: true)
+        cycleIntention.dismissOverlayImmediately()
         overlay.dismiss()
         logger.log(
             event: "app_terminated",
@@ -154,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenuBar() {
         menuBar.currentTag = config.currentTaskTag
         menuBar.isAXTrusted = lastKnownAXTrusted
+        menuBar.isCycleIntentionEnabled = config.cycleIntentionEnabled
         menuBar.todayFullFocusCycles = todayFullFocusCycles
         menuBar.onSwitchOtherDisplay = { [weak self] in self?.windowCoord.focusOtherDisplayWindow() }
         menuBar.onOpenQuickSwitcher = { [weak self] in self?.windowCoord.toggleQuickSwitcher() }
@@ -165,6 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menuBar.onToggleDND = { [weak self] in self?.toggleDND() }
         menuBar.onSetTaskTag = { [weak self] in self?.promptTaskTag() }
+        menuBar.onToggleCycleIntention = { [weak self] in self?.toggleCycleIntentionEnabled() }
+        menuBar.onOpenCycleIntention = { [weak self] in self?.openCycleIntentionOverlayManually() }
         menuBar.onTriggerTestBreak = { [weak self] in
             guard let self else { return }
             let events = self.engine.forceStartBreakNow()
@@ -223,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pet.onToggleDND = { [weak self] in self?.toggleDND() }
         pet.onOpenTagEditor = { [weak self] in self?.promptTaskTag() }
+        pet.onOpenCycleIntention = { [weak self] in self?.openCycleIntentionOverlayManually() }
         pet.onOpenPreferences = { [weak self] in self?.openPreferences() }
         pet.onPositionChanged = { [weak self] pt in
             guard let self else { return }
@@ -301,11 +315,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard self.engine.phase == .working,
                   !self.lastLiveSignals.isMeetingActive,
                   !self.overlay.isPresented,
+                  !self.cycleIntention.isOverlayPresented,
                   self.pet.model.resumeHandoffCard == nil else {
                 return
             }
             self.pet.showSceneNudge(nudge, duration: 16.0)
         }
+    }
+
+    private func setupCycleIntention() {
+        cycleIntention.fallbackTaskTagProvider = { [weak self] in
+            self?.config.currentTaskTag ?? "常规专注"
+        }
+        cycleIntention.activeWorkspaceProvider = { [weak self] in
+            self?.lastObservedWorkspace ?? self?.rankedPhaseWorkspaces(limit: 1).first
+        }
+        cycleIntention.onIntentionLocked = { [weak self] locked in
+            guard let self else { return }
+            self.engine.holdWallClockAtCycleStart(nowWallTime: Date().timeIntervalSince1970)
+            self.pet.model.lockedIntentionLabel = locked.petDisplayLabel
+            self.pet.model.isAwaitingIntention = false
+            self.pet.model.isIntentionDrifting = false
+            self.pet.model.intentionDriftHint = nil
+            if let primaryTag = locked.primaryTaskTag, !primaryTag.isEmpty {
+                self.stats.taskTag = primaryTag
+                self.pet.model.taskTag = primaryTag
+                self.menuBar.currentTag = primaryTag
+                if let updated = try? AppConfigStore.update({ $0.currentTaskTag = primaryTag }) {
+                    self.config = updated
+                } else {
+                    self.config.currentTaskTag = primaryTag
+                }
+            }
+            self.refreshUI(meetingActive: self.lastLiveSignals.isMeetingActive, nowWall: Date().timeIntervalSince1970)
+        }
+        cycleIntention.onDriftStateChanged = { [weak self] driftState in
+            guard let self else { return }
+            if self.pet.model.isIntentionDrifting != driftState.isDrifting {
+                self.pet.model.isIntentionDrifting = driftState.isDrifting
+            }
+            if self.pet.model.intentionDriftHint != driftState.driftSubtitle {
+                self.pet.model.intentionDriftHint = driftState.driftSubtitle
+            }
+        }
+        cycleIntention.onGateVisibilityChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshUI(meetingActive: self.lastLiveSignals.isMeetingActive, nowWall: Date().timeIntervalSince1970)
+        }
+        cycleIntention.beginNewCycle(trigger: "app_launch")
+    }
+
+    private func toggleCycleIntentionEnabled() {
+        let next = !config.cycleIntentionEnabled
+        if let updated = try? AppConfigStore.update({ $0.cycleIntentionEnabled = next }) {
+            config = updated
+        } else {
+            config.cycleIntentionEnabled = next
+        }
+        menuBar.isCycleIntentionEnabled = next
+        cycleIntention.setEnabled(next)
+        pet.showBubble(next ? "已开启开局焦点推荐（每轮选 1–2 件焦点）" : "已关闭开局焦点推荐")
+        logger.log(
+            event: "config_saved",
+            taskTag: config.currentTaskTag,
+            payload: ["cycle_intention_enabled": "\(next)"]
+        )
+    }
+
+    private func openCycleIntentionOverlayManually() {
+        let nowDate = Date()
+        let onAC = powerMonitor.refresh()
+        let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep
+        let snap = PresenceSnapshot(
+            idleSeconds: lastLiveSignals.idleSeconds,
+            cameraEnabled: cameraActiveForPresence,
+            cameraFacePresent: camera.isFaceRecentlyPresent,
+            audioInputInUse: lastLiveSignals.effectiveMicMeeting,
+            screenShareActive: lastLiveSignals.screenShareActive,
+            frontmostMeetingApp: lastLiveSignals.frontmostMeetingApp,
+            manualDND: manualDND
+        )
+        let userPresent = snap.isUserPresent(idlePauseThreshold: engine.settings.idlePauseThresholdSeconds)
+        cycleIntention.requestManualOpen(
+            nowDate: nowDate,
+            pomodoroPhase: engine.phase,
+            workElapsed: engine.workElapsed,
+            isMeetingActive: lastLiveSignals.isMeetingActive,
+            isManualDND: manualDND,
+            isScreenAsleepOrLocked: isScreenLocked || isScreenAsleep || isSystemAsleep,
+            isUserPresent: userPresent,
+            idleSeconds: lastLiveSignals.idleSeconds,
+            isBreakOverlayPresented: overlay.isPresented
+        )
     }
 
     private func setupBusySignalIntegration() {
@@ -495,7 +596,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontBundle = frontApp?.bundleIdentifier ?? ""
-        let isActiveWorkPhase = (engine.phase == .working || engine.phase == .preBreakWarning)
+        let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep
+        let snap = PresenceSnapshot(
+            idleSeconds: live.idleSeconds,
+            cameraEnabled: cameraActiveForPresence,
+            cameraFacePresent: camera.isFaceRecentlyPresent,
+            audioInputInUse: live.effectiveMicMeeting,
+            screenShareActive: live.screenShareActive,
+            frontmostMeetingApp: live.frontmostMeetingApp,
+            manualDND: manualDND
+        )
+        let userPresent = snap.isUserPresent(idlePauseThreshold: engine.settings.idlePauseThresholdSeconds)
+        let screenAsleepOrLocked = isScreenLocked || isScreenAsleep || isSystemAsleep
+
+        // Evaluate opening cycle intention gate BEFORE ticking pomodoro work elapsed
+        cycleIntention.evaluateTick(
+            nowDate: nowDate,
+            pomodoroPhase: engine.phase,
+            workElapsed: engine.workElapsed,
+            isMeetingActive: live.isMeetingActive,
+            isManualDND: manualDND,
+            isScreenAsleepOrLocked: screenAsleepOrLocked,
+            isUserPresent: userPresent,
+            idleSeconds: live.idleSeconds,
+            isBreakOverlayPresented: overlay.isPresented
+        )
+        let gatedForIntention = cycleIntention.shouldPausePomodoroTick(
+            workElapsed: engine.workElapsed,
+            pomodoroPhase: engine.phase
+        )
+
+        let isActiveWorkPhase = (engine.phase == .working || engine.phase == .preBreakWarning) && !gatedForIntention
 
         // Track post-break 20s natural return to primary work window
         if handoffService.outcomeTracker.isTracking {
@@ -512,6 +643,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 bundleID: frontBundle,
                 frontPID: frontApp?.processIdentifier
             )
+            cycleIntention.observeForegroundForDrift(
+                nowWall: nowWall,
+                appName: safeApp,
+                bundleID: frontBundle,
+                sanitizedTitle: lastObservedSanitizedTitle,
+                workspaceName: lastObservedWorkspace,
+                isActiveWork: !live.isMeetingActive && !manualDND && !overlay.isPresented,
+                isMeetingActive: live.isMeetingActive,
+                idleSeconds: live.idleSeconds
+            )
         }
 
         // Observe flow state (Deep Flow / Steady / Drifting) and feed signals to AutoPomodoroEngine
@@ -526,8 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engine.updateFlowSignals(from: flowAssessment)
         handleFlowAssessmentSideEffects(flowAssessment)
 
-        let cameraActiveForPresence = config.cameraPostureEnabled && onAC && !isScreenLocked && !isScreenAsleep && !isSystemAsleep
-        let snap = PresenceSnapshot(
+        let tickSnap = PresenceSnapshot(
             idleSeconds: live.idleSeconds,
             cameraEnabled: cameraActiveForPresence,
             cameraFacePresent: camera.isFaceRecentlyPresent,
@@ -539,17 +679,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hasNaturalBreakpoint: flowAssessment.hasNaturalBreakpoint
         )
 
-        let events = engine.tick(nowWallTime: nowWall, signals: snap)
-        processEngineEvents(events, live: live)
+        if gatedForIntention && !manualDND && !live.isMeetingActive && userPresent && !screenAsleepOrLocked {
+            engine.holdWallClockAtCycleStart(nowWallTime: nowWall)
+        } else {
+            let events = engine.tick(nowWallTime: nowWall, signals: tickSnap)
+            processEngineEvents(events, live: live)
+            if !events.isEmpty {
+                cycleIntention.evaluateTick(
+                    nowDate: nowDate,
+                    pomodoroPhase: engine.phase,
+                    workElapsed: engine.workElapsed,
+                    isMeetingActive: live.isMeetingActive,
+                    isManualDND: manualDND,
+                    isScreenAsleepOrLocked: screenAsleepOrLocked,
+                    isUserPresent: userPresent,
+                    idleSeconds: live.idleSeconds,
+                    isBreakOverlayPresented: overlay.isPresented
+                )
+            }
+        }
 
         // Daily first-work-start morning rhythm strategy tip (at most once per calendar day)
-        if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
+        if engine.phase == .working && !gatedForIntention && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
             checkedMorningTipDayKey = todayKey
             deliverMorningRhythmTipIfAvailable(date: nowDate)
         }
 
         // Periodic dual-screen scene learning & restrained proactive alignment suggestion
-        if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && !manualDND {
+        if engine.phase == .working && !gatedForIntention && !live.isMeetingActive && !overlay.isPresented && !manualDND {
             _ = workspaceOrchestrator.sampleAndEvaluateSceneIfNeeded(now: nowDate)
         }
 
@@ -601,6 +758,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             case .startedBreak(let isLong, let dur):
                 let actualElapsed = Int(round(engine.workElapsed))
+                cycleIntention.finalizeCycleOutcome(
+                    actualElapsedSeconds: actualElapsed,
+                    actualTag: config.currentTaskTag,
+                    actualCanonicalTaskID: lastMatchedTask?.id
+                )
                 if DailyFocusStats.isFullFocusCycle(workElapsedSeconds: actualElapsed) {
                     todayFullFocusCycles += 1
                 }
@@ -659,6 +821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastBreakStartedFromFlowGraceAt = nil
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
+                cycleIntention.beginNewCycle(trigger: "break_completed")
                 logger.log(event: "break_completed", taskTag: config.currentTaskTag, payload: ["cycles": "\(cycles)"])
                 if let card = resumeCard {
                     _ = handoffService.outcomeTracker.beginTracking(
@@ -716,8 +879,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let segmentTitles = phaseSanitizedTitles
                 let segmentTitleWeights = phaseTitleWeights
                 let segmentWorkspaces = rankedPhaseWorkspaces()
+                if prevElapsed > 0 {
+                    cycleIntention.finalizeCycleOutcome(
+                        actualElapsedSeconds: prevElapsed,
+                        actualTag: config.currentTaskTag,
+                        actualCanonicalTaskID: lastMatchedTask?.id
+                    )
+                }
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
+                cycleIntention.beginNewCycle(trigger: "natural_break_reset")
                 if prevElapsed >= 300 {
                     runAutoTaskTaggingAsync(
                         appSeconds: segmentAppSeconds,
@@ -763,6 +934,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 preBreakCachedSnapshot = nil
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
+                cycleIntention.beginNewCycle(trigger: "break_escape")
                 logger.log(event: "break_escape", taskTag: config.currentTaskTag, payload: ["remaining_s": "\(rem)"])
             }
         }
@@ -774,6 +946,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         phaseTitleWeights.removeAll()
         phaseWorkspaceWeights.removeAll()
         recentTrailSamples.removeAll()
+        lastObservedSanitizedTitle = nil
+        lastObservedWorkspace = nil
         lastTitleSampleAt = 0
     }
 
@@ -844,6 +1018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let docPath = AccessibilityService.shared.focusedWindowDocumentPath(for: pid)
             if let rawTitle {
                 let sanitized = BreakContextSanitizer.sanitizeWindowTitle(rawTitle)
+                lastObservedSanitizedTitle = sanitized.isEmpty ? nil : sanitized
                 if !sanitized.isEmpty {
                     phaseTitleWeights[sanitized, default: 0] += 10
                     if phaseTitleWeights.count > 48 {
@@ -864,7 +1039,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 windowTitle: rawTitle,
                 documentPath: docPath
             ) {
+                lastObservedWorkspace = ws
                 phaseWorkspaceWeights[ws, default: 0] += 10
+            } else {
+                lastObservedWorkspace = nil
             }
         }
     }
@@ -1045,6 +1223,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pet.model.remainingFraction = frac
         }
         if pet.model.taskTag != config.currentTaskTag { pet.model.taskTag = config.currentTaskTag }
+        let lockedLabel = cycleIntention.lockedIntention?.petDisplayLabel
+        if pet.model.lockedIntentionLabel != lockedLabel { pet.model.lockedIntentionLabel = lockedLabel }
+        let awaitingIntention = cycleIntention.shouldPausePomodoroTick(
+            workElapsed: engine.workElapsed,
+            pomodoroPhase: engine.phase
+        )
+        if pet.model.isAwaitingIntention != awaitingIntention {
+            pet.model.isAwaitingIntention = awaitingIntention
+        }
         if pet.model.manualDND != manualDND { pet.model.manualDND = manualDND }
         if pet.model.todayFullFocusCycles != todayFullFocusCycles {
             pet.model.todayFullFocusCycles = todayFullFocusCycles
@@ -1057,6 +1244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menuBar.isAXTrusted = lastKnownAXTrusted
         menuBar.isDND = manualDND
+        menuBar.isCycleIntentionEnabled = config.cycleIntentionEnabled
         menuBar.currentTag = config.currentTaskTag
         menuBar.todayFullFocusCycles = todayFullFocusCycles
 
@@ -1066,17 +1254,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         switch engine.phase {
         case .working:
-            if nowWall < postureAlertUntil {
+            if awaitingIntention {
+                nextMood = .focused
+                nextLabel = "待选焦点"
+                nextMenuTitle = "🎯 \(clock)"
+            } else if nowWall < postureAlertUntil {
                 nextMood = .postureAlert
                 nextLabel = "注意坐姿"
+                nextMenuTitle = engine.isInFlowGrace ? "✨ \(clock)" : "🍅 \(clock)"
             } else if engine.isInFlowGrace {
                 nextMood = .focused
                 nextLabel = "心流宽限"
+                nextMenuTitle = "✨ \(clock)"
             } else {
                 nextMood = .focused
                 nextLabel = "专注中"
+                nextMenuTitle = "🍅 \(clock)"
             }
-            nextMenuTitle = engine.isInFlowGrace ? "✨ \(clock)" : "🍅 \(clock)"
         case .preBreakWarning:
             nextMood = .warning15s
             nextLabel = "即将休息"
@@ -1183,6 +1377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     fallback.longBreakMinutes = newCfg.longBreakMinutes
                     fallback.currentTaskTag = newCfg.currentTaskTag
                     fallback.thrashAlertEnabled = newCfg.thrashAlertEnabled
+                    fallback.cycleIntentionEnabled = newCfg.cycleIntentionEnabled
                     fallback.cameraPostureEnabled = newCfg.cameraPostureEnabled
                     fallback.openAIBaseURL = newCfg.openAIBaseURL
                     fallback.openAIModel = newCfg.openAIModel
@@ -1192,6 +1387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.config = updated
                 self.postureEval.baseline = updated.postureBaseline
                 self.engine.updateSettings(updated.toPomodoroSettings())
+                self.cycleIntention.setEnabled(updated.cycleIntentionEnabled)
+                self.menuBar.isCycleIntentionEnabled = updated.cycleIntentionEnabled
                 if updated.cameraPostureEnabled {
                     if !wasCameraEnabled {
                         self.camera.resetScheduleForImmediateSample()

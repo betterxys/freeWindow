@@ -30,6 +30,7 @@ struct PreferencesView: View {
                 Stepper("长休时长（每 4 轮）：\(config.longBreakMinutes) 分钟", value: $config.longBreakMinutes, in: 5...45, step: 5)
                 TextField("当前任务标签", text: $config.currentTaskTag, prompt: Text("例如：常规专注"))
                     .textFieldStyle(.roundedBorder)
+                Toggle("开局焦点推荐（每轮开局选 1–2 件焦点任务）", isOn: $config.cycleIntentionEnabled)
                 Toggle("高频跨屏往返轻提醒（进阶可关）", isOn: $config.thrashAlertEnabled)
             }
 

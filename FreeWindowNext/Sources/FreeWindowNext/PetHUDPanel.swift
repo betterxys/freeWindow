@@ -17,6 +17,10 @@ final class PetHUDModel: ObservableObject {
     @Published var remainingFraction: Double = 1.0
     @Published var statusLabel: String = "专注中"
     @Published var taskTag: String = "常规专注"
+    @Published var lockedIntentionLabel: String? = nil
+    @Published var isAwaitingIntention: Bool = false
+    @Published var isIntentionDrifting: Bool = false
+    @Published var intentionDriftHint: String? = nil
     @Published var bubbleText: String? = nil
     @Published var showWarningSnooze: Bool = false
     @Published var resumeHandoffCard: ResumeHandoffCard? = nil
@@ -166,8 +170,16 @@ private struct PetHUDView: View {
     let onResumeHandoffDismissed: (ResumeHandoffCard) -> Void
     let onSceneNudgeAccepted: (WorkspaceSceneNudge) -> Void
     let onSceneNudgeDismissed: (WorkspaceSceneNudge) -> Void
+    @State private var driftPulse: Bool = false
+
+    private var isSubtleDriftActive: Bool {
+        model.mood == .focused && model.isIntentionDrifting && !model.isAwaitingIntention
+    }
 
     private var petColor: Color {
+        if isSubtleDriftActive {
+            return Color(red: 0.96, green: 0.72, blue: 0.28)
+        }
         switch model.mood {
         case .focused: return Color(red: 0.24, green: 0.86, blue: 0.65)
         case .warning15s: return Color(red: 0.99, green: 0.54, blue: 0.20)
@@ -179,6 +191,9 @@ private struct PetHUDView: View {
     }
 
     private var petSecondaryColor: Color {
+        if isSubtleDriftActive {
+            return Color(red: 0.82, green: 0.52, blue: 0.16)
+        }
         switch model.mood {
         case .focused: return Color(red: 0.09, green: 0.62, blue: 0.48)
         case .warning15s: return Color(red: 0.88, green: 0.26, blue: 0.18)
@@ -187,6 +202,17 @@ private struct PetHUDView: View {
         case .awayPaused: return Color(red: 0.38, green: 0.46, blue: 0.58)
         case .postureAlert: return Color(red: 0.80, green: 0.22, blue: 0.28)
         }
+    }
+
+    private var capsuleSubtitleText: String {
+        if model.isAwaitingIntention {
+            return "待选焦点 · 点击开始"
+        }
+        if isSubtleDriftActive, let hint = model.intentionDriftHint, !hint.isEmpty {
+            return hint
+        }
+        let focusText = model.lockedIntentionLabel ?? model.taskTag
+        return "\(model.statusLabel) · \(focusText)"
     }
 
     private var petSymbol: String {
@@ -392,9 +418,14 @@ private struct PetHUDView: View {
                         Circle()
                             .fill(petColor)
                             .frame(width: 6, height: 6)
-                        Text("\(model.statusLabel) · \(model.taskTag)")
+                            .opacity(isSubtleDriftActive ? (driftPulse ? 1.0 : 0.45) : 1.0)
+                        Text(capsuleSubtitleText)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(Color(red: 0.80, green: 0.85, blue: 0.92))
+                            .foregroundColor(
+                                isSubtleDriftActive
+                                    ? Color(red: 0.99, green: 0.87, blue: 0.62)
+                                    : Color(red: 0.80, green: 0.85, blue: 0.92)
+                            )
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -419,14 +450,41 @@ private struct PetHUDView: View {
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .stroke(
                         LinearGradient(
-                            colors: [petColor.opacity(0.75), Color.white.opacity(0.20)],
+                            colors: [
+                                petColor.opacity(isSubtleDriftActive ? (driftPulse ? 0.95 : 0.42) : 0.75),
+                                Color.white.opacity(0.20)
+                            ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.4
+                        lineWidth: isSubtleDriftActive ? 1.8 : 1.4
                     )
             )
-            .shadow(color: Color.black.opacity(0.32), radius: 7, y: 3)
+            .shadow(
+                color: isSubtleDriftActive
+                    ? petColor.opacity(driftPulse ? 0.35 : 0.12)
+                    : Color.black.opacity(0.32),
+                radius: 7,
+                y: 3
+            )
+            .onChange(of: isSubtleDriftActive) { active in
+                if active {
+                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                        driftPulse = true
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        driftPulse = false
+                    }
+                }
+            }
+            .onAppear {
+                if isSubtleDriftActive {
+                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                        driftPulse = true
+                    }
+                }
+            }
 
             // Compact daily full-45m focus cycles badge tucked cleanly below the clock dial
             HStack(spacing: 0) {
@@ -470,6 +528,7 @@ private final class NonActivatingPetPanel: NSPanel {
 /// even inside a non-activating borderless NSPanel, plus reliable AppKit right-click menu.
 private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
     var shouldPassClickToSwiftUI: ((NSPoint) -> Bool)?
+    var onCapsuleTapped: (() -> Void)?
     var buildContextMenu: (() -> NSMenu)?
 
     override var mouseDownCanMoveWindow: Bool { true }
@@ -482,7 +541,12 @@ private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
             super.mouseDown(with: event)
             return
         }
+        let startOrigin = window?.frame.origin ?? .zero
         window?.performDrag(with: event)
+        let endOrigin = window?.frame.origin ?? .zero
+        if hypot(endOrigin.x - startOrigin.x, endOrigin.y - startOrigin.y) < 2.0 {
+            onCapsuleTapped?()
+        }
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -545,6 +609,7 @@ final class PetHUDController: NSObject {
     var onSceneNudgeDismissed: ((WorkspaceSceneNudge, String) -> Void)?
     var onToggleDND: (() -> Void)?
     var onOpenTagEditor: (() -> Void)?
+    var onOpenCycleIntention: (() -> Void)?
     var onOpenPreferences: (() -> Void)?
     var onPositionChanged: ((CGPoint) -> Void)?
 
@@ -570,6 +635,10 @@ final class PetHUDController: NSObject {
                 || self.model.resumeHandoffCard != nil
                 || self.model.sceneNudge != nil
             return hasInteractiveUpperCard && localPoint.y > 96
+        }
+        hosting.onCapsuleTapped = { [weak self] in
+            guard let self, self.model.isAwaitingIntention else { return }
+            self.onOpenCycleIntention?()
         }
         hosting.buildContextMenu = { [weak self] in
             self?.makeContextMenu() ?? NSMenu()
@@ -677,6 +746,10 @@ final class PetHUDController: NSObject {
 
     private func makeContextMenu() -> NSMenu {
         let menu = NSMenu()
+        let intentionItem = NSMenuItem(title: "选择本轮焦点任务…", action: #selector(handleOpenCycleIntention), keyEquivalent: "")
+        intentionItem.target = self
+        menu.addItem(intentionItem)
+
         let tagItem = NSMenuItem(title: "切换任务标签…", action: #selector(handleOpenTagEditor), keyEquivalent: "")
         tagItem.target = self
         menu.addItem(tagItem)
@@ -694,6 +767,7 @@ final class PetHUDController: NSObject {
         return menu
     }
 
+    @objc private func handleOpenCycleIntention() { onOpenCycleIntention?() }
     @objc private func handleOpenTagEditor() { onOpenTagEditor?() }
     @objc private func handleToggleDND() { onToggleDND?() }
     @objc private func handleOpenPreferences() { onOpenPreferences?() }

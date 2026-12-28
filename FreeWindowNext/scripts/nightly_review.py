@@ -214,6 +214,73 @@ def _parse_app_seconds(raw) -> dict:
     return {}
 
 
+def summarize_cycle_intention_records(records: list) -> dict:
+    shown = 0
+    selected = 0
+    rejected = 0
+    skipped = 0
+    drift_count = 0
+    drift_total_seconds = 0
+    drift_reasons = collections.Counter()
+    alignment_counts = collections.Counter()
+
+    for r in records:
+        ev = str(r.get("event") or "")
+        payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+        if ev == "cycle_intention_shown":
+            shown += 1
+        elif ev == "cycle_intention_selected":
+            selected += 1
+        elif ev == "cycle_intention_rejected":
+            rejected += 1
+        elif ev == "cycle_intention_skipped":
+            skipped += 1
+        elif ev == "cycle_intention_drift":
+            drift_count += 1
+            drift_total_seconds += max(0, _safe_int(payload.get("drift_seconds"), 0))
+            reason = str(payload.get("reason") or "off_focus").strip() or "off_focus"
+            drift_reasons[reason] += 1
+        elif ev == "cycle_intention_outcome":
+            align = str(payload.get("alignment") or "unplanned").strip().lower()
+            if align not in ("aligned", "partial", "deviated", "unplanned"):
+                align = "unplanned"
+            alignment_counts[align] += 1
+
+    decisions_total = selected + rejected + skipped
+    denom = shown if shown > 0 else decisions_total
+    adoption_rate = round(min(1.0, selected / denom), 4) if denom > 0 else 0.0
+    rejection_rate = round(min(1.0, rejected / denom), 4) if denom > 0 else 0.0
+    skip_rate = round(min(1.0, skipped / denom), 4) if denom > 0 else 0.0
+
+    aligned = alignment_counts["aligned"]
+    partial = alignment_counts["partial"]
+    deviated = alignment_counts["deviated"]
+    unplanned = alignment_counts["unplanned"]
+    planned_outcomes = aligned + partial + deviated
+    outcomes_total = planned_outcomes + unplanned
+    alignment_rate = round(min(1.0, (aligned + 0.5 * partial) / planned_outcomes), 4) if planned_outcomes > 0 else 0.0
+
+    return {
+        "shown": shown,
+        "selected": selected,
+        "rejected": rejected,
+        "skipped": skipped,
+        "adoption_rate": adoption_rate,
+        "rejection_rate": rejection_rate,
+        "skip_rate": skip_rate,
+        "drift_count": drift_count,
+        "drift_total_seconds": drift_total_seconds,
+        "drift_reasons": dict(drift_reasons),
+        "outcomes_total": outcomes_total,
+        "planned_outcomes": planned_outcomes,
+        "aligned_outcomes": aligned,
+        "partial_outcomes": partial,
+        "deviated_outcomes": deviated,
+        "unplanned_outcomes": unplanned,
+        "alignment_rate": alignment_rate,
+    }
+
+
 def summarize_records(
     day_str: str,
     records: list,
@@ -305,6 +372,18 @@ def summarize_records(
         suggestions.append(f"当日推迟休息 {event_counts['pre_break_snooze']} 次，说明 45 分钟周期或开会检测可能偏敏感，可复盘具体时段。")
     if event_counts["posture_alert"] >= 3:
         suggestions.append(f"当日坐姿/距离提醒 {event_counts['posture_alert']} 次，建议检查外接显示器高度或重新校准标准坐姿。")
+
+    cycle_intention_stats = summarize_cycle_intention_records(records)
+    if cycle_intention_stats["shown"] >= 3 and cycle_intention_stats["rejection_rate"] >= 0.40:
+        suggestions.append(
+            f"当日开局焦点推荐「都不准」负反馈率达 {cycle_intention_stats['rejection_rate'] * 100:.1f}%"
+            f"（{cycle_intention_stats['rejected']}/{cycle_intention_stats['shown']}），建议在 48h 进化复盘中校准推荐权重并核对活跃任务清单。"
+        )
+    if cycle_intention_stats["drift_count"] >= 3:
+        suggestions.append(
+            f"当日触发 {cycle_intention_stats['drift_count']} 次焦点偏离微提示，建议排查中途打断源（如 IM 或非相关标签页）。"
+        )
+
     if not suggestions:
         suggestions.append("当日运行平稳，窗口切换与自动番茄钟节奏健康，继续保持。")
 
@@ -326,6 +405,7 @@ def summarize_records(
         "top_task_tags": task_tags.most_common(5),
         "task_time_bill": task_time_bill,
         "auto_tag_stats": day_auto_tag_stats,
+        "cycle_intention_stats": cycle_intention_stats,
         "top_window_apps": apps_targeted.most_common(5),
         "top_app_minutes": top_app_minutes,
         "local_suggestions": suggestions,
@@ -674,6 +754,17 @@ def render_markdown(summary: dict, ai_text: str = None, rhythm_context: dict = N
             md_lines.append(f"| {label} | {row['minutes']} | {row['sessions']} | {row['share_pct']}% |")
     else:
         md_lines.append("- 当日暂无可归类专注时长记录。")
+
+    ci = summary.get("cycle_intention_stats") or {}
+    if ci.get("shown", 0) > 0 or ci.get("drift_count", 0) > 0 or ci.get("outcomes_total", 0) > 0:
+        md_lines.extend([
+            "",
+            "## 开局焦点推荐与对齐统计",
+            f"- **推荐采纳率**：{ci.get('adoption_rate', 0.0) * 100:.1f}%（采纳 {ci.get('selected', 0)} / 曝光 {ci.get('shown', 0)}，跳过 {ci.get('skipped', 0)} 次）",
+            f"- **「都不准」负反馈率**：{ci.get('rejection_rate', 0.0) * 100:.1f}%（{ci.get('rejected', 0)} 次）",
+            f"- **计划 vs 实际对齐度**：{ci.get('alignment_rate', 0.0) * 100:.1f}%（对齐 {ci.get('aligned_outcomes', 0)} / 部分 {ci.get('partial_outcomes', 0)} / 偏离 {ci.get('deviated_outcomes', 0)}，共 {ci.get('planned_outcomes', 0)} 轮有锁定目标）",
+            f"- **中途偏离轻提示**：{ci.get('drift_count', 0)} 次（累计偏离约 {round(ci.get('drift_total_seconds', 0) / 60.0, 1)} 分钟）",
+        ])
 
     if ctx:
         md_lines.extend([

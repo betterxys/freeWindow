@@ -11,6 +11,7 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
     public let aliases: [String]
     public let updatedAt: String
     public let personalFocus: String?
+    public let priority: String?
 
     public init(
         id: String,
@@ -21,7 +22,8 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
         nextStep: String? = nil,
         aliases: [String] = [],
         updatedAt: String = "",
-        personalFocus: String? = nil
+        personalFocus: String? = nil,
+        priority: String? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.title = MemoryHubContextLoader.sanitizeShortText(title, maxLength: 60)
@@ -42,6 +44,8 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
         self.updatedAt = updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanFocus = personalFocus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.personalFocus = (cleanFocus?.isEmpty == false) ? cleanFocus : nil
+        let cleanPriority = priority?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.priority = (cleanPriority?.isEmpty == false) ? cleanPriority : nil
     }
 
     /// Compact <=12-char display tag suitable for FreeWindowNext UI & PetHUD.
@@ -167,6 +171,7 @@ public final class MemoryHubContextLoader {
             let nextStep = item["next_step"] as? String
             let aliases = (item["aliases"] as? [Any])?.compactMap { $0 as? String } ?? []
             let updatedAt = ((item["updated_at"] as? String) ?? (item["source_day"] as? String) ?? (item["first_seen"] as? String) ?? "")
+            let priority = (item["priority"] as? String)
 
             candidates.append(
                 MemoryHubTaskCandidate(
@@ -178,7 +183,8 @@ public final class MemoryHubContextLoader {
                     nextStep: nextStep,
                     aliases: aliases,
                     updatedAt: updatedAt,
-                    personalFocus: effectiveFocus
+                    personalFocus: effectiveFocus,
+                    priority: priority
                 )
             )
         }
