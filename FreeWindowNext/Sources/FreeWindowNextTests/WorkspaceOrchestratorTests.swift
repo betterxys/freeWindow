@@ -320,4 +320,71 @@ func runWorkspaceOrchestratorTests() {
     let tick31Retained = tracker.evaluate(currentFrames: ["win-cursor": WMRect(x: 0, y: 25, w: 1512, h: 957)], now: 2031.0)
     check("WS-E 30s override tracker reports retained after 30s without manual drag",
           tick31Retained == .retained(feature: "workspace_scene_nudge", elapsedSeconds: 31.0))
+
+    // 8. QuickSwitcherSessionTracker: strict mutual exclusion between pick/NL-layout and cancelled telemetry
+    let qs = QuickSwitcherSessionTracker()
+
+    // Case A: Pick window -> subsequent resignKey / resignActive / Esc MUST NOT emit cancelled
+    qs.beginSession(windowCount: 8)
+    let pickedOnce = qs.markPicked()
+    let pickedTwice = qs.markPicked()
+    let pickDismiss = qs.dismiss(reason: .picked)
+    let lateResignKey = qs.dismiss(reason: .resignKey)
+    let lateResignActive = qs.dismiss(reason: .resignActive)
+    check("WS-E QuickSwitcher pick emits no cancelled and suppresses duplicate picks and post-pick resigns",
+          pickedOnce
+          && !pickedTwice
+          && pickDismiss.shouldClosePanel
+          && !pickDismiss.shouldEmitCancelled
+          && pickDismiss.outcome == .picked
+          && !lateResignKey.shouldClosePanel
+          && !lateResignKey.shouldEmitCancelled
+          && !lateResignActive.shouldEmitCancelled)
+
+    // Case B: NL layout succeeds -> resignKey during the 1.1s post-success banner MUST NOT emit cancelled
+    qs.beginSession(windowCount: 5)
+    let nlStarted = qs.beginNaturalLanguageLayout()
+    let nlDoubleStart = qs.beginNaturalLanguageLayout()
+    qs.finishNaturalLanguageLayout(succeeded: true)
+    let resignAfterNLSuccess = qs.dismiss(reason: .resignKey)
+    let autoDismissAfterResign = qs.dismiss(reason: .naturalLanguageAutoDismiss)
+    check("WS-E QuickSwitcher NL layout success + resignKey during status banner NEVER emits cancelled",
+          nlStarted
+          && !nlDoubleStart
+          && resignAfterNLSuccess.shouldClosePanel
+          && !resignAfterNLSuccess.shouldEmitCancelled
+          && resignAfterNLSuccess.outcome == .naturalLanguageExecuted
+          && !autoDismissAfterResign.shouldClosePanel
+          && !autoDismissAfterResign.shouldEmitCancelled)
+
+    // Case C: NL layout resignKey while still in-flight MUST NOT emit cancelled
+    qs.beginSession(windowCount: 4)
+    _ = qs.beginNaturalLanguageLayout()
+    let resignInFlight = qs.dismiss(reason: .resignActive)
+    check("WS-E QuickSwitcher resignActive while NL layout is executing NEVER emits cancelled",
+          resignInFlight.shouldClosePanel
+          && !resignInFlight.shouldEmitCancelled)
+
+    // Case D: NL layout fails -> user can still cancel cleanly once
+    qs.beginSession(windowCount: 4)
+    _ = qs.beginNaturalLanguageLayout()
+    qs.finishNaturalLanguageLayout(succeeded: false)
+    let cancelAfterFail = qs.dismiss(reason: .userEscape)
+    let duplicateCancel = qs.dismiss(reason: .resignKey)
+    check("WS-E QuickSwitcher NL layout failure returns to pending and allows single clean cancel",
+          cancelAfterFail.shouldClosePanel
+          && cancelAfterFail.shouldEmitCancelled
+          && cancelAfterFail.windowCount == 4
+          && cancelAfterFail.outcome == .cancelled
+          && !duplicateCancel.shouldEmitCancelled)
+
+    // Case E: Genuine Esc / hotkey toggle emits cancelled exactly once
+    qs.beginSession(windowCount: 6)
+    let genuineEsc = qs.dismiss(reason: .userEscape)
+    let afterEscToggle = qs.dismiss(reason: .hotkeyToggle)
+    check("WS-E QuickSwitcher genuine cancel emits cancelled once with accurate windowCount",
+          genuineEsc.shouldClosePanel
+          && genuineEsc.shouldEmitCancelled
+          && genuineEsc.windowCount == 6
+          && !afterEscToggle.shouldEmitCancelled)
 }

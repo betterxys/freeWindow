@@ -178,4 +178,76 @@ func runAutoTaskTaggerTests() {
           && (dirMode & 0o777) == 0o755)
     check("RhythmMemoryStore delivers again on next calendar day",
           nextDayDelivery != nil && nextDayDelivery!.dayKey == "2026-12-27" && shownOnDay2)
+
+    // 7. MidFocusAutoTagScheduler: 600s first trigger, re-entrancy lock, +900s periodic refresh, segment rotation, manual tag protection
+    let scheduler = MidFocusAutoTagScheduler(initialSegmentID: "seg-alpha-01")
+    check("MidFocusAutoTagScheduler stays idle below 600s or when not in active work",
+          scheduler.tryBeginMidFocusTagging(workElapsed: 599, isActiveWorkPhase: true) == nil
+          && scheduler.tryBeginMidFocusTagging(workElapsed: 700, isActiveWorkPhase: false) == nil)
+
+    let t1 = scheduler.tryBeginMidFocusTagging(workElapsed: 600, isActiveWorkPhase: true)
+    let concurrentDup = scheduler.tryBeginMidFocusTagging(workElapsed: 1600, isActiveWorkPhase: true)
+    check("MidFocusAutoTagScheduler fires first mid_focus_periodic ticket at 600s and blocks re-entrant calls while in flight",
+          t1 != nil
+          && t1?.segmentID == "seg-alpha-01"
+          && t1?.isInterim == true
+          && t1?.trigger == "mid_focus_periodic"
+          && t1?.elapsedSeconds == 600
+          && scheduler.isInterimInFlight
+          && concurrentDup == nil)
+
+    scheduler.finishTagging(ticket: t1!)
+    check("MidFocusAutoTagScheduler enforces 900s refresh interval after previous interim finishes",
+          !scheduler.isInterimInFlight
+          && scheduler.tryBeginMidFocusTagging(workElapsed: 1499, isActiveWorkPhase: true) == nil)
+
+    let t2 = scheduler.tryBeginMidFocusTagging(workElapsed: 1500, isActiveWorkPhase: true)
+    check("MidFocusAutoTagScheduler triggers silent refresh at +900s (1500s) on the same segmentID",
+          t2 != nil
+          && t2?.segmentID == "seg-alpha-01"
+          && t2?.isInterim == true
+          && t2?.generation == t1?.generation)
+    let finalTicket = scheduler.beginFinalSegmentTagging(durationSeconds: 2700, trigger: "break_started")
+    check("MidFocusAutoTagScheduler final ticket shares segmentID with isInterim=false",
+          finalTicket.segmentID == "seg-alpha-01"
+          && finalTicket.isInterim == false
+          && finalTicket.trigger == "break_started")
+
+    let nextSeg = scheduler.resetForNewSegment()
+    check("MidFocusAutoTagScheduler segment rotation mints new segmentID, increments generation, and invalidates stale interim ticket",
+          nextSeg != "seg-alpha-01"
+          && !scheduler.isCurrentGeneration(t2!.generation)
+          && !scheduler.isInterimInFlight)
+
+    // Payload carries segment_id, is_interim, and trigger
+    let midSnap = TaskSegmentSnapshot(
+        appSeconds: ["Cursor": 600],
+        windowTitleKeywords: ["QuickSwitcherPanel"],
+        durationSeconds: 600
+    )
+    let interimPayload = AutoTaskTagResult(
+        tag: "窗口布局开发",
+        usedAI: true,
+        source: "ai",
+        latencyMs: 320,
+        httpStatus: 200,
+        model: "hy4"
+    ).logPayload(
+        for: midSnap,
+        segmentID: t1!.segmentID,
+        isInterim: t1!.isInterim,
+        trigger: t1!.trigger
+    )
+    check("AutoTaskTagResult.logPayload includes segment_id, is_interim, and trigger when supplied",
+          interimPayload["segment_id"] == "seg-alpha-01"
+          && interimPayload["is_interim"] == "true"
+          && interimPayload["trigger"] == "mid_focus_periodic")
+
+    // Manual tag protection rules
+    check("MidFocusAutoTagScheduler auto-adopts from default tag or prior auto tag, but NEVER overwrites manual user tag",
+          MidFocusAutoTagScheduler.shouldAutoAdoptTag(currentTag: "常规专注", lastAutoAdoptedTag: nil, newTag: "窗口布局开发")
+          && MidFocusAutoTagScheduler.shouldAutoAdoptTag(currentTag: "窗口布局开发", lastAutoAdoptedTag: "窗口布局开发", newTag: "文档评审")
+          && !MidFocusAutoTagScheduler.shouldAutoAdoptTag(currentTag: "Q4评审准备", lastAutoAdoptedTag: nil, newTag: "窗口布局开发")
+          && !MidFocusAutoTagScheduler.shouldAutoAdoptTag(currentTag: "Q4评审准备", lastAutoAdoptedTag: "窗口布局开发", newTag: "文档评审")
+          && !MidFocusAutoTagScheduler.canRefreshAutoTag(currentTag: "Q4评审准备", lastAutoAdoptedTag: "窗口布局开发"))
 }

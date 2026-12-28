@@ -237,6 +237,39 @@ class NightlyReviewTests(unittest.TestCase):
             self.assertIn("跨天个人节律趋势参考", md)
             self.assertIn("上午9-11点留给深度开发", md)
 
+    def test_nightly_task_time_bill_deduplicates_mid_focus_interim_tags(self):
+        records = [
+            {
+                "ts": "2026-12-28T09:10:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "代码开发调试",
+                "payload": {"tag": "代码开发调试", "duration_s": "600", "segment_id": "seg-101", "is_interim": "true"},
+            },
+            {
+                "ts": "2026-12-28T09:25:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "双屏布局调试",
+                "payload": {"tag": "双屏布局调试", "duration_s": "1500", "segment_id": "seg-101", "is_interim": "true"},
+            },
+            {
+                "ts": "2026-12-28T09:45:00+08:00",
+                "event": "break_started",
+                "task_tag": "双屏布局调试",
+                "payload": {"work_elapsed_s": "2700", "segment_id": "seg-101"},
+            },
+            {
+                "ts": "2026-12-28T09:45:02+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "双屏布局调试",
+                "payload": {"tag": "双屏布局调试", "duration_s": "2700", "segment_id": "seg-101", "is_interim": "false"},
+            },
+        ]
+        summary = nr.summarize_records("2026-12-28", records)
+        self.assertEqual(len(summary["task_time_bill"]), 1)
+        self.assertEqual(summary["task_time_bill"][0]["tag"], "双屏布局调试")
+        self.assertEqual(summary["task_time_bill"][0]["minutes"], 45.0)
+        self.assertEqual(summary["task_time_bill"][0]["sessions"], 1)
+
     def test_nightly_main_refreshes_rhythm_memory_only_when_not_dry_run(self):
         from unittest import mock
 

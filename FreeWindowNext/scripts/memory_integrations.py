@@ -226,6 +226,8 @@ def load_memory_hub_task_index(
             if isinstance(a, str) and a.strip()
         ]
         updated_at = str(obj.get("updated_at") or obj.get("source_day") or obj.get("first_seen") or "").strip()
+        closed_on = str(obj.get("closed_on") or "").strip()
+        raw_priority = str(obj.get("priority") or "").strip().lower()
         personal_focus = _resolve_personal_focus(
             tid, title, project_label or project_key, aliases, obj.get("personal_focus"), rules
         )
@@ -235,6 +237,8 @@ def load_memory_hub_task_index(
             "project": project_label or project_key,
             "project_key": project_key,
             "status": status,
+            "closed_on": closed_on,
+            "priority": raw_priority,
             "next_step": next_step,
             "aliases": aliases,
             "updated_at": updated_at,
@@ -243,13 +247,17 @@ def load_memory_hub_task_index(
     return index
 
 
+HIGH_PRIORITY_VALUES = {"p0", "p1", "high", "urgent", "critical", "1", "0"}
+FOCUS_PRIORITY_VALUES = {"priority", "high", "focus", "active"}
+
+
 def load_memory_hub_tasks(
     tasks_file: Optional[pathlib.Path] = None,
     limit: int = 30,
 ) -> List[dict]:
     """
     Loads active Memory Hub tasks (excluding closed/archived/excluded), ranked by:
-    personal_focus == 'priority' -> BLOCKED -> updated_at desc -> id asc.
+    personal_focus priority -> explicit high priority -> BLOCKED -> updated_at desc -> id asc.
     """
     index = load_memory_hub_task_index(tasks_file=tasks_file)
     if not index:
@@ -258,20 +266,59 @@ def load_memory_hub_tasks(
     active = [
         item
         for item in index.values()
-        if item["status"] not in INACTIVE_TASK_STATUSES and item.get("personal_focus") != "excluded"
+        if item["status"] not in INACTIVE_TASK_STATUSES
+        and not item.get("closed_on")
+        and item.get("personal_focus") != "excluded"
     ]
 
     def sort_key(item: dict):
-        is_prio = 0 if item.get("personal_focus") == "priority" else 1
+        pf = str(item.get("personal_focus") or "").strip().lower()
+        is_focus = 0 if pf in FOCUS_PRIORITY_VALUES else 1
+        prio = str(item.get("priority") or "").strip().lower()
+        is_high_prio = 0 if prio in HIGH_PRIORITY_VALUES else 1
         is_blocked = 0 if item.get("status") == "BLOCKED" else 1
-        # Invert updated_at string lexicographically via tuple wrapper isn't needed if we sort in two passes
-        return (is_prio, is_blocked)
+        return (is_focus, is_high_prio, is_blocked)
 
-    # Sort deterministically: updated_at desc, id asc, then priority & blocked asc (stable sort)
+    # Sort deterministically: id asc, updated_at desc, then priority/focus/blocked asc (stable sort)
     active.sort(key=lambda x: x["id"])
     active.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
     active.sort(key=sort_key)
     return active[: max(1, int(limit))]
+
+
+def build_memory_hub_fallback_queries(
+    tasks_file: Optional[pathlib.Path] = None,
+    max_queries: int = 2,
+) -> List[Tuple[str, str]]:
+    """
+    Builds up to `max_queries` sanitized Hindsight recall `(topic, query)` pairs
+    from top active Memory Hub tasks (prioritizing personal_focus / high priority / most recent).
+    Strictly read-only; returns [] when Memory Hub is absent or empty.
+    """
+    target = max(1, int(max_queries))
+    tasks = load_memory_hub_tasks(tasks_file=tasks_file, limit=max(6, target * 3))
+    if not tasks:
+        return []
+
+    queries: List[Tuple[str, str]] = []
+    seen = set()
+    for task in tasks:
+        title = sanitize_text(task.get("title") or "", max_len=48)
+        project = sanitize_text(task.get("project") or "", max_len=32)
+        if not title and not project:
+            continue
+        if project and title and project.lower() not in title.lower():
+            topic = sanitize_text(f"{project} {title}", max_len=56)
+        else:
+            topic = title or project
+        key = topic.lower()
+        if not topic or key in seen:
+            continue
+        seen.add(key)
+        queries.append((topic, f"{topic} 近期进展 下一步 阻塞"))
+        if len(queries) >= target:
+            break
+    return queries
 
 
 def resolve_hindsight_config(

@@ -311,11 +311,95 @@ class MemoryIntegrationTests(unittest.TestCase):
         self.assertEqual(call_count["n"], 2)
         self.assertTrue(hs_meta["hindsight_used"])
         self.assertEqual(hs_meta["hindsight_hits"], 2)
+        self.assertEqual(hs_meta["query_source"], "day_tasks")
         payload = nr.build_openai_review_payload(sample_summary, "hy4", hindsight_context=hs_ctx)
         user_json = json.loads(payload["messages"][1]["content"])
         self.assertIn("hindsight_context", user_json)
         self.assertEqual(len(user_json["hindsight_context"]), 2)
         self.assertEqual(payload["max_tokens"], 65536)
+
+    def test_hindsight_query_source_priority_and_memory_hub_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tasks_path = self._build_fake_memory_hub(root)
+            captured_queries = []
+
+            class RecordingOpener:
+                def open(self, req, timeout=None):
+                    body = json.loads(req.data.decode("utf-8"))
+                    captured_queries.append((req.full_url, timeout, body["query"]))
+
+                    class R:
+                        status = 200
+                        def __enter__(self): return self
+                        def __exit__(self, *a): return False
+                        def read(self):
+                            return json.dumps({
+                                "results": [{"text": f"关于 {body['query'][:16]} 的近期进展"}]
+                            }, ensure_ascii=False).encode("utf-8")
+                    return R()
+
+            env = {"HINDSIGHT_BASE_URL": "http://127.0.0.1:18888", "HINDSIGHT_API_TOKEN": "tok"}
+
+            # 1) top_apps takes precedence over Memory Hub fallback when dev app >= 10m
+            captured_queries.clear()
+            top_app_summary = {
+                "date": "2026-12-25",
+                "task_time_bill": [{"tag": "常规专注", "minutes": 20.0, "sessions": 1, "share_pct": 100.0}],
+                "top_app_minutes": [["Cursor", 18], ["Safari", 5]],
+            }
+            ctx_app, meta_app = nr.collect_hindsight_review_context(
+                top_app_summary,
+                cfg={},
+                env=env,
+                config_paths=[],
+                opener_factory=lambda: RecordingOpener(),
+                memory_hub_tasks_file=tasks_path,
+            )
+            self.assertEqual(meta_app["query_source"], "top_apps")
+            self.assertTrue(meta_app["hindsight_used"])
+            self.assertEqual(len(captured_queries), 1)
+            self.assertIn("Cursor", captured_queries[0][2])
+
+            # 2) memory_hub_fallback fires when day tasks are only "常规专注" and no dev app >= 10m (12-25 case!)
+            captured_queries.clear()
+            empty_day_summary = {
+                "date": "2026-12-25",
+                "task_time_bill": [{"tag": "常规专注", "minutes": 8.0, "sessions": 1, "share_pct": 100.0}],
+                "top_app_minutes": [["Cursor", 6], ["Safari", 2]],
+            }
+            ctx_fb, meta_fb = nr.collect_hindsight_review_context(
+                empty_day_summary,
+                cfg={},
+                env=env,
+                config_paths=[],
+                opener_factory=lambda: RecordingOpener(),
+                memory_hub_tasks_file=tasks_path,
+            )
+            self.assertEqual(meta_fb["query_source"], "memory_hub_fallback")
+            self.assertTrue(meta_fb["hindsight_used"])
+            self.assertEqual(meta_fb["hindsight_queries"], 2)
+            self.assertEqual(meta_fb["hindsight_hits"], 2)
+            self.assertIsNone(meta_fb["hindsight_error_kind"])
+            self.assertEqual(len(ctx_fb), 2)
+            # First query must be the personal_focus priority task ("task-fw")
+            self.assertIn("FreeWindow AI 架构升级", captured_queries[0][2])
+            self.assertEqual(captured_queries[0][1], 2.5)
+            self.assertIn("评测集验收管线", captured_queries[1][2])
+
+            # 3) none when Memory Hub file is missing and day has no queryable topics
+            ctx_none, meta_none = nr.collect_hindsight_review_context(
+                empty_day_summary,
+                cfg={},
+                env=env,
+                config_paths=[],
+                opener_factory=lambda: RecordingOpener(),
+                memory_hub_tasks_file=root / "missing-tasks.json",
+            )
+            self.assertEqual(ctx_none, [])
+            self.assertFalse(meta_none["hindsight_used"])
+            self.assertEqual(meta_none["query_source"], "none")
+            self.assertEqual(meta_none["hindsight_error_kind"], "no_query_topics")
 
 
 if __name__ == "__main__":

@@ -91,20 +91,41 @@ class EvolutionReviewTests(unittest.TestCase):
     def test_zero_usage_detection_and_verdict_thresholds(self):
         with tempfile.TemporaryDirectory() as td:
             logs_dir = pathlib.Path(td)
-            # Baseline day (5 days ago): flow_natural_break had activity, recent 2 days none -> should be 调优
+            # Provide 5 earlier active baseline days (Dec 19-23) + 2 active recent days (Dec 24-25) = 7 full active days
+            # so full-sample deprecation vs tune vs keep verdicts are exercised accurately.
+            for d_str in ("2026-12-19", "2026-12-21", "2026-12-22", "2026-12-23"):
+                _write_jsonl(logs_dir / f"{d_str}.jsonl", [
+                    {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                    {"event": "resumed_working", "payload": {"work_elapsed_s": "600"}},
+                    {"event": "window_snap", "payload": {"app": "Cursor"}},
+                    {"event": "window_snap", "payload": {"app": "Safari"}},
+                    {"event": "paused_away", "payload": {"work_elapsed_s": "600"}},
+                ])
+            # Baseline active day (Dec 20): flow_natural_break had activity, recent 2 active days none -> should be 调优
             _write_jsonl(logs_dir / "2026-12-20.jsonl", [
+                {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "900"}},
+                {"event": "window_snap", "payload": {"app": "Cursor"}},
                 {"event": "feature_exposed", "payload": {"feature": "flow_natural_break", "trigger": "45m"}},
                 {"event": "feature_acted", "payload": {"feature": "flow_natural_break", "action": "grace", "latency_s": "1.0"}},
             ])
-            # Recent day (2026-12-25):
-            # - hotkey_window_mgmt: 5 snaps -> 保留
+            # Recent active day 1 (Dec 24):
+            _write_jsonl(logs_dir / "2026-12-24.jsonl", [
+                {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "600"}},
+                {"event": "window_snap", "payload": {"app": "Cursor"}},
+                {"event": "focus_other_display", "payload": {"target_app": "Cursor"}},
+                {"event": "paused_away", "payload": {"work_elapsed_s": "600"}},
+            ])
+            # Recent active day 2 (2026-12-25):
+            # - hotkey_window_mgmt: snaps -> 保留
             # - quick_switcher: 6 opened, 0 picked, 6 cancelled -> 调优 (low efficiency)
             # - forced_break: 2 started, 1 escaped (50%) -> 调优 (low efficiency)
             # - posture_monitor: 1 calibrated, 1 alert -> 保留
             # - break_context_handoff: 4 exposed, 3 acted (75%), 1 ignored, 0 overridden -> 保留
             # - flow_drift_nudge: 4 exposed, 0 acted, 4 ignored -> 建议下线 (auto backoff + 0% adoption)
             # - workspace_nl_layout: 3 exposed, 1 acted, 2 overridden (66.7%) -> 建议下线
-            # - morning_rhythm_tip: 0 in 2d and 0 in 7d -> 建议下线 & in zero_usage_features
+            # - morning_rhythm_tip: 0 in 2 active days and 0 in 7 active days with precondition met -> 建议下线 & in zero_usage_features
             _write_jsonl(logs_dir / "2026-12-25.jsonl", [
                 {"event": "app_started", "payload": {"ax_trusted": "true"}},
                 {"event": "window_snap", "payload": {"app": "Cursor"}},
@@ -153,6 +174,8 @@ class EvolutionReviewTests(unittest.TestCase):
                 days=2,
                 baseline_days=7,
             )
+            self.assertEqual(summary["active_days_analyzed"], 2)
+            self.assertEqual(summary["baseline_active_days_analyzed"], 7)
             by_id = {v["id"]: v for v in summary["verdicts"]}
 
             self.assertEqual(by_id["hotkey_window_mgmt"]["verdict"], er.VERDICT_KEEP)
@@ -174,6 +197,120 @@ class EvolutionReviewTests(unittest.TestCase):
             low_ids = {x["id"] for x in summary["low_efficiency_features"]}
             self.assertIn("quick_switcher", low_ids)
             self.assertIn("flow_drift_nudge", low_ids)
+
+    def test_active_day_selection_skips_weekend_background_and_low_event_days(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td)
+            # Sunday 12-27: background script log only (must be skipped!)
+            _write_jsonl(logs_dir / "2026-12-27.jsonl", [
+                {"event": "openai_advice_result", "payload": {"caller": "evolution_review", "used_ai": "true"}},
+            ])
+            # Saturday 12-26: no log file (must be skipped!)
+            # Friday 12-25: 6 real user events -> active day #2
+            _write_jsonl(logs_dir / "2026-12-25.jsonl", [
+                {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                {"event": "window_snap", "payload": {"app": "Cursor"}},
+                {"event": "window_snap", "payload": {"app": "Safari"}},
+                {"event": "focus_other_display", "payload": {"target_app": "Cursor"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "600"}},
+                {"event": "paused_away", "payload": {"work_elapsed_s": "600"}},
+                {"event": "openai_advice_result", "payload": {"caller": "nightly_review"}},
+            ])
+            # Thursday 12-24: only 3 real user events (< 5) + 4 background events -> must be skipped!
+            _write_jsonl(logs_dir / "2026-12-24.jsonl", [
+                {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                {"event": "paused_away", "payload": {"work_elapsed_s": "60"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "60"}},
+                *[{"event": "openai_advice_result", "payload": {"caller": "nightly_review"}} for _ in range(4)],
+            ])
+            # Wednesday 12-23: 5 real user events -> active day #1
+            _write_jsonl(logs_dir / "2026-12-23.jsonl", [
+                {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                {"event": "window_snap", "payload": {"app": "Cursor"}},
+                {"event": "window_snap", "payload": {"app": "Cursor"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "1200"}},
+                {"event": "paused_away", "payload": {"work_elapsed_s": "1200"}},
+            ])
+
+            summary = er.build_evolution_summary(
+                logs_dir=logs_dir,
+                end_date=datetime.date(2026, 12, 27),
+                days=2,
+                baseline_days=7,
+            )
+            self.assertEqual(summary["active_days_analyzed"], 2)
+            self.assertEqual(summary["active_dates"], ["2026-12-23", "2026-12-25"])
+            self.assertEqual(summary["skipped_inactive_dates"], ["2026-12-24", "2026-12-26", "2026-12-27"])
+            rw = summary["recent_window"]
+            self.assertEqual(rw["skipped_reasons"]["2026-12-27"], "background_only")
+            self.assertEqual(rw["skipped_reasons"]["2026-12-26"], "no_log")
+            self.assertEqual(rw["skipped_reasons"]["2026-12-24"], "below_threshold")
+
+            md = er.render_markdown(summary, ai_text=None, ai_meta={"used_ai": False, "model": "hy4", "error_kind": "no_api_key", "latency_ms": 0})
+            self.assertIn("active_days_analyzed=2/2", md)
+            self.assertIn("`2026-12-23`、`2026-12-25`", md)
+            self.assertIn("跳过无活跃日：`2026-12-24`、`2026-12-26`、`2026-12-27`", md)
+
+    def test_sample_insufficiency_protection_for_few_active_days_and_unmet_preconditions(self):
+        # Case A: Only 1 active day when days=2 -> NO feature may be deprecated
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td)
+            _write_jsonl(logs_dir / "2026-12-25.jsonl", [
+                {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                {"event": "window_snap", "payload": {"app": "Cursor"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "300"}},
+                {"event": "paused_away", "payload": {"work_elapsed_s": "300"}},
+                {"event": "resumed_working", "payload": {"work_elapsed_s": "400"}},
+            ])
+            summary_short = er.build_evolution_summary(
+                logs_dir=logs_dir,
+                end_date=datetime.date(2026, 12, 27),
+                days=2,
+                baseline_days=7,
+            )
+            self.assertEqual(summary_short["active_days_analyzed"], 1)
+            self.assertEqual(summary_short["verdict_counts"][er.VERDICT_DEPRECATE], 0)
+            self.assertGreater(summary_short["verdict_counts"][er.VERDICT_INSUFFICIENT_SAMPLE], 0)
+            by_id_short = {v["id"]: v for v in summary_short["verdicts"]}
+            self.assertEqual(by_id_short["flow_natural_break"]["verdict"], er.VERDICT_INSUFFICIENT_SAMPLE)
+            self.assertEqual(by_id_short["break_context_handoff"]["verdict"], er.VERDICT_INSUFFICIENT_SAMPLE)
+
+        # Case B: Full 7 active days, but break_started == 0 and paused_meeting == 0
+        # -> break_context_handoff / flow_natural_break / post_meeting_capture get 样本不足 / 继续观察,
+        # while morning_rhythm_tip (precondition met, 0/0 across 7 active days) and
+        # flow_drift_nudge (4 exposed, 4 ignored) STILL get 建议下线!
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td)
+            for idx in range(7):
+                d_str = (datetime.date(2026, 12, 19) + datetime.timedelta(days=idx)).isoformat()
+                recs = [
+                    {"event": "app_started", "payload": {"ax_trusted": "true"}},
+                    {"event": "window_snap", "payload": {"app": "Cursor"}},
+                    {"event": "window_snap", "payload": {"app": "Safari"}},
+                    {"event": "resumed_working", "payload": {"work_elapsed_s": "900"}},
+                    {"event": "paused_away", "payload": {"work_elapsed_s": "900"}},
+                ]
+                if idx == 6:
+                    for _ in range(4):
+                        recs.append({"event": "feature_exposed", "payload": {"feature": "flow_drift_nudge", "trigger": "drift"}})
+                        recs.append({"event": "feature_ignored", "payload": {"feature": "flow_drift_nudge", "reason": "timeout"}})
+                _write_jsonl(logs_dir / f"{d_str}.jsonl", recs)
+
+            summary_precond = er.build_evolution_summary(
+                logs_dir=logs_dir,
+                end_date=datetime.date(2026, 12, 25),
+                days=2,
+                baseline_days=7,
+            )
+            self.assertEqual(summary_precond["active_days_analyzed"], 2)
+            self.assertEqual(summary_precond["baseline_active_days_analyzed"], 7)
+            by_id = {v["id"]: v for v in summary_precond["verdicts"]}
+            self.assertEqual(by_id["flow_natural_break"]["verdict"], er.VERDICT_INSUFFICIENT_SAMPLE)
+            self.assertEqual(by_id["break_context_handoff"]["verdict"], er.VERDICT_INSUFFICIENT_SAMPLE)
+            self.assertEqual(by_id["post_meeting_capture"]["verdict"], er.VERDICT_INSUFFICIENT_SAMPLE)
+            self.assertEqual(by_id["workspace_nl_layout"]["verdict"], er.VERDICT_INSUFFICIENT_SAMPLE)
+            self.assertEqual(by_id["morning_rhythm_tip"]["verdict"], er.VERDICT_DEPRECATE)
+            self.assertEqual(by_id["flow_drift_nudge"]["verdict"], er.VERDICT_DEPRECATE)
 
     def test_prompt_payload_hy4_no_think_max_tokens_and_proxy_bypass(self):
         with tempfile.TemporaryDirectory() as td:

@@ -203,15 +203,107 @@ def _distribute_seconds_across_hours(
     return dict(buckets)
 
 
+def _parse_optional_bool(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
+    return None
+
+
+def _is_entry_interim(entry: dict) -> bool:
+    return _parse_optional_bool(entry.get("is_interim")) is True
+
+
+def deduplicate_segment_entries(entries: List[dict]) -> List[dict]:
+    """
+    Deduplicates focus segment entries sharing the same non-empty `segment_id`.
+    - Final (`is_interim=False`) always supersedes interim (`is_interim=True`).
+    - Within the same finality, keeps the latest/longest record without summing interim durations.
+    - Entries without `segment_id` remain untouched for full backward compatibility with legacy logs.
+    """
+    ordered: List[dict] = []
+    idx_by_seg: Dict[str, int] = {}
+
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        sec = max(0, _safe_int(raw.get("seconds"), 0))
+        if sec <= 0:
+            continue
+        entry = dict(raw)
+        entry["seconds"] = sec
+        seg_id = str(entry.get("segment_id") or "").strip()
+        if not seg_id:
+            ordered.append(entry)
+            continue
+
+        entry["segment_id"] = seg_id
+        incoming_interim = _is_entry_interim(entry)
+        entry["is_interim"] = incoming_interim
+
+        if seg_id not in idx_by_seg:
+            idx_by_seg[seg_id] = len(ordered)
+            ordered.append(entry)
+            continue
+
+        pos = idx_by_seg[seg_id]
+        existing = ordered[pos]
+        existing_interim = _is_entry_interim(existing)
+
+        # If existing is already final and auto-tagged while incoming is a stale interim, keep existing
+        if (not existing_interim) and incoming_interim and existing.get("auto_tagged"):
+            continue
+
+        merged = dict(existing)
+        merged["seconds"] = max(existing["seconds"], sec)
+        merged["is_interim"] = existing_interim and incoming_interim
+
+        # Prefer incoming metadata when incoming is final, or existing was interim, or existing wasn't auto-tagged yet
+        prefer_incoming = (
+            (not incoming_interim)
+            or existing_interim
+            or (entry.get("auto_tagged") and not existing.get("auto_tagged"))
+            or (sec >= existing["seconds"])
+        )
+        if prefer_incoming:
+            inc_tag = str(entry.get("tag") or "").strip()
+            if inc_tag and (inc_tag != "常规专注" or not merged.get("tag") or merged.get("tag") == "常规专注"):
+                merged["tag"] = inc_tag
+            if entry.get("auto_tagged"):
+                merged["auto_tagged"] = True
+            for field in ("canonical_task_id", "canonical_task_title", "canonical_project", "tag_match_source"):
+                val = entry.get(field)
+                if val:
+                    merged[field] = val
+            if entry.get("ts") is not None:
+                merged["ts"] = entry["ts"]
+            if entry.get("hour") is not None:
+                merged["hour"] = entry["hour"]
+
+        ordered[pos] = merged
+
+    return ordered
+
+
 def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
     """
     Attributes focus seconds to task tags for a single day without double counting.
     Supports:
-    - `auto_task_tagged` before or right after (<=180s async) a cycle-closing event
+    - Mid-focus incremental `auto_task_tagged` (`segment_id`, `is_interim=true`) + final (`is_interim=false`) deduplicated per `segment_id`
+    - Legacy `auto_task_tagged` (without `segment_id`) before or right after (<=180s async) a cycle-closing event
     - Standalone `auto_task_tagged` with `duration_s`
     - Legacy cycle-closing / mid-cycle `task_tag` + `work_elapsed_s`
     """
     entries: List[dict] = []
+    entries_by_segment_id: Dict[str, dict] = {}
+    active_segment_id: Optional[str] = None
+
     pending_auto_tag: Optional[str] = None
     pending_auto_ts: Optional[datetime.datetime] = None
     pending_auto_duration_s: int = 0
@@ -235,6 +327,19 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
     manual_overrides = 0
     auto_tag_events = 0
 
+    def _reset_mid() -> None:
+        nonlocal max_mid_elapsed, max_mid_tag, max_mid_ts, max_mid_hour, max_mid_auto
+        nonlocal max_mid_canonical_id, max_mid_canonical_title, max_mid_canonical_project, max_mid_match_source
+        max_mid_elapsed = 0
+        max_mid_tag = "常规专注"
+        max_mid_ts = None
+        max_mid_hour = None
+        max_mid_auto = False
+        max_mid_canonical_id = None
+        max_mid_canonical_title = None
+        max_mid_canonical_project = None
+        max_mid_match_source = None
+
     for r in records:
         ev = r.get("event", "")
         payload = r.get("payload") or {}
@@ -254,6 +359,60 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
             ctitle = (payload.get("canonical_task_title") or "").strip() or None
             cproj = (payload.get("canonical_project") or "").strip() or None
             msrc = (payload.get("tag_match_source") or "").strip() or None
+            seg_id = (payload.get("segment_id") or "").strip() or None
+            is_interim = _parse_optional_bool(payload.get("is_interim")) is True
+
+            # Segment-ID-aware path: strictly 1 entry per segment_id (interim + final never summed)
+            if seg_id:
+                if seg_id in entries_by_segment_id:
+                    existing = entries_by_segment_id[seg_id]
+                    existing_is_final = (existing.get("is_interim") is False)
+                    if existing_is_final and existing.get("auto_tagged") and is_interim:
+                        # Ignore stale interim arriving after final auto-tag for the same segment
+                        continue
+                    existing["seconds"] = max(existing["seconds"], dur)
+                    if (not is_interim) or (not existing_is_final) or (not existing.get("auto_tagged")):
+                        existing["tag"] = tag
+                        existing["auto_tagged"] = True
+                        if cid:
+                            existing["canonical_task_id"] = cid
+                        if ctitle:
+                            existing["canonical_task_title"] = ctitle
+                        if cproj:
+                            existing["canonical_project"] = cproj
+                        if msrc:
+                            existing["tag_match_source"] = msrc
+                    if not is_interim:
+                        existing["is_interim"] = False
+                        if active_segment_id == seg_id:
+                            active_segment_id = None
+                    if dt is not None and (existing["ts"] is None or dt >= existing["ts"]):
+                        existing["ts"] = dt
+                        existing["hour"] = hour
+                else:
+                    merged_seconds = max(dur, max_mid_elapsed) if active_segment_id is None else dur
+                    if active_segment_id is None and max_mid_elapsed > 0:
+                        _reset_mid()
+                    entry = {
+                        "tag": tag,
+                        "seconds": merged_seconds,
+                        "ts": dt,
+                        "hour": hour,
+                        "auto_tagged": True,
+                        "segment_id": seg_id,
+                        "is_interim": is_interim,
+                        "canonical_task_id": cid,
+                        "canonical_task_title": ctitle,
+                        "canonical_project": cproj,
+                        "tag_match_source": msrc,
+                    }
+                    entries.append(entry)
+                    entries_by_segment_id[seg_id] = entry
+                    if is_interim:
+                        active_segment_id = seg_id
+                continue
+
+            # Legacy path without segment_id
             reattributed = False
             if entries and not entries[-1]["auto_tagged"]:
                 last = entries[-1]
@@ -309,12 +468,35 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
 
         elapsed = max(0, _safe_int(payload.get("work_elapsed_s"), 0))
         if ev in CYCLE_CLOSING_EVENTS:
-            if elapsed > 0:
-                explicit_auto = (payload.get("auto_tag") or "").strip()
-                entry_cid = (payload.get("canonical_task_id") or "").strip() or None
-                entry_ctitle = (payload.get("canonical_task_title") or "").strip() or None
-                entry_cproj = (payload.get("canonical_project") or "").strip() or None
-                entry_msrc = (payload.get("tag_match_source") or "").strip() or None
+            closing_seg_id = (payload.get("segment_id") or "").strip() or active_segment_id
+            explicit_auto = (payload.get("auto_tag") or "").strip()
+            entry_cid = (payload.get("canonical_task_id") or "").strip() or None
+            entry_ctitle = (payload.get("canonical_task_title") or "").strip() or None
+            entry_cproj = (payload.get("canonical_project") or "").strip() or None
+            entry_msrc = (payload.get("tag_match_source") or "").strip() or None
+
+            if closing_seg_id and closing_seg_id in entries_by_segment_id:
+                existing = entries_by_segment_id[closing_seg_id]
+                if elapsed > 0:
+                    existing["seconds"] = max(existing["seconds"], elapsed)
+                existing["is_interim"] = False
+                if dt is not None:
+                    existing["ts"] = dt
+                    existing["hour"] = hour
+                if explicit_auto:
+                    existing["tag"] = explicit_auto
+                    existing["auto_tagged"] = True
+                elif existing["tag"] == "常规专注" and raw_tag != "常规专注":
+                    existing["tag"] = raw_tag
+                if entry_cid:
+                    existing["canonical_task_id"] = entry_cid
+                if entry_ctitle:
+                    existing["canonical_task_title"] = entry_ctitle
+                if entry_cproj:
+                    existing["canonical_project"] = entry_cproj
+                if entry_msrc:
+                    existing["tag_match_source"] = entry_msrc
+            elif elapsed > 0:
                 if explicit_auto:
                     chosen_tag = explicit_auto
                     is_auto = True
@@ -329,7 +511,7 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                 else:
                     chosen_tag = raw_tag
                     is_auto = (chosen_tag != "常规专注" and auto_tag_events > 0)
-                entries.append({
+                new_entry = {
                     "tag": chosen_tag,
                     "seconds": elapsed,
                     "ts": dt,
@@ -339,18 +521,24 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
                     "canonical_task_title": entry_ctitle,
                     "canonical_project": entry_cproj,
                     "tag_match_source": entry_msrc,
-                })
-            max_mid_elapsed = 0
-            max_mid_tag = "常规专注"
-            max_mid_ts = None
-            max_mid_hour = None
-            max_mid_auto = False
-            max_mid_canonical_id = None
-            max_mid_canonical_title = None
-            max_mid_canonical_project = None
-            max_mid_match_source = None
+                }
+                if closing_seg_id:
+                    new_entry["segment_id"] = closing_seg_id
+                    new_entry["is_interim"] = False
+                    entries_by_segment_id[closing_seg_id] = new_entry
+                entries.append(new_entry)
+
+            active_segment_id = None
+            _reset_mid()
         else:
-            if elapsed > max_mid_elapsed:
+            if active_segment_id and active_segment_id in entries_by_segment_id:
+                existing = entries_by_segment_id[active_segment_id]
+                if elapsed > existing["seconds"]:
+                    existing["seconds"] = elapsed
+                    if dt is not None:
+                        existing["ts"] = dt
+                        existing["hour"] = hour
+            elif elapsed > max_mid_elapsed:
                 max_mid_elapsed = elapsed
                 if pending_auto_tag and not pending_auto_consumed:
                     max_mid_tag = pending_auto_tag
@@ -397,6 +585,8 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
             "tag_match_source": pending_match_source,
         })
 
+    entries = deduplicate_segment_entries(entries)
+
     stats = {
         "total_segments": len(entries),
         "auto_tagged_segments": sum(1 for e in entries if e["auto_tagged"]),
@@ -416,7 +606,9 @@ def aggregate_task_time_bill(
     """
     Aggregates focus seconds preferring canonical_task_id (resolved against Memory Hub task_index
     for authoritative title & project), falling back to the automatic tag when unmatched.
+    Deduplicates entries sharing the same `segment_id` as defense-in-depth against double billing.
     """
+    entries = deduplicate_segment_entries(entries)
     idx = task_index or {}
     alias_to_id: Dict[str, str] = {}
     for tid, meta in idx.items():

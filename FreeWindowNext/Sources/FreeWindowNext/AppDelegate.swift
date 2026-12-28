@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastBreakStartedFromFlowGraceAt: TimeInterval?
     private var lastLoggedBusyIntent: BusyIntent = .idle
     private var lastAutoTagInfo: (tag: String, taggedAt: TimeInterval)?
+    private let midFocusTagScheduler = MidFocusAutoTagScheduler()
     private var checkedMorningTipDayKey: String?
     private var lastLiveSignals = LiveSystemSignals(
         idleSeconds: 0,
@@ -122,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             event: "app_terminated",
             taskTag: config.currentTaskTag,
             payload: [
+                "segment_id": midFocusTagScheduler.currentSegmentID,
                 "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
                 "app_seconds": stats.compactAppSecondsJSON()
             ]
@@ -542,6 +544,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let events = engine.tick(nowWallTime: nowWall, signals: snap)
         processEngineEvents(events, live: live)
 
+        // Mid-focus silent incremental auto-tagging (first at 10m / 600s, refresh every 15m / 900s)
+        let activeForMidFocusTag = (engine.phase == .working && !live.isMeetingActive && !manualDND && !overlay.isPresented)
+        if let midTicket = midFocusTagScheduler.tryBeginMidFocusTagging(
+            workElapsed: engine.workElapsed,
+            isActiveWorkPhase: activeForMidFocusTag
+        ) {
+            runAutoTaskTaggingAsync(
+                appSeconds: stats.appSeconds,
+                sanitizedTitles: phaseSanitizedTitles,
+                titleWeights: phaseTitleWeights,
+                workspaceNames: rankedPhaseWorkspaces(),
+                durationSeconds: midTicket.elapsedSeconds,
+                ticket: midTicket
+            )
+        }
+
         // Daily first-work-start morning rhythm strategy tip (at most once per calendar day)
         if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
             checkedMorningTipDayKey = todayKey
@@ -611,6 +629,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let segmentTitles = phaseSanitizedTitles
                 let segmentTitleWeights = phaseTitleWeights
                 let segmentWorkspaces = rankedPhaseWorkspaces()
+                let finalTicket = midFocusTagScheduler.beginFinalSegmentTagging(
+                    durationSeconds: actualElapsed,
+                    trigger: "break_started"
+                )
                 camera.stopImmediately()
                 pet.dismissSceneNudge(reason: "dismissed", notify: false)
                 overlay.present(stats: stats, isLongBreak: isLong, remainingText: formatClock(dur), config: config)
@@ -635,13 +657,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         titleWeights: segmentTitleWeights,
                         workspaceNames: segmentWorkspaces,
                         durationSeconds: actualElapsed,
-                        trigger: "break_started"
+                        ticket: finalTicket
                     )
                 }
                 logger.log(
                     event: "break_started",
                     taskTag: config.currentTaskTag,
                     payload: [
+                        "segment_id": finalTicket.segmentID,
                         "is_long": "\(isLong)",
                         "duration_s": "\(dur)",
                         "focus_minutes": "\(stats.focusMinutes)",
@@ -673,6 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .pausedForMeeting:
                 stats.meetingPauses += 1
                 var payload: [String: String] = [
+                    "segment_id": midFocusTagScheduler.currentSegmentID,
                     "reason": live.meetingReason ?? "unknown",
                     "front_app": PhaseStats.sanitizeAppName(live.frontmostAppName),
                     "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
@@ -692,6 +716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     event: "paused_away",
                     taskTag: config.currentTaskTag,
                     payload: [
+                        "segment_id": midFocusTagScheduler.currentSegmentID,
                         "idle_s": "\(Int(round(live.idleSeconds)))",
                         "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
                         "app_seconds": stats.compactAppSecondsJSON()
@@ -716,6 +741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let segmentTitles = phaseSanitizedTitles
                 let segmentTitleWeights = phaseTitleWeights
                 let segmentWorkspaces = rankedPhaseWorkspaces()
+                let finalTicket = midFocusTagScheduler.beginFinalSegmentTagging(
+                    durationSeconds: prevElapsed,
+                    trigger: "natural_break_reset"
+                )
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
                 if prevElapsed >= 300 {
@@ -725,13 +754,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         titleWeights: segmentTitleWeights,
                         workspaceNames: segmentWorkspaces,
                         durationSeconds: prevElapsed,
-                        trigger: "natural_break_reset"
+                        ticket: finalTicket
                     )
                 }
                 logger.log(
                     event: "auto_reset_natural_break",
                     taskTag: config.currentTaskTag,
                     payload: [
+                        "segment_id": finalTicket.segmentID,
                         "paused_s": "\(secs)",
                         "work_elapsed_s": "\(prevElapsed)",
                         "app_seconds": appJson
@@ -775,6 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         phaseWorkspaceWeights.removeAll()
         recentTrailSamples.removeAll()
         lastTitleSampleAt = 0
+        _ = midFocusTagScheduler.resetForNewSegment()
     }
 
     private func rankedPhaseWorkspaces(limit: Int = 5) -> [String] {
@@ -951,7 +982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         titleWeights: [String: Int],
         workspaceNames: [String],
         durationSeconds: Int,
-        trigger: String
+        ticket: FocusSegmentTagTicket
     ) {
         let activeCandidates = memoryHubLoader.loadActiveTasks()
         let snapshot: TaskSegmentSnapshot
@@ -982,6 +1013,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             apiKey: apiKey
         ) { [weak self] result in
             guard let self else { return }
+            defer { self.midFocusTagScheduler.finishTagging(ticket: ticket) }
+
+            // Drop stale interim callbacks if the focus segment already rotated while the request was in flight.
+            if ticket.isInterim && !self.midFocusTagScheduler.isCurrentGeneration(ticket.generation) {
+                return
+            }
+
             if let matchedID = result.canonicalTaskID,
                let cand = MemoryHubTaskMatcher.findByID(matchedID, in: activeCandidates) {
                 self.lastMatchedTask = cand
@@ -989,20 +1027,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.logger.log(
                 event: "auto_task_tagged",
                 taskTag: result.tag,
-                payload: result.logPayload(for: snapshot)
+                payload: result.logPayload(
+                    for: snapshot,
+                    segmentID: ticket.segmentID,
+                    isInterim: ticket.isInterim,
+                    trigger: ticket.trigger
+                )
             )
             self.logger.logFeature(
                 .exposed(
                     feature: .autoTaskTagger,
-                    trigger: trigger,
-                    context: result.telemetryPayload(trigger: trigger)["context"] ?? "source=\(result.source);tag=\(result.tag)"
+                    trigger: ticket.trigger,
+                    context: result.telemetryPayload(trigger: ticket.trigger)["context"] ?? "source=\(result.source);tag=\(result.tag)"
                 ),
                 taskTag: result.tag
             )
 
             let currentTag = self.config.currentTaskTag
-            let shouldAutoAdopt = (currentTag == "常规专注") || (self.lastAutoTagInfo?.tag == currentTag)
-            if shouldAutoAdopt && !result.tag.isEmpty && result.tag != currentTag {
+            let lastAutoTag = self.lastAutoTagInfo?.tag
+            if MidFocusAutoTagScheduler.shouldAutoAdoptTag(
+                currentTag: currentTag,
+                lastAutoAdoptedTag: lastAutoTag,
+                newTag: result.tag
+            ) {
                 if let updated = try? AppConfigStore.update({ $0.currentTaskTag = result.tag }) {
                     self.config = updated
                 } else {
@@ -1012,7 +1059,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.pet.model.taskTag = result.tag
                 self.menuBar.currentTag = result.tag
                 self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
-            } else if result.tag == currentTag {
+            } else if MidFocusAutoTagScheduler.canRefreshAutoTag(
+                currentTag: currentTag,
+                lastAutoAdoptedTag: lastAutoTag
+            ) && result.tag == currentTag {
                 self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
             }
         }
@@ -1141,6 +1191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ),
                     taskTag: newTag
                 )
+            }
+            if newTag != MidFocusAutoTagScheduler.defaultTaskTag {
                 lastAutoTagInfo = nil
             }
             if let updated = try? AppConfigStore.update({ $0.currentTaskTag = newTag }) {
@@ -1149,6 +1201,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 config.currentTaskTag = newTag
             }
             stats.taskTag = newTag
+            pet.model.taskTag = newTag
+            menuBar.currentTag = newTag
             logger.log(event: "task_tag_changed", taskTag: newTag)
         }
     }
@@ -1168,6 +1222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isOnACPower: onAC,
             onSave: { [weak self] newCfg, newKey in
                 guard let self else { return }
+                let previousTag = self.config.currentTaskTag
                 let wasCameraEnabled = self.config.cameraPostureEnabled
                 let trimmedKey = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmedKey.isEmpty {
@@ -1190,6 +1245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     updated = fallback
                 }
                 self.config = updated
+                if updated.currentTaskTag != previousTag {
+                    if updated.currentTaskTag != MidFocusAutoTagScheduler.defaultTaskTag {
+                        self.lastAutoTagInfo = nil
+                    }
+                    self.stats.taskTag = updated.currentTaskTag
+                }
                 self.postureEval.baseline = updated.postureBaseline
                 self.engine.updateSettings(updated.toPomodoroSettings())
                 if updated.cameraPostureEnabled {

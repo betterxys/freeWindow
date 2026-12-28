@@ -93,6 +93,7 @@ private struct QuickSwitcherView: View {
     let panelHeight: CGFloat
     let onSelect: (QuickSwitcherItem) -> Void
     let onExecuteNaturalLanguage: (String) -> Void
+    let onSubmitCurrent: () -> Void
     let onDismiss: () -> Void
     @FocusState private var searchFocused: Bool
 
@@ -116,6 +117,9 @@ private struct QuickSwitcherView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .focused($searchFocused)
+                    .onSubmit {
+                        onSubmitCurrent()
+                    }
                 if !model.query.isEmpty {
                     Button {
                         model.query = ""
@@ -263,13 +267,20 @@ private struct QuickSwitcherView: View {
 }
 
 final class KeyableSwitcherPanel: NSPanel {
+    var onCancelRequested: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancelRequested?()
+    }
 }
 
 final class QuickSwitcherController {
     private var panel: NSPanel?
     private let model = QuickSwitcherModel()
+    private let sessionTracker = QuickSwitcherSessionTracker()
     private var keyMonitor: Any?
     private var resignKeyObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
@@ -284,7 +295,7 @@ final class QuickSwitcherController {
 
     func toggle(items: [QuickSwitcherItem], focusedKey: String? = nil) {
         if isVisible {
-            dismiss(cancelled: true)
+            dismiss(reason: .hotkeyToggle)
             return
         }
         let initialSelected: Int
@@ -296,6 +307,7 @@ final class QuickSwitcherController {
             initialSelected = items.count > 1 ? 1 : 0
         }
         model.reset(with: items, initialSelectedIndex: initialSelected)
+        sessionTracker.beginSession(windowCount: items.count)
         showPanel()
         onOpened?(items.count)
     }
@@ -307,14 +319,16 @@ final class QuickSwitcherController {
         autoDismissAfter: TimeInterval? = 1.1
     ) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible else { return }
+            guard let self else { return }
+            self.sessionTracker.finishNaturalLanguageLayout(succeeded: !isError)
+            guard self.isVisible else { return }
             self.model.isExecutingLayout = false
             self.model.statusMessage = message
             self.model.statusIsError = isError
             self.autoDismissWorkItem?.cancel()
             if !isError, let delay = autoDismissAfter {
                 let work = DispatchWorkItem { [weak self] in
-                    self?.dismiss(cancelled: false)
+                    self?.dismiss(reason: .naturalLanguageAutoDismiss)
                 }
                 self.autoDismissWorkItem = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -336,7 +350,8 @@ final class QuickSwitcherController {
             panelHeight: panelHeight,
             onSelect: { [weak self] item in self?.pick(item) },
             onExecuteNaturalLanguage: { [weak self] query in self?.triggerNaturalLanguageLayout(query) },
-            onDismiss: { [weak self] in self?.dismiss(cancelled: true) }
+            onSubmitCurrent: { [weak self] in self?.submitCurrentSelection() },
+            onDismiss: { [weak self] in self?.dismiss(reason: .userEscape) }
         )
         let hosting = NSHostingController(rootView: contentView)
         hosting.sizingOptions = []
@@ -347,6 +362,9 @@ final class QuickSwitcherController {
             backing: .buffered,
             defer: false
         )
+        p.onCancelRequested = { [weak self] in
+            self?.dismiss(reason: .userEscape)
+        }
         p.isOpaque = false
         p.backgroundColor = .clear
         p.level = .floating
@@ -371,7 +389,7 @@ final class QuickSwitcherController {
             queue: .main
         ) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            self.dismiss(cancelled: !self.model.isExecutingLayout)
+            self.dismiss(reason: .resignKey)
         }
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -379,7 +397,7 @@ final class QuickSwitcherController {
             queue: .main
         ) { [weak self] _ in
             guard let self, self.isVisible else { return }
-            self.dismiss(cancelled: !self.model.isExecutingLayout)
+            self.dismiss(reason: .resignActive)
         }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -389,7 +407,7 @@ final class QuickSwitcherController {
             }
             switch event.keyCode {
             case 53: // Esc
-                self.dismiss(cancelled: true)
+                self.dismiss(reason: .userEscape)
                 return nil
             case 125, 48: // Down / Tab
                 if !self.model.items.isEmpty {
@@ -402,32 +420,42 @@ final class QuickSwitcherController {
                 }
                 return nil
             case 36, 76: // Return / Enter
-                if self.model.isNaturalLanguageMode {
-                    if !self.model.isExecutingLayout {
-                        self.triggerNaturalLanguageLayout(self.model.naturalLanguageQuery)
-                    }
-                    return nil
-                }
-                if self.model.items.indices.contains(self.model.selectedIndex) {
-                    self.pick(self.model.items[self.model.selectedIndex])
-                } else if WorkspaceQuickSwitcherIntent.hasExplicitPrefix(self.model.query) {
-                    return nil
-                } else {
-                    self.dismiss(cancelled: true)
-                }
+                self.submitCurrentSelection()
                 return nil
             default:
                 return event
             }
         }
         p.orderFrontRegardless()
-        NSApp.activate(ignoringOtherApps: true)
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
         p.makeKeyAndOrderFront(nil)
+    }
+
+    private func submitCurrentSelection() {
+        if model.isNaturalLanguageMode {
+            if !model.isExecutingLayout {
+                triggerNaturalLanguageLayout(model.naturalLanguageQuery)
+            }
+            return
+        }
+        if model.items.indices.contains(model.selectedIndex) {
+            pick(model.items[model.selectedIndex])
+        } else if WorkspaceQuickSwitcherIntent.hasExplicitPrefix(model.query) {
+            return
+        } else {
+            dismiss(reason: .userEscape)
+        }
     }
 
     private func triggerNaturalLanguageLayout(_ query: String) {
         let cleaned = WorkspaceQuickSwitcherIntent.normalizedNaturalLanguageQuery(query)
         guard !cleaned.isEmpty else { return }
+        guard sessionTracker.beginNaturalLanguageLayout() else { return }
         autoDismissWorkItem?.cancel()
         model.isExecutingLayout = true
         model.statusIsError = false
@@ -440,14 +468,18 @@ final class QuickSwitcherController {
     }
 
     private func pick(_ item: QuickSwitcherItem) {
-        dismiss(cancelled: false)
+        guard sessionTracker.markPicked() else { return }
+        dismiss(reason: .picked)
         item.handle.focusAndRaise()
         onPicked?(item)
     }
 
     func dismiss(cancelled: Bool = false) {
-        let wasVisible = isVisible
-        let count = model.allItems.count
+        dismiss(reason: cancelled ? .userEscape : .programmatic)
+    }
+
+    func dismiss(reason: QuickSwitcherDismissReason) {
+        let decision = sessionTracker.dismiss(reason: reason)
         autoDismissWorkItem?.cancel()
         autoDismissWorkItem = nil
         if let obs = resignKeyObserver {
@@ -464,8 +496,8 @@ final class QuickSwitcherController {
         }
         panel?.orderOut(nil)
         panel = nil
-        if cancelled && wasVisible {
-            onCancelled?(count)
+        if decision.shouldEmitCancelled {
+            onCancelled?(decision.windowCount)
         }
     }
 }

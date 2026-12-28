@@ -300,7 +300,12 @@ public struct AutoTaskTagResult: Equatable {
     }
 
     /// Standard payload for `auto_task_tagged` JSONL event.
-    public func logPayload(for snapshot: TaskSegmentSnapshot) -> [String: String] {
+    public func logPayload(
+        for snapshot: TaskSegmentSnapshot,
+        segmentID: String? = nil,
+        isInterim: Bool? = nil,
+        trigger: String? = nil
+    ) -> [String: String] {
         var dict: [String: String] = [
             "tag": tag,
             "source": source,
@@ -311,6 +316,15 @@ public struct AutoTaskTagResult: Equatable {
             "model": model,
             "app_seconds": snapshot.compactAppSecondsJSON(),
         ]
+        if let segmentID, !segmentID.isEmpty {
+            dict["segment_id"] = segmentID
+        }
+        if let isInterim {
+            dict["is_interim"] = isInterim ? "true" : "false"
+        }
+        if let trigger, !trigger.isEmpty {
+            dict["trigger"] = trigger
+        }
         if let canonicalTaskID, !canonicalTaskID.isEmpty {
             dict["canonical_task_id"] = canonicalTaskID
         }
@@ -1186,3 +1200,190 @@ public final class RhythmMemoryStore {
         }
     }
 }
+
+/// Ticket binding one automatic task-tagging invocation to a specific focus segment & generation.
+public struct FocusSegmentTagTicket: Equatable {
+    public let segmentID: String
+    public let generation: UInt64
+    public let isInterim: Bool
+    public let trigger: String
+    public let elapsedSeconds: Int
+
+    public init(
+        segmentID: String,
+        generation: UInt64,
+        isInterim: Bool,
+        trigger: String,
+        elapsedSeconds: Int
+    ) {
+        self.segmentID = segmentID
+        self.generation = generation
+        self.isInterim = isInterim
+        self.trigger = trigger
+        self.elapsedSeconds = max(0, elapsedSeconds)
+    }
+}
+
+/// Thread-safe scheduler for mid-focus silent incremental auto-tagging + per-segment deduplication IDs.
+/// - First incremental tag triggers once effective focus reaches `initialThresholdSeconds` (default 600s / 10m).
+/// - Subsequent silent refreshes trigger every `refreshIntervalSeconds` (default 900s / 15m).
+/// - Re-entrancy lock guarantees at most one in-flight mid-focus tagging request at any time.
+/// - Segment rotation increments `generation` and mints a new `segmentID` so stale async callbacks
+///   from a previous focus segment can never overwrite the new segment's UI or bill.
+public final class MidFocusAutoTagScheduler {
+    public static let defaultInitialThresholdSeconds: TimeInterval = 600.0
+    public static let defaultRefreshIntervalSeconds: TimeInterval = 900.0
+    public static let defaultTaskTag = "常规专注"
+
+    public let initialThresholdSeconds: TimeInterval
+    public let refreshIntervalSeconds: TimeInterval
+
+    private let lock = NSLock()
+    private var segmentIDValue: String
+    private var generationValue: UInt64 = 1
+    private var lastInterimTriggeredElapsed: TimeInterval? = nil
+    private var isInterimInFlightValue: Bool = false
+
+    public init(
+        initialThresholdSeconds: TimeInterval = MidFocusAutoTagScheduler.defaultInitialThresholdSeconds,
+        refreshIntervalSeconds: TimeInterval = MidFocusAutoTagScheduler.defaultRefreshIntervalSeconds,
+        initialSegmentID: String? = nil
+    ) {
+        self.initialThresholdSeconds = max(1.0, initialThresholdSeconds)
+        self.refreshIntervalSeconds = max(1.0, refreshIntervalSeconds)
+        if let initialSegmentID, !initialSegmentID.isEmpty {
+            self.segmentIDValue = initialSegmentID
+        } else {
+            self.segmentIDValue = Self.makeSegmentID()
+        }
+    }
+
+    public var currentSegmentID: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return segmentIDValue
+    }
+
+    public var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generationValue
+    }
+
+    public var isInterimInFlight: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isInterimInFlightValue
+    }
+
+    /// Attempts to claim a mid-focus incremental tagging ticket. Returns `nil` when below threshold,
+    /// not in active work, within refresh cooldown, or when another interim request is already in flight.
+    public func tryBeginMidFocusTagging(
+        workElapsed: TimeInterval,
+        isActiveWorkPhase: Bool
+    ) -> FocusSegmentTagTicket? {
+        guard isActiveWorkPhase, workElapsed >= initialThresholdSeconds else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        if isInterimInFlightValue {
+            return nil
+        }
+        if let lastElapsed = lastInterimTriggeredElapsed {
+            guard (workElapsed - lastElapsed) >= refreshIntervalSeconds else {
+                return nil
+            }
+        }
+        isInterimInFlightValue = true
+        lastInterimTriggeredElapsed = workElapsed
+        return FocusSegmentTagTicket(
+            segmentID: segmentIDValue,
+            generation: generationValue,
+            isInterim: true,
+            trigger: "mid_focus_periodic",
+            elapsedSeconds: Int(round(workElapsed))
+        )
+    }
+
+    /// Issues a final (`isInterim = false`) ticket for the current focus segment before rotation.
+    public func beginFinalSegmentTagging(
+        durationSeconds: Int,
+        trigger: String
+    ) -> FocusSegmentTagTicket {
+        lock.lock()
+        defer { lock.unlock() }
+        return FocusSegmentTagTicket(
+            segmentID: segmentIDValue,
+            generation: generationValue,
+            isInterim: false,
+            trigger: trigger,
+            elapsedSeconds: max(0, durationSeconds)
+        )
+    }
+
+    /// Releases the in-flight interim lock once the async request completes (if still on same generation).
+    public func finishTagging(ticket: FocusSegmentTagTicket) {
+        lock.lock()
+        defer { lock.unlock() }
+        if ticket.isInterim && ticket.generation == generationValue {
+            isInterimInFlightValue = false
+        }
+    }
+
+    public func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == generationValue
+    }
+
+    /// Starts a fresh focus segment with a new `segmentID`, incremented `generation`, and reset interim state.
+    @discardableResult
+    public func resetForNewSegment(explicitSegmentID: String? = nil) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        generationValue &+= 1
+        if let explicitSegmentID, !explicitSegmentID.isEmpty {
+            segmentIDValue = explicitSegmentID
+        } else {
+            segmentIDValue = Self.makeSegmentID()
+        }
+        lastInterimTriggeredElapsed = nil
+        isInterimInFlightValue = false
+        return segmentIDValue
+    }
+
+    /// Manual-tag protection: auto-tagging may only overwrite UI/config when the current tag is
+    /// the default `"常规专注"` or matches the last auto-adopted tag. User-set manual tags are never overwritten.
+    public static func canRefreshAutoTag(currentTag: String, lastAutoAdoptedTag: String?) -> Bool {
+        let cur = currentTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cur.isEmpty || cur == defaultTaskTag {
+            return true
+        }
+        if let lastAuto = lastAutoAdoptedTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lastAuto.isEmpty,
+           lastAuto == cur {
+            return true
+        }
+        return false
+    }
+
+    public static func shouldAutoAdoptTag(
+        currentTag: String,
+        lastAutoAdoptedTag: String?,
+        newTag: String
+    ) -> Bool {
+        guard canRefreshAutoTag(currentTag: currentTag, lastAutoAdoptedTag: lastAutoAdoptedTag) else {
+            return false
+        }
+        let cleanNew = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCur = currentTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !cleanNew.isEmpty && cleanNew != cleanCur
+    }
+
+    private static func makeSegmentID() -> String {
+        "seg-\(UUID().uuidString.prefix(12).lowercased())"
+    }
+}
+

@@ -62,6 +62,130 @@ class RhythmMemoryTests(unittest.TestCase):
         self.assertEqual(bill[1]["minutes"], 30.0)
         self.assertEqual(bill[1]["share_pct"], 40.0)
 
+    def test_mid_focus_interim_and_final_segment_deduplication(self):
+        records = [
+            # Segment 1: 10m interim (600s) -> 25m interim (1500s) -> 45m break_started (2700s) -> final async (2700s) + stale late interim (2400s)
+            {
+                "ts": "2026-12-28T10:10:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "摄像头功耗初探",
+                "payload": {
+                    "tag": "摄像头功耗初探",
+                    "duration_s": "600",
+                    "segment_id": "seg-alpha",
+                    "is_interim": "true",
+                    "trigger": "mid_focus_periodic",
+                    "source": "ai",
+                },
+            },
+            {
+                "ts": "2026-12-28T10:25:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "摄像头功耗优化",
+                "payload": {
+                    "tag": "摄像头功耗优化",
+                    "duration_s": "1500",
+                    "segment_id": "seg-alpha",
+                    "is_interim": "true",
+                    "trigger": "mid_focus_periodic",
+                    "source": "ai",
+                },
+            },
+            {
+                "ts": "2026-12-28T10:45:00+08:00",
+                "event": "break_started",
+                "task_tag": "摄像头功耗优化",
+                "payload": {"work_elapsed_s": "2700", "segment_id": "seg-alpha"},
+            },
+            {
+                "ts": "2026-12-28T10:45:02+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "FreeWindow能耗调优",
+                "payload": {
+                    "tag": "FreeWindow能耗调优",
+                    "duration_s": "2700",
+                    "segment_id": "seg-alpha",
+                    "is_interim": "false",
+                    "trigger": "break_started",
+                    "source": "ai",
+                    "canonical_task_id": "task-fw",
+                    "canonical_task_title": "FreeWindow AI 架构升级",
+                    "canonical_project": "FreeWindowNext",
+                },
+            },
+            # Out-of-order stale interim arriving after final MUST be ignored
+            {
+                "ts": "2026-12-28T10:45:03+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "迟到增量标签",
+                "payload": {
+                    "tag": "迟到增量标签",
+                    "duration_s": "2400",
+                    "segment_id": "seg-alpha",
+                    "is_interim": "true",
+                    "trigger": "mid_focus_periodic",
+                },
+            },
+            # Segment 2: Ongoing mid-focus segment (600s interim -> 1500s interim -> 1800s paused_meeting, no closing event yet)
+            {
+                "ts": "2026-12-28T14:10:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "文档评审",
+                "payload": {
+                    "tag": "文档评审",
+                    "duration_s": "600",
+                    "segment_id": "seg-beta",
+                    "is_interim": "true",
+                    "trigger": "mid_focus_periodic",
+                },
+            },
+            {
+                "ts": "2026-12-28T14:25:00+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "方案文档评审",
+                "payload": {
+                    "tag": "方案文档评审",
+                    "duration_s": "1500",
+                    "segment_id": "seg-beta",
+                    "is_interim": "true",
+                    "trigger": "mid_focus_periodic",
+                },
+            },
+            {
+                "ts": "2026-12-28T14:30:00+08:00",
+                "event": "paused_meeting",
+                "task_tag": "方案文档评审",
+                "payload": {"work_elapsed_s": "1800", "reason": "mic_sustained"},
+            },
+        ]
+        entries, stats = rm.compute_day_task_segments(records)
+        bill = rm.aggregate_task_time_bill(entries)
+
+        # Strictly 2 segments: 2700s (45m) + 1800s (30m), NEVER 600+1500+2700=4800s!
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(stats["total_segments"], 2)
+        self.assertEqual(stats["auto_tagged_segments"], 2)
+        self.assertEqual(bill[0]["canonical_task_id"], "task-fw")
+        self.assertEqual(bill[0]["tag"], "FreeWindow AI 架构升级")
+        self.assertEqual(bill[0]["minutes"], 45.0)
+        self.assertEqual(bill[0]["sessions"], 1)
+        self.assertEqual(bill[0]["share_pct"], 60.0)
+        self.assertEqual(bill[1]["tag"], "方案文档评审")
+        self.assertEqual(bill[1]["minutes"], 30.0)
+        self.assertEqual(bill[1]["sessions"], 1)
+        self.assertEqual(bill[1]["share_pct"], 40.0)
+
+        # Defense-in-depth: direct duplicate segment_id entries passed into aggregate_task_time_bill also deduplicate
+        direct_bill = rm.aggregate_task_time_bill([
+            {"tag": "初版", "seconds": 600, "segment_id": "seg-dup", "is_interim": True, "auto_tagged": True},
+            {"tag": "中版", "seconds": 1500, "segment_id": "seg-dup", "is_interim": True, "auto_tagged": True},
+            {"tag": "最终版", "seconds": 2700, "segment_id": "seg-dup", "is_interim": False, "auto_tagged": True},
+        ])
+        self.assertEqual(len(direct_bill), 1)
+        self.assertEqual(direct_bill[0]["tag"], "最终版")
+        self.assertEqual(direct_bill[0]["minutes"], 45.0)
+        self.assertEqual(direct_bill[0]["sessions"], 1)
+
     def test_aggregate_rhythm_window_four_dimensions_and_utc_z_timestamps(self):
         with tempfile.TemporaryDirectory() as td:
             logs_dir = pathlib.Path(td)

@@ -379,15 +379,23 @@ def collect_hindsight_review_context(
     env: dict = None,
     config_paths: list = None,
     opener_factory=None,
+    memory_hub_tasks_file: pathlib.Path = None,
 ) -> tuple:
     """
     Issues at most 1-2 read-only Hindsight REST recalls for today's top tasks/projects.
+    Priority order:
+      1) Non-default day task tags from task_time_bill (`query_source="day_tasks"`)
+      2) Dominant dev apps >= 10m from top_app_minutes (`query_source="top_apps"`)
+      3) Active high-priority / personal_focus Memory Hub tasks (`query_source="memory_hub_fallback"`)
     Hard timeout defaults to 2.5s; any network/timeout/auth failure silently degrades.
     Returns (hindsight_context_list, sanitized_meta).
     """
+    limit = max(1, int(max_queries))
     bill = summary.get("task_time_bill") or []
     queries = []
+    query_source = "none"
     seen_topics = set()
+
     for row in bill:
         tag = str(row.get("tag") or "").strip()
         proj = str(row.get("canonical_project") or "").strip()
@@ -398,14 +406,26 @@ def collect_hindsight_review_context(
             continue
         seen_topics.add(topic.lower())
         queries.append((topic, f"{topic} 近期进展 下一步 阻塞"))
-        if len(queries) >= max(1, int(max_queries)):
+        if len(queries) >= limit:
             break
+    if queries:
+        query_source = "day_tasks"
 
     if not queries:
         for app_name, mins in (summary.get("top_app_minutes") or [])[:2]:
             if mins >= 10 and app_name and app_name.lower() in ("cursor", "xcode", "code", "visual studio code", "terminal", "iterm2", "ghostty"):
                 queries.append((app_name, f"{app_name} 项目 近期进展 下一步"))
+                query_source = "top_apps"
                 break
+
+    if not queries:
+        fallback_queries = memory_integrations.build_memory_hub_fallback_queries(
+            tasks_file=memory_hub_tasks_file,
+            max_queries=limit,
+        )
+        if fallback_queries:
+            queries = fallback_queries
+            query_source = "memory_hub_fallback"
 
     if not queries:
         return [], {
@@ -415,6 +435,7 @@ def collect_hindsight_review_context(
             "hindsight_queries": 0,
             "hindsight_http_status": None,
             "hindsight_error_kind": "no_query_topics",
+            "query_source": "none",
         }
 
     context_entries = []
@@ -460,6 +481,7 @@ def collect_hindsight_review_context(
         "hindsight_queries": len(queries),
         "hindsight_http_status": last_http_status,
         "hindsight_error_kind": None if total_hits > 0 else last_error_kind,
+        "query_source": query_source,
     }
 
 
@@ -797,6 +819,7 @@ def main(argv=None) -> int:
                 "hindsight_used": str(bool(hindsight_meta.get("hindsight_used"))).lower(),
                 "hindsight_latency_ms": str(hindsight_meta.get("hindsight_latency_ms", 0)),
                 "hindsight_hits": str(hindsight_meta.get("hindsight_hits", 0)),
+                "hindsight_query_source": str(hindsight_meta.get("query_source") or "none"),
             }
             if hindsight_meta.get("hindsight_error_kind"):
                 telemetry_payload["hindsight_error_kind"] = str(hindsight_meta["hindsight_error_kind"])
