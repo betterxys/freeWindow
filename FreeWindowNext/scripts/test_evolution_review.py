@@ -305,6 +305,33 @@ class EvolutionReviewTests(unittest.TestCase):
             self.assertEqual(parsed["status"], "ok")
             self.assertFalse(parsed["dry_run"])
 
+    def test_e2e_helper_noise_filtered_from_window_and_summaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td) / "logs"
+            logs_dir.mkdir(parents=True)
+            records = [
+                {"ts": "2026-12-25T10:00:00+08:00", "event": "window_snap", "task_tag": "常规专注", "payload": {"app": "e2e_helper", "preset": "left_half"}},
+                {"ts": "2026-12-25T10:00:01+08:00", "event": "focus_other_display", "task_tag": "常规专注", "payload": {"target_app": "e2e_helper"}},
+                {"ts": "2026-12-25T10:00:02+08:00", "event": "feature_exposed", "task_tag": "常规专注", "payload": {"feature": "busy_intent_classifier", "context": "active:e2e_helper"}},
+                {"ts": "2026-12-25T10:10:00+08:00", "event": "window_snap", "task_tag": "编码", "payload": {"app": "Cursor", "preset": "right_half"}},
+                {"ts": "2026-12-25T10:15:00+08:00", "event": "feature_exposed", "task_tag": "编码", "payload": {"feature": "break_context_handoff", "trigger": "resumed_working"}},
+            ]
+            (logs_dir / "2026-12-25.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+            loaded, days_with_logs, per_day = er.load_window_records(logs_dir, ["2026-12-25"])
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(days_with_logs, ["2026-12-25"])
+            self.assertEqual(per_day["2026-12-25"], 2)
+
+            # Direct calls with raw unfiltered records must also strip e2e_helper noise
+            base_summary = er.summarize_base_features(records, window_days=1, active_days=1)
+            self.assertEqual(base_summary["hotkey_window_mgmt"]["total_actions"], 1)
+            ai_summary = er.summarize_ai_features(records)
+            self.assertEqual(ai_summary["busy_intent_classifier"]["exposed"], 0)
+            self.assertEqual(ai_summary["break_context_handoff"]["exposed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

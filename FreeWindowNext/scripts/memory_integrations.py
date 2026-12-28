@@ -50,6 +50,106 @@ _SECRET_PATTERNS = [
     (re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"), "[IP]"),
 ]
 
+E2E_NOISE_APP_NAMES = {
+    "e2e_helper",
+    "fw_e2e_helper",
+    "fw-e2e-helper",
+}
+
+E2E_NOISE_APP_FIELDS = (
+    "app",
+    "target_app",
+    "front_app",
+    "source_app",
+    "from_app",
+    "to_app",
+)
+
+
+def is_e2e_noise_app_name(name: Any) -> bool:
+    if not name or not isinstance(name, str):
+        return False
+    lower = name.strip().lower()
+    if not lower:
+        return False
+    if lower in E2E_NOISE_APP_NAMES:
+        return True
+    return lower.startswith(("e2e_helper", "fw-e2e-helper", "fw_e2e_helper"))
+
+
+def is_e2e_noise_record(record: Any) -> bool:
+    """Returns True when a JSONL event originates from E2E smoke test helpers (e.g. `e2e_helper`)."""
+    if not isinstance(record, dict):
+        return False
+    tag = str(record.get("task_tag") or "").strip().lower()
+    if tag in ("e2e_smoke", "e2e_helper") or is_e2e_noise_app_name(tag):
+        return True
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    for field in E2E_NOISE_APP_FIELDS:
+        if is_e2e_noise_app_name(payload.get(field)):
+            return True
+    source = str(payload.get("source") or "").strip().lower()
+    if source in ("e2e_smoke", "e2e_helper"):
+        return True
+    context = str(payload.get("context") or "").strip().lower()
+    if "e2e_helper" in context or "fw-e2e-helper" in context:
+        return True
+    return False
+
+
+def filter_e2e_noise_records(records: List[dict]) -> Tuple[List[dict], int]:
+    """Filters out synthetic E2E smoke test records; returns (clean_records, filtered_count)."""
+    clean: List[dict] = []
+    filtered = 0
+    for rec in records:
+        if is_e2e_noise_record(rec):
+            filtered += 1
+        else:
+            clean.append(rec)
+    return clean, filtered
+
+
+def strip_e2e_noise_from_app_map(app_map: Dict[str, int]) -> Dict[str, int]:
+    if not isinstance(app_map, dict):
+        return {}
+    return {
+        str(k): int(v)
+        for k, v in app_map.items()
+        if not is_e2e_noise_app_name(k) and isinstance(v, (int, float)) and int(v) > 0
+    }
+
+
+def parse_app_switch_pairs(raw: Any) -> Dict[str, int]:
+    """Parses aggregated `app_switch_pairs` JSON/dict (`\"AppA -> AppB\": count`), stripping E2E noise."""
+    if not raw:
+        return {}
+    parsed: Any = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    clean: Dict[str, int] = {}
+    for pair_key, val in parsed.items():
+        try:
+            cnt = int(float(val))
+        except Exception:
+            continue
+        if cnt <= 0:
+            continue
+        pair_str = str(pair_key).strip()
+        if not pair_str:
+            continue
+        parts = [p.strip() for p in pair_str.split("->")]
+        if any(is_e2e_noise_app_name(p) for p in parts):
+            continue
+        clean[pair_str] = clean.get(pair_str, 0) + cnt
+    return clean
+
 
 def sanitize_text(text: Any, max_len: int = 120) -> str:
     if not text or not isinstance(text, str):

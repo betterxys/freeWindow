@@ -121,6 +121,7 @@ public struct HindsightRecallOutcome: Equatable {
     public let latencyMs: Int
     public let httpStatus: Int?
     public let errorKind: String?
+    public let urlErrorCode: String?
 
     public init(
         used: Bool,
@@ -128,7 +129,8 @@ public struct HindsightRecallOutcome: Equatable {
         hits: Int = 0,
         latencyMs: Int = 0,
         httpStatus: Int? = nil,
-        errorKind: String? = nil
+        errorKind: String? = nil,
+        urlErrorCode: String? = nil
     ) {
         self.used = used
         self.snippets = snippets
@@ -136,6 +138,7 @@ public struct HindsightRecallOutcome: Equatable {
         self.latencyMs = latencyMs
         self.httpStatus = httpStatus
         self.errorKind = errorKind
+        self.urlErrorCode = urlErrorCode
     }
 
     /// Strictly sanitized metadata safe for JSONL logs (never includes recall text or tokens).
@@ -151,34 +154,10 @@ public struct HindsightRecallOutcome: Equatable {
         if let errorKind, !errorKind.isEmpty {
             dict["hindsight_error_kind"] = errorKind
         }
+        if let urlErrorCode, !urlErrorCode.isEmpty {
+            dict["hindsight_url_error_code"] = urlErrorCode
+        }
         return dict
-    }
-}
-
-/// Direct-connect URLSession helper that explicitly bypasses macOS system proxies for localhost and `*.woa.com`.
-public enum DirectHTTPPolicy {
-    public static func shouldBypassProxy(for url: URL?) -> Bool {
-        guard let host = url?.host?.lowercased(), !host.isEmpty else { return false }
-        if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" {
-            return true
-        }
-        if host == "woa.com" || host.hasSuffix(".woa.com") {
-            return true
-        }
-        return false
-    }
-
-    public static func makeSessionConfiguration(
-        timeout: TimeInterval,
-        bypassProxy: Bool
-    ) -> URLSessionConfiguration {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = timeout
-        if bypassProxy {
-            cfg.connectionProxyDictionary = [:]
-        }
-        return cfg
     }
 }
 
@@ -217,12 +196,12 @@ public final class HindsightRecallClient {
         timeout: TimeInterval,
         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void
     ) {
-        let cfg = DirectHTTPPolicy.makeSessionConfiguration(timeout: timeout, bypassProxy: true)
-        let session = URLSession(configuration: cfg)
-        session.dataTask(with: request) { data, response, error in
-            defer { session.finishTasksAndInvalidate() }
-            completion(data, response as? HTTPURLResponse, error)
-        }.resume()
+        DirectHTTPTransport.perform(
+            request: request,
+            timeout: timeout,
+            bypassProxy: true,
+            completion: completion
+        )
     }
 
     public static func buildRecallRequestBody(
@@ -328,9 +307,16 @@ public final class HindsightRecallClient {
 
         transport(req, effectiveTimeout) { data, http, error in
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
-            if let err = error as NSError? {
-                let kind = (err.code == NSURLErrorTimedOut) ? "timeout" : "network_error"
-                completion(HindsightRecallOutcome(used: false, latencyMs: ms, errorKind: kind))
+            if let error {
+                let classified = DirectHTTPErrorClassifier.classify(error)
+                completion(
+                    HindsightRecallOutcome(
+                        used: false,
+                        latencyMs: ms,
+                        errorKind: classified.errorKind,
+                        urlErrorCode: classified.telemetryCode
+                    )
+                )
                 return
             }
             guard let http else {

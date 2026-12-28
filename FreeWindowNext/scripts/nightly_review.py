@@ -203,12 +203,14 @@ def _parse_app_seconds(raw) -> dict:
     if not raw:
         return {}
     if isinstance(raw, dict):
-        return {str(k): _safe_int(v) for k, v in raw.items() if _safe_int(v) > 0}
+        parsed = {str(k): _safe_int(v) for k, v in raw.items() if _safe_int(v) > 0}
+        return memory_integrations.strip_e2e_noise_from_app_map(parsed)
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
-                return {str(k): _safe_int(v) for k, v in parsed.items() if _safe_int(v) > 0}
+                cleaned = {str(k): _safe_int(v) for k, v in parsed.items() if _safe_int(v) > 0}
+                return memory_integrations.strip_e2e_noise_from_app_map(cleaned)
         except Exception:
             return {}
     return {}
@@ -219,18 +221,23 @@ def summarize_records(
     records: list,
     memory_hub_tasks_file: pathlib.Path = None,
 ) -> dict:
+    clean_records, filtered_e2e_count = memory_integrations.filter_e2e_noise_records(records)
     event_counts = collections.Counter()
     task_tags = collections.Counter()
     apps_targeted = collections.Counter()
     meeting_reasons = collections.Counter()
     app_seconds_closing = collections.Counter()
     latest_mid_cycle_app_seconds = {}
+    app_switch_pairs_closing = collections.Counter()
+    latest_mid_cycle_switch_pairs = {}
+    closing_app_switches = 0
+    max_mid_cycle_app_switches = 0
     closing_focus_seconds = 0
     max_mid_cycle_focus_seconds = 0
     completed_full_focus_cycles = 0
     ax_trusted = None
 
-    for r in records:
+    for r in clean_records:
         ev = r.get("event", "unknown")
         event_counts[ev] += 1
         tag = r.get("task_tag")
@@ -239,7 +246,7 @@ def summarize_records(
         payload = r.get("payload") or {}
 
         app = payload.get("app") or payload.get("target_app")
-        if app:
+        if app and not memory_integrations.is_e2e_noise_app_name(app):
             apps_targeted[app] += 1
 
         if ev in ("app_started", "ax_trust_changed") and "ax_trusted" in payload:
@@ -253,31 +260,51 @@ def summarize_records(
 
         elapsed = _safe_int(payload.get("work_elapsed_s"), 0)
         app_sec_map = _parse_app_seconds(payload.get("app_seconds"))
+        app_sw = max(0, _safe_int(payload.get("app_switches"), 0))
+        sw_pairs_map = memory_integrations.parse_app_switch_pairs(payload.get("app_switch_pairs"))
 
         if ev == "break_started" and elapsed >= FULL_FOCUS_THRESHOLD_SECONDS:
             completed_full_focus_cycles += 1
 
         if ev in CYCLE_CLOSING_EVENTS:
             closing_focus_seconds += max(0, elapsed)
+            closing_app_switches += app_sw
             for k, v in app_sec_map.items():
                 app_seconds_closing[k] += v
+            for k, v in sw_pairs_map.items():
+                app_switch_pairs_closing[k] += v
             latest_mid_cycle_app_seconds = {}
+            latest_mid_cycle_switch_pairs = {}
             max_mid_cycle_focus_seconds = 0
+            max_mid_cycle_app_switches = 0
         else:
             if elapsed > max_mid_cycle_focus_seconds:
                 max_mid_cycle_focus_seconds = elapsed
+            if app_sw > max_mid_cycle_app_switches:
+                max_mid_cycle_app_switches = app_sw
             if app_sec_map:
                 latest_mid_cycle_app_seconds = app_sec_map
+            if sw_pairs_map:
+                latest_mid_cycle_switch_pairs = sw_pairs_map
 
     effective_focus_seconds = closing_focus_seconds + max_mid_cycle_focus_seconds
+    single_screen_app_switches = closing_app_switches + max_mid_cycle_app_switches
     total_app_seconds = collections.Counter(app_seconds_closing)
     for k, v in latest_mid_cycle_app_seconds.items():
         total_app_seconds[k] += v
+    total_switch_pairs = collections.Counter(app_switch_pairs_closing)
+    for k, v in latest_mid_cycle_switch_pairs.items():
+        total_switch_pairs[k] += v
 
     top_app_minutes = [
         [name, max(1, round(secs / 60.0))]
         for name, secs in total_app_seconds.most_common(8)
         if secs > 0
+    ]
+    top_app_switch_pairs = [
+        [pair, cnt]
+        for pair, cnt in total_switch_pairs.most_common(5)
+        if cnt > 0
     ]
 
     window_actions_total = sum(event_counts[e] for e in WINDOW_ACTION_EVENTS)
@@ -292,7 +319,19 @@ def summarize_records(
     if ax_trusted is False:
         suggestions.append("⚠️ 辅助功能权限未开启（ax_trusted=false），跨屏切窗与排布全程不可用，请在「系统设置 -> 隐私与安全性 -> 辅助功能」勾选 FreeWindowNext。")
     if window_actions_total == 0:
-        suggestions.append("当日跨屏切窗与排布使用 0 次，请检查辅助功能权限、热键冲突或快捷键触达体验。")
+        if single_screen_app_switches > 0:
+            suggestions.append(
+                f"当日跨屏热键切窗与排布使用 0 次，但单屏应用切换共 {single_screen_app_switches} 次；如在单屏工作可忽略跨屏热键提示，或按需启用窗口排布/聚焦减少高频切换。"
+            )
+        else:
+            suggestions.append("当日跨屏热键切窗与排布使用 0 次，请检查辅助功能权限、热键冲突或快捷键触达体验。")
+    if single_screen_app_switches >= 40:
+        top_pair_hint = ""
+        if top_app_switch_pairs:
+            top_pair_hint = f"（最高频：{top_app_switch_pairs[0][0]} ×{top_app_switch_pairs[0][1]}）"
+        suggestions.append(
+            f"当日单屏应用切换较频繁（共 {single_screen_app_switches} 次{top_pair_hint}），建议将参考资料与消息回复集中到固定时段以保护深度专注。"
+        )
     if break_events_total == 0 and effective_focus_seconds < 600:
         suggestions.append("当日未产生有效专注周期或休息记录（累计有效专注不足 10 分钟），尚无法确认番茄钟已真正投入使用。")
     if not active_used and not suggestions:
@@ -309,15 +348,18 @@ def summarize_records(
         suggestions.append("当日运行平稳，窗口切换与自动番茄钟节奏健康，继续保持。")
 
     task_index = memory_integrations.load_memory_hub_task_index(tasks_file=memory_hub_tasks_file)
-    day_task_entries, day_auto_tag_stats = rhythm_memory.compute_day_task_segments(records)
+    day_task_entries, day_auto_tag_stats = rhythm_memory.compute_day_task_segments(clean_records)
     task_time_bill = rhythm_memory.aggregate_task_time_bill(day_task_entries, limit=10, task_index=task_index)
 
     return {
         "date": day_str,
-        "total_events": len(records),
+        "total_events": len(clean_records),
+        "filtered_e2e_records": filtered_e2e_count,
         "actually_used": active_used,
         "ax_trusted": ax_trusted,
         "window_actions_total": window_actions_total,
+        "single_screen_app_switches": single_screen_app_switches,
+        "top_app_switch_pairs": top_app_switch_pairs,
         "break_events_total": break_events_total,
         "completed_full_focus_cycles": completed_full_focus_cycles,
         "effective_focus_minutes": round(effective_focus_seconds / 60.0, 1),
@@ -403,7 +445,11 @@ def collect_hindsight_review_context(
 
     if not queries:
         for app_name, mins in (summary.get("top_app_minutes") or [])[:2]:
-            if mins >= 10 and app_name and app_name.lower() in ("cursor", "xcode", "code", "visual studio code", "terminal", "iterm2", "ghostty"):
+            if mins >= 10 and app_name and app_name.lower() in (
+                "cursor", "windsurf", "xcode", "code", "visual studio code",
+                "terminal", "iterm2", "ghostty",
+                "chatgpt", "grok build", "claude", "codex", "perplexity",
+            ):
                 queries.append((app_name, f"{app_name} 项目 近期进展 下一步"))
                 break
 
@@ -646,19 +692,25 @@ def render_markdown(summary: dict, ai_text: str = None, rhythm_context: dict = N
     app_stay_str = ", ".join(f"{name}({mins}m)" for name, mins in summary.get("top_app_minutes", [])) or "无"
     win_apps_str = ", ".join(f"{k}({v})" for k, v in summary.get("top_window_apps", [])) or "无"
     tags_str = ", ".join(f"{k}({v})" for k, v in summary.get("top_task_tags", [])) or "无"
+    single_switches = summary.get("single_screen_app_switches", 0)
+    switch_pairs_str = ", ".join(
+        f"{pair}({cnt})" for pair, cnt in summary.get("top_app_switch_pairs", [])
+    )
     ctx = rhythm_context if rhythm_context is not None else summary.get("rhythm_memory_context")
 
     md_lines = [
         f"# FreeWindowNext 日报与优化建议（{summary['date']}）",
         "",
-        f"- **是否真在用**：{'是' if summary['actually_used'] else '否（核心功能未有效触发）'}（共 {summary['total_events']} 条事件，切窗 {summary['window_actions_total']} 次，休息事件 {summary['break_events_total']} 次，有效专注 {summary['effective_focus_minutes']} 分钟）",
+        f"- **是否真在用**：{'是' if summary['actually_used'] else '否（核心功能未有效触发）'}（共 {summary['total_events']} 条事件，单屏 App 切换 {single_switches} 次，跨屏热键切窗 {summary['window_actions_total']} 次，休息事件 {summary['break_events_total']} 次，有效专注 {summary['effective_focus_minutes']} 分钟）",
         f"- **今日完整 45 分钟专注次数**：{summary.get('completed_full_focus_cycles', 0)} 次",
         f"- **辅助功能权限**：{ax_label}",
         f"- **任务标签**：{tags_str}",
         f"- **应用停留分布**：{app_stay_str}",
-        f"- **切窗目标应用**：{win_apps_str}",
-        f"- **关键事件统计**：`{json.dumps(summary['event_counts'], ensure_ascii=False)}`",
+        f"- **跨屏热键切窗目标应用**：{win_apps_str}",
     ]
+    if switch_pairs_str:
+        md_lines.append(f"- **高频单屏切换路径**：{switch_pairs_str}")
+    md_lines.append(f"- **关键事件统计**：`{json.dumps(summary['event_counts'], ensure_ascii=False)}`")
     if summary.get("meeting_reasons"):
         md_lines.append(f"- **开会暂停触发源**：`{json.dumps(summary['meeting_reasons'], ensure_ascii=False)}`")
 

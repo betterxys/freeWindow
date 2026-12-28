@@ -546,18 +546,17 @@ final class WorkspaceOrchestrator {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.httpBody = httpBody
 
-        let sessionCfg = URLSessionConfiguration.ephemeral
-        sessionCfg.timeoutIntervalForRequest = clampedTimeout
-        sessionCfg.timeoutIntervalForResource = clampedTimeout
-        let session = URLSession(configuration: sessionCfg)
-
-        session.dataTask(with: req) { [weak self] data, response, error in
-            defer { session.finishTasksAndInvalidate() }
-            if let err = error as NSError? {
-                completion(nil, err.code == NSURLErrorTimedOut ? "timeout" : "network_error")
+        DirectHTTPTransport.perform(
+            request: req,
+            timeout: clampedTimeout,
+            bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: url)
+        ) { [weak self] data, http, error in
+            if let error {
+                let classified = DirectHTTPErrorClassifier.classify(error)
+                completion(nil, "\(classified.errorKind):\(classified.telemetryCode)")
                 return
             }
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let http, (200..<300).contains(http.statusCode) else {
                 completion(nil, "http_error")
                 return
             }
@@ -577,7 +576,7 @@ final class WorkspaceOrchestrator {
                 displays: displays
             )
             completion(plan, plan == nil ? "validation_rejected" : nil)
-        }.resume()
+        }
     }
 
     private func matchHandleIndex(action: WorkspaceLayoutAction, in pool: [AXWindowHandle]) -> Int? {

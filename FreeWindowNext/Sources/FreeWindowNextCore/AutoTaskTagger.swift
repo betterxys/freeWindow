@@ -174,7 +174,8 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
         let stopWords: Set<String> = [
             "new tab", "新标签页", "untitled", "无标题", "about:blank",
             "google chrome", "chrome", "safari", "arc", "firefox", "edge",
-            "cursor", "xcode", "visual studio code", "vs code", "finder", "访达",
+            "cursor", "windsurf", "xcode", "visual studio code", "vs code", "finder", "访达",
+            "chatgpt", "grok build", "grok", "claude", "codex", "perplexity",
             "desktop", "桌面", "settings", "设置", "preferences", "偏好设置",
             "redacted", "url", "email", "unknownapp", "loading", "加载中",
         ]
@@ -261,6 +262,7 @@ public struct AutoTaskTagResult: Equatable {
     public let latencyMs: Int
     public let httpStatus: Int?
     public let errorKind: String?
+    public let urlErrorCode: String?
     public let model: String
     public let canonicalTaskID: String?
     public let canonicalTaskTitle: String?
@@ -274,6 +276,7 @@ public struct AutoTaskTagResult: Equatable {
         latencyMs: Int,
         httpStatus: Int? = nil,
         errorKind: String? = nil,
+        urlErrorCode: String? = nil,
         model: String,
         canonicalTaskID: String? = nil,
         canonicalTaskTitle: String? = nil,
@@ -286,6 +289,7 @@ public struct AutoTaskTagResult: Equatable {
         self.latencyMs = latencyMs
         self.httpStatus = httpStatus
         self.errorKind = errorKind
+        self.urlErrorCode = urlErrorCode
         self.model = model
         self.canonicalTaskID = canonicalTaskID
         self.canonicalTaskTitle = canonicalTaskTitle
@@ -325,6 +329,9 @@ public struct AutoTaskTagResult: Equatable {
         }
         if let errorKind, !errorKind.isEmpty {
             dict["error_kind"] = errorKind
+        }
+        if let urlErrorCode, !urlErrorCode.isEmpty {
+            dict["url_error_code"] = urlErrorCode
         }
         return dict
     }
@@ -600,6 +607,19 @@ public enum AutoTaskTagger {
             }
             return HeuristicTagOutcome(tag: "终端脚本调试", matchSource: "heuristic")
         }
+        if isAICollaborationApp(topAppLower) {
+            if let ws = snapshot.workspaceNames.first {
+                let candidate = "\(ws)协作"
+                if candidate.count <= maxTagLength {
+                    return HeuristicTagOutcome(tag: candidate, matchSource: "heuristic")
+                }
+                return HeuristicTagOutcome(tag: clipToMaxLength(ws), matchSource: "heuristic")
+            }
+            if combinedLower.contains("架构") || combinedLower.contains("方案") || combinedLower.contains("实验") || combinedLower.contains("设计") {
+                return HeuristicTagOutcome(tag: "AI方案协作", matchSource: "heuristic")
+            }
+            return HeuristicTagOutcome(tag: "AI深度协作", matchSource: "heuristic")
+        }
         if isDocsApp(topAppLower) {
             return HeuristicTagOutcome(tag: "文档撰写整理", matchSource: "heuristic")
         }
@@ -674,7 +694,7 @@ public enum AutoTaskTagger {
         let fallbackOutcome = heuristicTagOutcome(for: snapshot)
         let startedAt = Date()
 
-        func finishFallback(httpStatus: Int? = nil, errorKind: String) {
+        func finishFallback(httpStatus: Int? = nil, errorKind: String, urlErrorCode: String? = nil) {
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
             let result = AutoTaskTagResult(
                 tag: fallbackOutcome.tag,
@@ -683,6 +703,7 @@ public enum AutoTaskTagger {
                 latencyMs: ms,
                 httpStatus: httpStatus,
                 errorKind: errorKind,
+                urlErrorCode: urlErrorCode,
                 model: effectiveModel,
                 canonicalTaskID: fallbackOutcome.canonicalTask?.id,
                 canonicalTaskTitle: fallbackOutcome.canonicalTask?.title,
@@ -718,30 +739,18 @@ public enum AutoTaskTagger {
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.httpBody = httpBody
 
-        let ownsSession = (session == nil)
-        let activeSession: URLSession
-        if let provided = session {
-            activeSession = provided
-        } else {
-            let cfg = DirectHTTPPolicy.makeSessionConfiguration(
-                timeout: clampedTimeout,
-                bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: url)
-            )
-            activeSession = URLSession(configuration: cfg)
-        }
-
-        activeSession.dataTask(with: req) { data, response, error in
-            defer {
-                if ownsSession {
-                    activeSession.finishTasksAndInvalidate()
-                }
-            }
-            if let err = error as NSError? {
-                let kind = (err.code == NSURLErrorTimedOut) ? "timeout" : "network_error"
-                finishFallback(errorKind: kind)
+        DirectHTTPTransport.perform(
+            request: req,
+            timeout: clampedTimeout,
+            bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: url),
+            session: session
+        ) { data, http, error in
+            if let error {
+                let classified = DirectHTTPErrorClassifier.classify(error)
+                finishFallback(errorKind: classified.errorKind, urlErrorCode: classified.telemetryCode)
                 return
             }
-            guard let http = response as? HTTPURLResponse else {
+            guard let http else {
                 finishFallback(errorKind: "invalid_response")
                 return
             }
@@ -769,6 +778,7 @@ public enum AutoTaskTagger {
                 latencyMs: ms,
                 httpStatus: http.statusCode,
                 errorKind: nil,
+                urlErrorCode: nil,
                 model: effectiveModel,
                 canonicalTaskID: parsed.canonicalTask?.id,
                 canonicalTaskTitle: parsed.canonicalTask?.title,
@@ -776,7 +786,7 @@ public enum AutoTaskTagger {
                 tagMatchSource: parsed.matchSource
             )
             callbackQueue.async { completion(result) }
-        }.resume()
+        }
     }
 
     // MARK: - Private helpers
@@ -801,10 +811,7 @@ public enum AutoTaskTagger {
     }
 
     private static func clipToMaxLength(_ text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > maxTagLength else { return trimmed }
-        let clipped = String(trimmed.prefix(maxTagLength))
-        return clipped.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        MemoryHubTaskCandidate.abbreviateAtSemanticBoundary(text, maxLength: maxTagLength)
     }
 
     private static func containsCJK(_ s: String) -> Bool {
@@ -835,7 +842,11 @@ public enum AutoTaskTagger {
     }
 
     private static func isIDEApp(_ lower: String) -> Bool {
-        ["cursor", "xcode", "visual studio code", "vs code", "code", "intellij", "pycharm", "goland", "webstorm", "clion", "zed", "neovim", "vim", "sublime", "android studio"].contains { lower.contains($0) }
+        ["cursor", "windsurf", "xcode", "visual studio code", "vs code", "code", "intellij", "pycharm", "goland", "webstorm", "clion", "zed", "neovim", "vim", "sublime", "android studio"].contains { lower.contains($0) }
+    }
+
+    private static func isAICollaborationApp(_ lower: String) -> Bool {
+        ["chatgpt", "grok build", "grok", "claude", "codex", "perplexity"].contains { lower.contains($0) }
     }
 
     private static func isTerminalApp(_ lower: String) -> Bool {

@@ -23,6 +23,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import memory_integrations
+
 BASE_DIR = pathlib.Path.home() / ".freewindow"
 LOGS_DIR = BASE_DIR / "logs"
 REVIEWS_DIR = BASE_DIR / "reviews"
@@ -183,13 +189,14 @@ def date_window(end_date: datetime.date, days: int) -> list:
 
 
 def load_window_records(logs_dir: pathlib.Path, dates: list) -> tuple:
-    """Returns (all_records_ordered, days_with_logs_list, per_day_counts)."""
+    """Returns (all_records_ordered, days_with_logs_list, per_day_counts), filtering E2E smoke test noise."""
     all_records = []
     days_with_logs = []
     per_day_counts = {}
     for ds in dates:
         p = logs_dir / f"{ds}.jsonl"
-        recs = parse_jsonl(p)
+        raw_recs = parse_jsonl(p)
+        recs, _ = memory_integrations.filter_e2e_noise_records(raw_recs)
         per_day_counts[ds] = len(recs)
         if recs:
             days_with_logs.append(ds)
@@ -198,6 +205,7 @@ def load_window_records(logs_dir: pathlib.Path, dates: list) -> tuple:
 
 
 def summarize_base_features(records: list, window_days: int, active_days: int) -> dict:
+    records, _ = memory_integrations.filter_e2e_noise_records(records)
     counts = collections.Counter()
     meeting_reasons = collections.Counter()
     posture_issues = collections.Counter()
@@ -354,6 +362,7 @@ def summarize_ai_features(
             "override_withins": [],
         }
 
+    records, _ = memory_integrations.filter_e2e_noise_records(records)
     for r in records:
         ev = str(r.get("event") or "")
         if ev not in FEATURE_EVENT_KINDS:
