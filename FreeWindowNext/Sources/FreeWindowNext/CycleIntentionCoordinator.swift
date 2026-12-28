@@ -52,6 +52,10 @@ final class CycleIntentionCoordinator {
         stateMachine.shouldPausePomodoroTick(workElapsed: workElapsed, pomodoroPhase: pomodoroPhase)
     }
 
+    func shouldHoldWorkClockAtCycleStart(workElapsed: TimeInterval, pomodoroPhase: AutoPomodoroPhase) -> Bool {
+        stateMachine.shouldHoldWorkClockAtCycleStart(workElapsed: workElapsed, pomodoroPhase: pomodoroPhase)
+    }
+
     func setEnabled(_ enabled: Bool) {
         let actions = stateMachine.setEnabled(enabled)
         if !enabled {

@@ -250,4 +250,83 @@ func runAutoTaskTaggerTests() {
           && !MidFocusAutoTagScheduler.shouldAutoAdoptTag(currentTag: "Q4评审准备", lastAutoAdoptedTag: nil, newTag: "窗口布局开发")
           && !MidFocusAutoTagScheduler.shouldAutoAdoptTag(currentTag: "Q4评审准备", lastAutoAdoptedTag: "窗口布局开发", newTag: "文档评审")
           && !MidFocusAutoTagScheduler.canRefreshAutoTag(currentTag: "Q4评审准备", lastAutoAdoptedTag: "窗口布局开发"))
+
+    // 8. Persisted lastAutoTaskTag across restarts & manual override protection
+    let cfgURL = tmpDir.appendingPathComponent("next-config-autotag.json")
+    let legacyAutoTagJSON = """
+    {
+      "openAIBaseURL": "https://tokenlink.woa.com/openapi/v1",
+      "openAIModel": "hy4",
+      "workMinutes": 45,
+      "shortBreakMinutes": 5,
+      "longBreakMinutes": 15,
+      "currentTaskTag": "旧手动标签"
+    }
+    """
+    try! Data(legacyAutoTagJSON.utf8).write(to: cfgURL)
+    let decodedLegacyCfg = AppConfigStore.load(from: cfgURL)
+    check("AppConfig without lastAutoTaskTag decodes cleanly to nil and protects existing tag",
+          decodedLegacyCfg.lastAutoTaskTag == nil
+          && decodedLegacyCfg.effectiveLastAutoTaskTag == nil
+          && !MidFocusAutoTagScheduler.canRefreshAutoTag(config: decodedLegacyCfg))
+
+    // Simulate AutoTaskTagger adopting "班车分工对齐" and persisting lastAutoTaskTag
+    _ = try! AppConfigStore.update(at: cfgURL) { cfg in
+        cfg.currentTaskTag = "班车分工对齐"
+        cfg.lastAutoTaskTag = "班车分工对齐"
+    }
+    // Simulated restart: fresh AppConfigStore.load with nil in-memory lastAutoTagInfo
+    let reloadedAfterRestart = AppConfigStore.load(from: cfgURL)
+    let restoredAutoTag = MidFocusAutoTagScheduler.restoredAutoAdoptedTag(from: reloadedAfterRestart)
+    let cfgMode = (try? FileManager.default.attributesOfItem(atPath: cfgURL.path)[.posixPermissions] as? Int) ?? 0
+    check("Restart restores lastAutoTaskTag when matching currentTaskTag so auto-tagging refreshes seamlessly (0600)",
+          (cfgMode & 0o777) == 0o600
+          && reloadedAfterRestart.lastAutoTaskTag == "班车分工对齐"
+          && restoredAutoTag == "班车分工对齐"
+          && MidFocusAutoTagScheduler.canRefreshAutoTag(config: reloadedAfterRestart, inMemoryLastAutoTag: nil)
+          && MidFocusAutoTagScheduler.shouldAutoAdoptTag(
+              currentTag: reloadedAfterRestart.currentTaskTag,
+              lastAutoAdoptedTag: restoredAutoTag,
+              newTag: "核心接口联调"
+          )
+          && !MidFocusAutoTagScheduler.canRefreshAutoTag(
+              config: reloadedAfterRestart,
+              inMemoryLastAutoTag: restoredAutoTag,
+              hasLockedCycleIntention: true
+          ))
+
+    // Editing unrelated preferences preserves lastAutoTaskTag
+    var prefNoTagChange = reloadedAfterRestart
+    prefNoTagChange.workMinutes = 50
+    let afterUnrelatedPref = try! AppConfigStore.savePreferences(from: prefNoTagChange, trimmedAPIKey: "", at: cfgURL)
+    check("Saving unrelated Preferences fields preserves persisted lastAutoTaskTag",
+          afterUnrelatedPref.workMinutes == 50
+          && afterUnrelatedPref.lastAutoTaskTag == "班车分工对齐"
+          && MidFocusAutoTagScheduler.canRefreshAutoTag(config: afterUnrelatedPref))
+
+    // Manually changing currentTaskTag via Preferences clears lastAutoTaskTag -> protected across restart
+    var prefManualTag = afterUnrelatedPref
+    prefManualTag.currentTaskTag = "季度评审筹备"
+    _ = try! AppConfigStore.savePreferences(from: prefManualTag, trimmedAPIKey: "", at: cfgURL)
+    let reloadedManualPref = AppConfigStore.load(from: cfgURL)
+    check("Manual tag change in Preferences clears lastAutoTaskTag and protects manual tag across restart",
+          reloadedManualPref.currentTaskTag == "季度评审筹备"
+          && reloadedManualPref.lastAutoTaskTag == nil
+          && MidFocusAutoTagScheduler.restoredAutoAdoptedTag(from: reloadedManualPref) == nil
+          && !MidFocusAutoTagScheduler.canRefreshAutoTag(config: reloadedManualPref)
+          && !MidFocusAutoTagScheduler.shouldAutoAdoptTag(
+              currentTag: reloadedManualPref.currentTaskTag,
+              lastAutoAdoptedTag: reloadedManualPref.effectiveLastAutoTaskTag,
+              newTag: "自动覆盖尝试"
+          ))
+
+    // Mismatched persisted lastAutoTaskTag != currentTaskTag is never trusted as auto-tag
+    _ = try! AppConfigStore.update(at: cfgURL) { cfg in
+        cfg.currentTaskTag = "外部手改标签"
+        cfg.lastAutoTaskTag = "班车分工对齐"
+    }
+    let reloadedMismatch = AppConfigStore.load(from: cfgURL)
+    check("Mismatched lastAutoTaskTag != currentTaskTag is ignored and preserves manual protection",
+          reloadedMismatch.effectiveLastAutoTaskTag == nil
+          && !MidFocusAutoTagScheduler.canRefreshAutoTag(config: reloadedMismatch))
 }

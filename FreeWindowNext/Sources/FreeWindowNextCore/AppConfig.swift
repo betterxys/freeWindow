@@ -13,6 +13,10 @@ public struct AppConfig: Codable, Equatable {
     public var cycleIntentionEnabled: Bool
     public var launchAtLogin: Bool
     public var currentTaskTag: String
+    /// Persisted provenance of the last tag automatically adopted by `AutoTaskTagger`.
+    /// When `lastAutoTaskTag == currentTaskTag` (non-empty) after restart, auto-tagging may continue refreshing it;
+    /// cleared to `nil` whenever the user manually edits `currentTaskTag`.
+    public var lastAutoTaskTag: String?
     public var postureBaseline: PostureBaseline?
     public var petOriginX: Double?
     public var petOriginY: Double?
@@ -38,6 +42,7 @@ public struct AppConfig: Codable, Equatable {
         cycleIntentionEnabled: Bool = true,
         launchAtLogin: Bool = false,
         currentTaskTag: String = "常规专注",
+        lastAutoTaskTag: String? = nil,
         postureBaseline: PostureBaseline? = nil,
         petOriginX: Double? = nil,
         petOriginY: Double? = nil,
@@ -59,6 +64,7 @@ public struct AppConfig: Codable, Equatable {
         self.cycleIntentionEnabled = cycleIntentionEnabled
         self.launchAtLogin = launchAtLogin
         self.currentTaskTag = currentTaskTag
+        self.lastAutoTaskTag = lastAutoTaskTag
         self.postureBaseline = postureBaseline
         self.petOriginX = petOriginX
         self.petOriginY = petOriginY
@@ -82,6 +88,7 @@ public struct AppConfig: Codable, Equatable {
         case cycleIntentionEnabled
         case launchAtLogin
         case currentTaskTag
+        case lastAutoTaskTag
         case postureBaseline
         case petOriginX
         case petOriginY
@@ -107,6 +114,7 @@ public struct AppConfig: Codable, Equatable {
         self.cycleIntentionEnabled = try c.decodeIfPresent(Bool.self, forKey: .cycleIntentionEnabled) ?? defaults.cycleIntentionEnabled
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
         self.currentTaskTag = try c.decodeIfPresent(String.self, forKey: .currentTaskTag) ?? defaults.currentTaskTag
+        self.lastAutoTaskTag = try c.decodeIfPresent(String.self, forKey: .lastAutoTaskTag)
         self.postureBaseline = try c.decodeIfPresent(PostureBaseline.self, forKey: .postureBaseline)
         self.petOriginX = try c.decodeIfPresent(Double.self, forKey: .petOriginX)
         self.petOriginY = try c.decodeIfPresent(Double.self, forKey: .petOriginY)
@@ -116,6 +124,18 @@ public struct AppConfig: Codable, Equatable {
         self.audioDictationWhitelist = try c.decodeIfPresent([String].self, forKey: .audioDictationWhitelist)
         self.enablePostBreakBuffer = try c.decodeIfPresent(Bool.self, forKey: .enablePostBreakBuffer)
         self.postBreakBufferMinutes = try c.decodeIfPresent(Int.self, forKey: .postBreakBufferMinutes)
+    }
+
+    /// Restores persisted auto-tag provenance only when `lastAutoTaskTag` is non-empty and still equals `currentTaskTag`.
+    public var effectiveLastAutoTaskTag: String? {
+        let cur = currentTaskTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let persisted = lastAutoTaskTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !persisted.isEmpty,
+              !cur.isEmpty,
+              persisted == cur else {
+            return nil
+        }
+        return persisted
     }
 
     public func toPomodoroSettings() -> AutoPomodoroSettings {
@@ -178,10 +198,15 @@ public enum AppConfigStore {
         at url: URL = defaultConfigURL
     ) throws -> AppConfig {
         try update(at: url) { cfg in
+            let previousTag = cfg.currentTaskTag.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextTag = edited.currentTaskTag.trimmingCharacters(in: .whitespacesAndNewlines)
             cfg.workMinutes = edited.workMinutes
             cfg.shortBreakMinutes = edited.shortBreakMinutes
             cfg.longBreakMinutes = edited.longBreakMinutes
             cfg.currentTaskTag = edited.currentTaskTag
+            if nextTag != previousTag {
+                cfg.lastAutoTaskTag = nil
+            }
             cfg.thrashAlertEnabled = edited.thrashAlertEnabled
             cfg.cycleIntentionEnabled = edited.cycleIntentionEnabled
             cfg.cameraPostureEnabled = edited.cameraPostureEnabled

@@ -91,6 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         todayFullFocusCycles = logger.countFullFocusCycles(for: launchDate)
         stats.taskTag = config.currentTaskTag
         stats.focusMinutes = config.workMinutes
+        if let restoredAutoTag = MidFocusAutoTagScheduler.restoredAutoAdoptedTag(from: config) {
+            lastAutoTagInfo = (tag: restoredAutoTag, taggedAt: 0)
+        }
         lastKnownAXTrusted = AccessibilityService.shared.isTrusted
 
         setupMenuBar()
@@ -745,10 +748,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isNonCommsWorkApp: commsResult.isNonCommsWorkApp
         )
 
+        let holdFreshCycleStart = cycleIntention.shouldHoldWorkClockAtCycleStart(
+            workElapsed: engine.workElapsed,
+            pomodoroPhase: engine.phase
+        )
         if gatedForIntention && !manualDND && !live.isMeetingActive && userPresent && !screenAsleepOrLocked {
             engine.holdWallClockAtCycleStart(nowWallTime: nowWall)
         } else {
-            let events = engine.tick(nowWallTime: nowWall, signals: tickSnap)
+            let events = engine.tick(
+                nowWallTime: nowWall,
+                signals: tickSnap,
+                holdFreshCycleStart: holdFreshCycleStart
+            )
             processEngineEvents(events, live: live)
             if !events.isEmpty {
                 cycleIntention.evaluateTick(
@@ -764,9 +775,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+        let postTickGatedForIntention = cycleIntention.shouldPausePomodoroTick(
+            workElapsed: engine.workElapsed,
+            pomodoroPhase: engine.phase
+        )
 
         // Mid-focus silent incremental auto-tagging (first at 10m / 600s, refresh every 15m / 900s)
-        let activeForMidFocusTag = (engine.phase == .working && !live.isMeetingActive && !manualDND && !overlay.isPresented)
+        let activeForMidFocusTag = (engine.phase == .working && !postTickGatedForIntention && !live.isMeetingActive && !manualDND && !overlay.isPresented)
         if let midTicket = midFocusTagScheduler.tryBeginMidFocusTagging(
             workElapsed: engine.workElapsed,
             isActiveWorkPhase: activeForMidFocusTag
@@ -794,13 +809,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Daily first-work-start morning rhythm strategy tip (at most once per calendar day)
-        if engine.phase == .working && !gatedForIntention && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
+        if engine.phase == .working && !postTickGatedForIntention && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
             checkedMorningTipDayKey = todayKey
             deliverMorningRhythmTipIfAvailable(date: nowDate)
         }
 
         // Periodic dual-screen scene learning & restrained proactive alignment suggestion
-        if engine.phase == .working && !gatedForIntention && !live.isMeetingActive && !overlay.isPresented && !manualDND {
+        if engine.phase == .working && !postTickGatedForIntention && !live.isMeetingActive && !overlay.isPresented && !manualDND {
             _ = workspaceOrchestrator.sampleAndEvaluateSceneIfNeeded(now: nowDate)
         }
 
@@ -1496,7 +1511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
 
             let currentTag = self.config.currentTaskTag
-            let lastAutoTag = self.lastAutoTagInfo?.tag
+            let lastAutoTag = self.lastAutoTagInfo?.tag ?? MidFocusAutoTagScheduler.restoredAutoAdoptedTag(from: self.config)
             let hasLockedFocus = self.cycleIntention.hasActiveUserLockedFocus
             if MidFocusAutoTagScheduler.shouldAutoAdoptTag(
                 currentTag: currentTag,
@@ -1504,10 +1519,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 newTag: result.tag,
                 hasLockedCycleIntention: hasLockedFocus
             ) {
-                if let updated = try? AppConfigStore.update({ $0.currentTaskTag = result.tag }) {
+                if let updated = try? AppConfigStore.update({ cfg in
+                    cfg.currentTaskTag = result.tag
+                    cfg.lastAutoTaskTag = result.tag
+                }) {
                     self.config = updated
                 } else {
                     self.config.currentTaskTag = result.tag
+                    self.config.lastAutoTaskTag = result.tag
                 }
                 self.stats.taskTag = result.tag
                 self.stats.canonicalTaskTitle = result.canonicalTaskTitle
@@ -1521,6 +1540,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastAutoAdoptedTag: lastAutoTag,
                 hasLockedCycleIntention: hasLockedFocus
             ) && result.tag == currentTag {
+                if result.tag != MidFocusAutoTagScheduler.defaultTaskTag && self.config.lastAutoTaskTag != result.tag {
+                    if let updated = try? AppConfigStore.update({ $0.lastAutoTaskTag = result.tag }) {
+                        self.config = updated
+                    } else {
+                        self.config.lastAutoTaskTag = result.tag
+                    }
+                }
                 if let fullTitle = result.canonicalTaskTitle {
                     self.stats.canonicalTaskTitle = fullTitle
                     self.pet.model.canonicalTaskTitle = fullTitle
@@ -1703,13 +1729,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     taskTag: newTag
                 )
             }
-            if newTag != MidFocusAutoTagScheduler.defaultTaskTag {
-                lastAutoTagInfo = nil
-            }
-            if let updated = try? AppConfigStore.update({ $0.currentTaskTag = newTag }) {
+            lastAutoTagInfo = nil
+            if let updated = try? AppConfigStore.update({ cfg in
+                cfg.currentTaskTag = newTag
+                cfg.lastAutoTaskTag = nil
+            }) {
                 config = updated
             } else {
                 config.currentTaskTag = newTag
+                config.lastAutoTaskTag = nil
             }
             stats.taskTag = newTag
             pet.update(taskTag: newTag)
@@ -1750,6 +1778,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     fallback.shortBreakMinutes = newCfg.shortBreakMinutes
                     fallback.longBreakMinutes = newCfg.longBreakMinutes
                     fallback.currentTaskTag = newCfg.currentTaskTag
+                    if newCfg.currentTaskTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                        != previousTag.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        fallback.lastAutoTaskTag = nil
+                    }
                     fallback.thrashAlertEnabled = newCfg.thrashAlertEnabled
                     fallback.cycleIntentionEnabled = newCfg.cycleIntentionEnabled
                     fallback.cameraPostureEnabled = newCfg.cameraPostureEnabled
@@ -1759,10 +1791,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     updated = fallback
                 }
                 self.config = updated
-                if updated.currentTaskTag != previousTag {
-                    if updated.currentTaskTag != MidFocusAutoTagScheduler.defaultTaskTag {
-                        self.lastAutoTagInfo = nil
-                    }
+                if updated.currentTaskTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    != previousTag.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    self.lastAutoTagInfo = nil
                 }
                 self.stats.taskTag = updated.currentTaskTag
                 self.pet.update(taskTag: updated.currentTaskTag)

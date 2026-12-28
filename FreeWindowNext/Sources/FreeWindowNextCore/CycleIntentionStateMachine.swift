@@ -203,6 +203,29 @@ public final class CycleIntentionStateMachine {
         }
     }
 
+    /// True when a fresh cycle (`workElapsed == 0`) still awaits an opening decision before focus seconds may
+    /// accumulate, including ticks transitioning from `.pausedAway`/`.pausedMeeting`/`.pausedDND`/`.postBreakBuffer`
+    /// into `.working` or while screen unlock settles.
+    public func shouldHoldWorkClockAtCycleStart(
+        workElapsed: TimeInterval,
+        pomodoroPhase: AutoPomodoroPhase
+    ) -> Bool {
+        guard config.enabled else { return false }
+        guard workElapsed <= 0.001 else { return false }
+        switch pomodoroPhase {
+        case .working, .pausedAway, .pausedMeeting, .pausedDND, .postBreakBuffer:
+            break
+        case .preBreakWarning, .breaking:
+            return false
+        }
+        switch state {
+        case .idle, .awaitingSelection, .standbyDismissed:
+            return true
+        case .disabled, .locked:
+            return false
+        }
+    }
+
     /// Toggle feature on/off dynamically (config or menu bar).
     @discardableResult
     public func setEnabled(_ enabled: Bool) -> [CycleIntentionAction] {

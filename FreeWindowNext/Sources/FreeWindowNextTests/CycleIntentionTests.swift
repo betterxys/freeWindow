@@ -570,4 +570,165 @@ func runCycleIntentionTests() {
     }
     check("CycleIntentionDriftMonitor stays silent when user skipped opening intention",
           !driftMonitor.isDrifting && driftMonitor.totalDriftEventsInCycle == 0)
+
+    // 7. Regression: Launch while locked/away (12:27 -> 14:10 incident) MUST present opening bar and hold workElapsed=0 on return
+    do {
+        let awayEng = AutoPomodoroEngine(settings: AutoPomodoroSettings(workSeconds: 2700, idlePauseThresholdSeconds: 60, naturalBreakResetSeconds: 300))
+        let awaySM = CycleIntentionStateMachine(config: CycleIntentionGateConfig(enabled: true))
+        awaySM.beginNewCycle(trigger: "app_launch")
+        let awayFB = IntentionFeedbackStore(fileURL: tmpDir.appendingPathComponent("away-return-fb.json"))
+
+        var presentCount = 0
+        func simulateTick(
+            now: TimeInterval,
+            idleSeconds: TimeInterval,
+            screenLocked: Bool = false,
+            manualDND: Bool = false,
+            meetingActive: Bool = false
+        ) -> [CycleIntentionAction] {
+            let snap = PresenceSnapshot(
+                idleSeconds: idleSeconds,
+                audioInputInUse: meetingActive,
+                manualDND: manualDND
+            )
+            let userPresent = snap.isUserPresent(idlePauseThreshold: awayEng.settings.idlePauseThresholdSeconds)
+            var actions = awaySM.evaluateTick(
+                signals: CycleIntentionTickSignals(
+                    now: now,
+                    pomodoroPhase: awayEng.phase,
+                    workElapsed: awayEng.workElapsed,
+                    isMeetingActive: meetingActive,
+                    isManualDND: manualDND,
+                    isScreenAsleepOrLocked: screenLocked,
+                    isUserPresent: userPresent,
+                    idleSeconds: idleSeconds,
+                    currentHour: 14
+                ),
+                candidatesProvider: { initialRecs }
+            )
+            let gated = awaySM.shouldPausePomodoroTick(workElapsed: awayEng.workElapsed, pomodoroPhase: awayEng.phase)
+            let holdFresh = awaySM.shouldHoldWorkClockAtCycleStart(workElapsed: awayEng.workElapsed, pomodoroPhase: awayEng.phase)
+            if gated && !manualDND && !meetingActive && userPresent && !screenLocked {
+                awayEng.holdWallClockAtCycleStart(nowWallTime: now)
+            } else {
+                let events = awayEng.tick(nowWallTime: now, signals: snap, holdFreshCycleStart: holdFresh)
+                if !events.isEmpty {
+                    let postActions = awaySM.evaluateTick(
+                        signals: CycleIntentionTickSignals(
+                            now: now,
+                            pomodoroPhase: awayEng.phase,
+                            workElapsed: awayEng.workElapsed,
+                            isMeetingActive: meetingActive,
+                            isManualDND: manualDND,
+                            isScreenAsleepOrLocked: screenLocked,
+                            isUserPresent: userPresent,
+                            idleSeconds: idleSeconds,
+                            currentHour: 14
+                        ),
+                        candidatesProvider: { initialRecs }
+                    )
+                    actions.append(contentsOf: postActions)
+                }
+            }
+            for act in actions {
+                if case .presentOverlay = act { presentCount += 1 }
+            }
+            return actions
+        }
+
+        // 12:27 launch while locked/away (workElapsed = 0, idleSeconds = 1369)
+        var wall: TimeInterval = 1_766_900_000
+        let firstTickActions = simulateTick(now: wall, idleSeconds: 1369, screenLocked: true)
+        check("Away-launch regression enters paused_away at workElapsed=0 without popping overlay",
+              awayEng.phase == .pausedAway
+              && awayEng.workElapsed == 0
+              && firstTickActions.isEmpty
+              && !awaySM.isOverlayPresented)
+
+        // Stay away & locked for 1.5 hours (5400s of 1s ticks, matching awake-locked daemon cadence)
+        for sec in 1...5400 {
+            wall += 1
+            _ = simulateTick(now: wall, idleSeconds: 1369 + TimeInterval(sec), screenLocked: true)
+        }
+        check("Away-launch regression remains paused_away with workElapsed=0 after 1.5h away",
+              awayEng.phase == .pausedAway
+              && awayEng.workElapsed == 0
+              && presentCount == 0)
+
+        // User wakes lock screen & types unlock password for 2s (idleSeconds drops to 0 while screenLocked is still true)
+        for _ in 1...2 {
+            wall += 1
+            _ = simulateTick(now: wall, idleSeconds: 0, screenLocked: true)
+        }
+        check("Away-launch regression holds workElapsed=0 and suppresses overlay while lock screen is still up",
+              awayEng.workElapsed == 0
+              && !awaySM.isOverlayPresented
+              && presentCount == 0)
+
+        // 14:10 user finishes unlock and returns to desk (idleSeconds = 0, screenLocked = false)
+        wall += 1
+        let returnActions = simulateTick(now: wall, idleSeconds: 0, screenLocked: false)
+        check("Away-launch regression (12:27 -> 14:10) presents opening bar immediately on return with workElapsed=0",
+              awayEng.phase == .working
+              && awayEng.workElapsed == 0
+              && awaySM.isOverlayPresented
+              && presentCount == 1
+              && returnActions.contains(where: { if case .presentOverlay = $0 { return true }; return false }))
+
+        // Waiting 15s on overlay keeps workElapsed frozen at 0 without duplicate popups
+        for _ in 1...15 {
+            wall += 1
+            _ = simulateTick(now: wall, idleSeconds: 1, screenLocked: false)
+        }
+        check("Away-launch regression holds timer at 0 without duplicate popup while awaiting selection",
+              awayEng.phase == .working
+              && awayEng.workElapsed == 0
+              && awaySM.isOverlayPresented
+              && presentCount == 1)
+
+        // User selects a focus item -> unlocks timer cleanly and starts counting from 0
+        _ = awaySM.confirmSelection(candidateIDs: [initialRecs[0].id], at: wall, hour: 14, feedbackStore: awayFB)
+        awayEng.holdWallClockAtCycleStart(nowWallTime: wall)
+        for _ in 1...10 {
+            wall += 1
+            _ = simulateTick(now: wall, idleSeconds: 0, screenLocked: false)
+        }
+        check("Away-launch regression resumes Pomodoro counting from 0 cleanly after user selection",
+              awayEng.phase == .working
+              && Int(awayEng.workElapsed) == 10
+              && !awaySM.isOverlayPresented
+              && presentCount == 1)
+
+        // Direct paused_away -> working return on a single 1s tick (without intermediate screenLocked typing ticks)
+        // followed by Esc skip also pops cleanly and unlocks timer
+        let directEng = AutoPomodoroEngine(settings: AutoPomodoroSettings(workSeconds: 2700, idlePauseThresholdSeconds: 60, naturalBreakResetSeconds: 300))
+        let directSM = CycleIntentionStateMachine(config: CycleIntentionGateConfig(enabled: true))
+        directSM.beginNewCycle(trigger: "app_launch")
+        var dw: TimeInterval = 1_766_950_000
+        _ = directEng.tick(nowWallTime: dw, signals: PresenceSnapshot(idleSeconds: 1369), holdFreshCycleStart: true)
+        dw += 1
+        _ = directEng.tick(nowWallTime: dw, signals: PresenceSnapshot(idleSeconds: 1370), holdFreshCycleStart: true)
+        let wasAway = (directEng.phase == .pausedAway && directEng.workElapsed == 0)
+
+        dw += 1
+        let holdOnResume = directSM.shouldHoldWorkClockAtCycleStart(workElapsed: directEng.workElapsed, pomodoroPhase: directEng.phase)
+        let resumeEvents = directEng.tick(nowWallTime: dw, signals: PresenceSnapshot(idleSeconds: 0), holdFreshCycleStart: holdOnResume)
+        let resumeActions = directSM.evaluateTick(
+            signals: CycleIntentionTickSignals(now: dw, pomodoroPhase: directEng.phase, workElapsed: directEng.workElapsed, isUserPresent: true, idleSeconds: 0, currentHour: 14),
+            candidatesProvider: { initialRecs }
+        )
+        let heldWhileWaiting = directSM.shouldPausePomodoroTick(workElapsed: directEng.workElapsed, pomodoroPhase: directEng.phase)
+        _ = directSM.skipSelection(reason: "user_skip", at: dw + 5, hour: 14, feedbackStore: awayFB)
+        directEng.holdWallClockAtCycleStart(nowWallTime: dw + 5)
+        let afterSkipHold = directSM.shouldHoldWorkClockAtCycleStart(workElapsed: directEng.workElapsed, pomodoroPhase: directEng.phase)
+        _ = directEng.tick(nowWallTime: dw + 10, signals: PresenceSnapshot(idleSeconds: 0), holdFreshCycleStart: afterSkipHold)
+        check("Direct single-tick paused_away -> working return pops opening bar at workElapsed=0 and unlocks on skip",
+              wasAway
+              && holdOnResume
+              && resumeEvents.contains(.resumedWorking)
+              && resumeActions.contains(where: { if case .presentOverlay = $0 { return true }; return false })
+              && heldWhileWaiting
+              && !afterSkipHold
+              && Int(directEng.workElapsed) == 5)
+    }
 }

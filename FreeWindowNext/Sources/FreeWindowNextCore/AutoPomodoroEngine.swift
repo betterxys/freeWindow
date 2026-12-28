@@ -304,8 +304,14 @@ public final class AutoPomodoroEngine {
     }
 
     /// Wall-clock tick. Handles normal 1s ticks AND Mac sleep/lock wake jumps cleanly.
+    /// Pass `holdFreshCycleStart: true` when an opening intention gate must evaluate at `workElapsed == 0`
+    /// before focus seconds accumulate (including the tick resuming from `.pausedAway`/`.pausedMeeting`/`.pausedDND`).
     @discardableResult
-    public func tick(nowWallTime: TimeInterval, signals: PresenceSnapshot) -> [AutoPomodoroEvent] {
+    public func tick(
+        nowWallTime: TimeInterval,
+        signals: PresenceSnapshot,
+        holdFreshCycleStart: Bool = false
+    ) -> [AutoPomodoroEvent] {
         let dt: TimeInterval
         if let prev = lastTickWallTime {
             dt = max(0, nowWallTime - prev)
@@ -449,6 +455,7 @@ public final class AutoPomodoroEngine {
                 pausedDuration = 0
                 phase = .working
                 events.append(.resumedWorking)
+                return events
             } else {
                 pausedDuration = 0
                 resumePostBreakBufferAfterAway = false
@@ -486,6 +493,7 @@ public final class AutoPomodoroEngine {
 
         if phase == .pausedAway || phase == .pausedMeeting || phase == .pausedDND {
             // ONLY true away pause counts as a natural break; meetings/DND preserve workElapsed!
+            var didNaturalBreakReset = false
             if phase == .pausedAway && pausedDuration >= settings.naturalBreakResetSeconds && workElapsed > 0 {
                 let totalPaused = Int(pausedDuration)
                 lastResetWorkElapsed = workElapsed
@@ -493,10 +501,18 @@ public final class AutoPomodoroEngine {
                 currentWorkTarget = settings.workSeconds
                 resetFlowGraceState(resetCycleFlag: true)
                 events.append(.autoResetAfterNaturalBreak(pausedSeconds: totalPaused))
+                didNaturalBreakReset = true
             }
             pausedDuration = 0
             phase = .working
             events.append(.resumedWorking)
+            if didNaturalBreakReset {
+                return events
+            }
+        }
+
+        if holdFreshCycleStart && workElapsed <= 0.001 {
+            return events
         }
 
         workElapsed += dt

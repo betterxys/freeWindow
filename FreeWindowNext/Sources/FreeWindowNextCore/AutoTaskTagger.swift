@@ -1365,9 +1365,14 @@ public final class MidFocusAutoTagScheduler {
         return segmentIDValue
     }
 
+    /// Restores auto-tag provenance from persisted `AppConfig` when `lastAutoTaskTag == currentTaskTag` (non-empty).
+    public static func restoredAutoAdoptedTag(from config: AppConfig) -> String? {
+        config.effectiveLastAutoTaskTag
+    }
+
     /// Manual-tag & cycle-intention protection: auto-tagging may only overwrite UI/config when the user has NOT
     /// locked an opening focus target for the current cycle and the current tag is either default `"常规专注"`
-    /// or matches the last auto-adopted tag.
+    /// or matches the last auto-adopted tag (in-memory or restored from `AppConfig.lastAutoTaskTag`).
     public static func canRefreshAutoTag(
         currentTag: String,
         lastAutoAdoptedTag: String?,
@@ -1386,6 +1391,19 @@ public final class MidFocusAutoTagScheduler {
             return true
         }
         return false
+    }
+
+    public static func canRefreshAutoTag(
+        config: AppConfig,
+        inMemoryLastAutoTag: String? = nil,
+        hasLockedCycleIntention: Bool = false
+    ) -> Bool {
+        let effectiveLastAuto = inMemoryLastAutoTag ?? restoredAutoAdoptedTag(from: config)
+        return canRefreshAutoTag(
+            currentTag: config.currentTaskTag,
+            lastAutoAdoptedTag: effectiveLastAuto,
+            hasLockedCycleIntention: hasLockedCycleIntention
+        )
     }
 
     public static func shouldAutoAdoptTag(
