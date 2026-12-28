@@ -176,10 +176,43 @@ public struct FlowAssessment: Equatable {
 }
 
 public enum DeepCreativeAppClassifier {
+    private static let aiCollaborationBundlePrefixes: [String] = [
+        "com.openai.chat",                   // ChatGPT Desktop
+        "com.openai.codex",                  // Codex Desktop
+        "com.anthropic.claudefordesktop",    // Claude Desktop
+        "ai.perplexity.",                    // Perplexity Desktop
+        "com.exafunction.windsurf",          // Windsurf
+        "com.codeium.windsurf",              // Windsurf (Codeium bundle)
+        "com.xai.grok",                      // Grok Build / Grok Desktop
+        "com.grok.",                         // Grok Build variants
+        "com.todesktop.230313mzl4w4u92",     // Cursor
+        "com.cursor.",                       // Cursor variants
+    ]
+
+    private static let aiCollaborationNameKeywords: [String] = [
+        "chatgpt",
+        "grok build",
+        "grok",
+        "claude",
+        "codex",
+        "perplexity",
+        "cursor",
+        "windsurf",
+    ]
+
     private static let creativeBundlePrefixes: [String] = [
         "com.apple.dt.xcode",
         "com.microsoft.vscode",
         "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.cursor.",
+        "com.exafunction.windsurf",
+        "com.codeium.windsurf",
+        "com.openai.chat",
+        "com.openai.codex",
+        "com.anthropic.claudefordesktop",
+        "ai.perplexity.",
+        "com.xai.grok",
+        "com.grok.",
         "dev.zed.zed",
         "com.jetbrains.",
         "com.sublimetext.",
@@ -211,6 +244,13 @@ public enum DeepCreativeAppClassifier {
 
     private static let creativeNameKeywords: [String] = [
         "cursor",
+        "windsurf",
+        "chatgpt",
+        "grok build",
+        "grok",
+        "claude",
+        "codex",
+        "perplexity",
         "xcode",
         "visual studio code",
         "vscode",
@@ -269,7 +309,21 @@ public enum DeepCreativeAppClassifier {
         return trimmed.isEmpty ? "Unknown" : trimmed
     }
 
+    public static func isAICollaborationApp(appName: String, bundleId: String? = nil) -> Bool {
+        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !bid.isEmpty {
+            if aiCollaborationBundlePrefixes.contains(where: { bid.hasPrefix($0) }) {
+                return true
+            }
+        }
+        let lowerName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowerName.isEmpty else { return false }
+        return aiCollaborationNameKeywords.contains(where: { lowerName.contains($0) })
+    }
+
     public static func isDeepCreativeApp(appName: String, bundleId: String? = nil) -> Bool {
+        if isAICollaborationApp(appName: appName, bundleId: bundleId) {
+            return true
+        }
         if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !bid.isEmpty {
             if creativeBundlePrefixes.contains(where: { bid.hasPrefix($0) }) {
                 return true

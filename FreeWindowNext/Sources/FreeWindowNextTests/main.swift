@@ -608,6 +608,7 @@ runBusyIntentClassifierTests()
 runAudioProcessInspectorTests()
 runMemoryIntegrationTests()
 runPetHUDHoverTests()
+runProactivityFixesTests()
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

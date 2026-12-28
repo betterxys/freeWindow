@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var postureEval = PostureEvaluator(baseline: config.postureBaseline)
 
     private var stats = PhaseStats()
+    private var lastActiveWorkAppName: String?
     private var todayFullFocusCycles: Int = 0
     private var manualDND = false
     private var userHidPet = false
@@ -126,6 +127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             payload: [
                 "segment_id": midFocusTagScheduler.currentSegmentID,
                 "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
+                "app_switches": "\(stats.appSwitches)",
+                "app_switch_pairs": stats.compactAppSwitchPairsJSON(),
                 "app_seconds": stats.compactAppSecondsJSON()
             ]
         )
@@ -351,6 +354,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let err = result.errorKind {
                 payload["error_kind"] = err
             }
+            if let urlErr = result.urlErrorCode {
+                payload["url_error_code"] = urlErr
+            }
             self.logger.log(event: "openai_advice_result", taskTag: self.config.currentTaskTag, payload: payload)
         }
     }
@@ -514,10 +520,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = handoffService.outcomeTracker.observeFrontmostApp(bundleID: frontBundle, now: nowWall)
         }
 
-        // Accumulate frontmost app duration + sanitized trail/title samples during active work
+        // Accumulate frontmost app duration, single-screen app switches, and sanitized context samples during active work
         if isActiveWorkPhase {
             let safeApp = PhaseStats.sanitizeAppName(live.frontmostAppName)
             stats.appSeconds[safeApp, default: 0] += 1
+            let selfBundle = Bundle.main.bundleIdentifier ?? "com.freewindow.next"
+            let isOwnApp = !frontBundle.isEmpty && frontBundle.caseInsensitiveCompare(selfBundle) == .orderedSame
+            if !isOwnApp && safeApp != "UnknownApp" && safeApp != "FreeWindowNext" {
+                if let prevApp = lastActiveWorkAppName, prevApp != safeApp {
+                    stats.recordAppSwitch(from: prevApp, to: safeApp)
+                }
+                lastActiveWorkAppName = safeApp
+            }
             recordActiveWorkContextSample(
                 nowWall: nowWall,
                 appName: safeApp,
@@ -569,6 +583,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 durationSeconds: midTicket.elapsedSeconds,
                 ticket: midTicket
             )
+        }
+
+        // Expire stale pending resume handoff (>45m) or present it when user becomes active again
+        // (covers both paused_away -> resumed_working and brief 30..59s away returns without paused_away).
+        if handoffService.pendingResumeHandoff != nil {
+            _ = handoffService.discardExpiredPendingHandoffIfNeeded(now: nowDate)
+            if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && live.idleSeconds < 5.0 {
+                if case .presentNow(let card, let trigger) = handoffService.consumePendingHandoffOnUserReturn(now: nowDate) {
+                    presentResumeHandoffCard(card, trigger: trigger, nowWall: nowWall)
+                }
+            }
         }
 
         // Daily first-work-start morning rhythm strategy tip (at most once per calendar day)
@@ -629,12 +654,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     taskTag: config.currentTaskTag
                 )
             case .startedBreak(let isLong, let dur):
+                handoffService.clearPendingHandoff()
                 let actualElapsed = Int(round(engine.workElapsed))
                 if DailyFocusStats.isFullFocusCycle(workElapsedSeconds: actualElapsed) {
                     todayFullFocusCycles += 1
                 }
                 stats.focusMinutes = Int(round(Double(actualElapsed) / 60.0))
                 stats.taskTag = config.currentTaskTag
+                if let matched = lastMatchedTask,
+                   matched.compactDisplayTag() == config.currentTaskTag || stats.canonicalTaskTitle == nil {
+                    stats.canonicalTaskTitle = matched.title
+                }
                 let preBreakSnap = capturePreBreakContextSnapshot(live: live)
                 let segmentAppSeconds = stats.appSeconds
                 let segmentTitles = phaseSanitizedTitles
@@ -680,6 +710,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "duration_s": "\(dur)",
                         "focus_minutes": "\(stats.focusMinutes)",
                         "work_elapsed_s": "\(actualElapsed)",
+                        "app_switches": "\(stats.appSwitches)",
+                        "app_switch_pairs": stats.compactAppSwitchPairsJSON(),
                         "cross_screen_switches": "\(stats.crossScreenSwitches)",
                         "window_actions": "\(stats.windowActions)",
                         "app_seconds": stats.compactAppSecondsJSON()
@@ -687,21 +719,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             case .breakCompleted(let cycles):
                 overlay.dismiss()
-                let resumeCard = handoffService.finalizeCardForResume()
-                handoffService.clearBreakSession()
+                let delivery = handoffService.completeBreakAndDecideDelivery(
+                    idleSeconds: live.idleSeconds,
+                    isAwayPhase: engine.phase == .pausedAway,
+                    now: Date()
+                )
+                let wasDeferred: Bool
+                if case .deferredUntilReturn = delivery {
+                    wasDeferred = true
+                } else {
+                    wasDeferred = false
+                }
                 preBreakCachedSnapshot = nil
                 lastBreakStartedFromFlowGraceAt = nil
                 flowDetector.resetFocusSession()
                 resetPhaseStats()
-                logger.log(event: "break_completed", taskTag: config.currentTaskTag, payload: ["cycles": "\(cycles)"])
-                if let card = resumeCard {
-                    _ = handoffService.outcomeTracker.beginTracking(
-                        card: card,
-                        trigger: "break_completed",
-                        now: nowWall
-                    )
-                    pet.showResumeHandoff(card, duration: BreakContextHandoffService.defaultAutoFadeSeconds)
-                } else {
+                logger.log(
+                    event: "break_completed",
+                    taskTag: config.currentTaskTag,
+                    payload: [
+                        "cycles": "\(cycles)",
+                        "handoff_deferred": wasDeferred ? "true" : "false"
+                    ]
+                )
+                switch delivery {
+                case .presentNow(let card, let trigger):
+                    presentResumeHandoffCard(card, trigger: trigger, nowWall: nowWall)
+                case .deferredUntilReturn:
+                    // User is currently away from desk: suspend silently (no card, no feature_exposed, no 20s timer).
+                    break
+                case .expiredAndDiscarded, .none:
                     pet.showBubble("休息结束！开始新一轮 \(config.workMinutes) 分钟专注")
                 }
             case .pausedForMeeting:
@@ -711,6 +758,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "reason": live.meetingReason ?? "unknown",
                     "front_app": PhaseStats.sanitizeAppName(live.frontmostAppName),
                     "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
+                    "app_switches": "\(stats.appSwitches)",
+                    "app_switch_pairs": stats.compactAppSwitchPairsJSON(),
                     "app_seconds": stats.compactAppSecondsJSON(),
                     "mic_owners": live.busyDecision.micOwnersSummary,
                     "audio_out_owners": live.busyDecision.audioOutOwnersSummary
@@ -732,6 +781,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "segment_id": midFocusTagScheduler.currentSegmentID,
                         "idle_s": "\(Int(round(live.idleSeconds)))",
                         "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
+                        "app_switches": "\(stats.appSwitches)",
+                        "app_switch_pairs": stats.compactAppSwitchPairsJSON(),
                         "app_seconds": stats.compactAppSecondsJSON()
                     ]
                 )
@@ -747,9 +798,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     taskTag: config.currentTaskTag,
                     payload: ["work_elapsed_s": "\(Int(round(engine.workElapsed)))"]
                 )
+                if !live.isMeetingActive && !overlay.isPresented {
+                    if case .presentNow(let card, let trigger) = handoffService.consumePendingHandoffOnUserReturn(now: Date()) {
+                        presentResumeHandoffCard(card, trigger: trigger, nowWall: nowWall)
+                    }
+                }
             case .autoResetAfterNaturalBreak(let secs):
                 let prevElapsed = Int(round(engine.lastResetWorkElapsed))
                 let appJson = stats.compactAppSecondsJSON()
+                let segmentAppSwitches = stats.appSwitches
+                let segmentSwitchPairsJson = stats.compactAppSwitchPairsJSON()
                 let segmentAppSeconds = stats.appSeconds
                 let segmentTitles = phaseSanitizedTitles
                 let segmentTitleWeights = phaseTitleWeights
@@ -777,6 +835,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "segment_id": finalTicket.segmentID,
                         "paused_s": "\(secs)",
                         "work_elapsed_s": "\(prevElapsed)",
+                        "app_switches": "\(segmentAppSwitches)",
+                        "app_switch_pairs": segmentSwitchPairsJson,
                         "app_seconds": appJson
                     ]
                 )
@@ -802,6 +862,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     lastBreakStartedFromFlowGraceAt = nil
                 }
                 handoffService.clearBreakSession()
+                handoffService.clearPendingHandoff()
                 handoffService.outcomeTracker.reset()
                 preBreakCachedSnapshot = nil
                 flowDetector.resetFocusSession()
@@ -811,8 +872,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func presentResumeHandoffCard(_ card: ResumeHandoffCard, trigger: String, nowWall: TimeInterval) {
+        _ = handoffService.outcomeTracker.beginTracking(
+            card: card,
+            trigger: trigger,
+            now: nowWall
+        )
+        pet.showResumeHandoff(card, duration: BreakContextHandoffService.defaultAutoFadeSeconds)
+    }
+
     private func resetPhaseStats() {
-        stats = PhaseStats(taskTag: config.currentTaskTag, focusMinutes: config.workMinutes)
+        let canonical = (lastMatchedTask?.compactDisplayTag() == config.currentTaskTag) ? lastMatchedTask?.title : nil
+        stats = PhaseStats(taskTag: config.currentTaskTag, canonicalTaskTitle: canonical, focusMinutes: config.workMinutes)
+        lastActiveWorkAppName = nil
         phaseSanitizedTitles.removeAll()
         phaseTitleWeights.removeAll()
         phaseWorkspaceWeights.removeAll()
@@ -1069,6 +1141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.config.currentTaskTag = result.tag
                 }
                 self.stats.taskTag = result.tag
+                self.stats.canonicalTaskTitle = result.canonicalTaskTitle
+                self.pet.model.canonicalTaskTitle = result.canonicalTaskTitle
                 self.pet.update(taskTag: result.tag)
                 self.syncPetTaskMetadata(for: result.tag, candidates: activeCandidates)
                 self.menuBar.currentTag = result.tag
@@ -1077,6 +1151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 currentTag: currentTag,
                 lastAutoAdoptedTag: lastAutoTag
             ) && result.tag == currentTag {
+                if let fullTitle = result.canonicalTaskTitle {
+                    self.stats.canonicalTaskTitle = fullTitle
+                    self.pet.model.canonicalTaskTitle = fullTitle
+                }
                 self.syncPetTaskMetadata(for: currentTag, candidates: activeCandidates)
                 self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
             }

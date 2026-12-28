@@ -318,6 +318,70 @@ class NightlyReviewTests(unittest.TestCase):
                 mem_data = json.loads(mem_json.read_text(encoding="utf-8"))
                 self.assertEqual(mem_data["project_time_bill"][0]["tag"], "摄像头功耗优化")
 
+    def test_single_screen_app_switches_and_e2e_noise_filtering(self):
+        records = [
+            {"ts": "2026-12-28T10:00:00+08:00", "event": "app_started", "task_tag": "常规专注", "payload": {"ax_trusted": "true"}},
+            # Synthetic E2E smoke test noise that MUST be filtered out
+            {"ts": "2026-12-28T10:01:00+08:00", "event": "window_snap", "task_tag": "常规专注", "payload": {"app": "e2e_helper", "preset": "left_half"}},
+            {"ts": "2026-12-28T10:01:02+08:00", "event": "focus_other_display", "task_tag": "常规专注", "payload": {"target_app": "e2e_helper"}},
+            # Mid-cycle snapshot (should NOT be double-counted with closing break_started)
+            {
+                "ts": "2026-12-28T10:30:00+08:00",
+                "event": "paused_away",
+                "task_tag": "AI深度协作",
+                "payload": {
+                    "work_elapsed_s": "1200",
+                    "app_switches": "14",
+                    "app_switch_pairs": json.dumps({"ChatGPT -> 企业微信": 7, "e2e_helper -> ChatGPT": 2}, ensure_ascii=False),
+                    "app_seconds": json.dumps({"ChatGPT": 800, "e2e_helper": 10}, ensure_ascii=False),
+                },
+            },
+            # Closing cycle event
+            {
+                "ts": "2026-12-28T11:10:00+08:00",
+                "event": "break_started",
+                "task_tag": "AI深度协作",
+                "payload": {
+                    "work_elapsed_s": "2700",
+                    "app_switches": "42",
+                    "app_switch_pairs": json.dumps({"ChatGPT -> 企业微信": 18, "企业微信 -> ChatGPT": 16, "e2e_helper -> ChatGPT": 3}, ensure_ascii=False),
+                    "app_seconds": json.dumps({"ChatGPT": 1500, "Grok Build": 900, "e2e_helper": 12}, ensure_ascii=False),
+                },
+            },
+            # Ongoing second segment mid-cycle snapshot
+            {
+                "ts": "2026-12-28T11:40:00+08:00",
+                "event": "paused_away",
+                "task_tag": "AI深度协作",
+                "payload": {
+                    "work_elapsed_s": "600",
+                    "app_switches": "8",
+                    "app_switch_pairs": json.dumps({"ChatGPT -> Google Chrome": 5}, ensure_ascii=False),
+                    "app_seconds": json.dumps({"ChatGPT": 400, "Google Chrome": 200}, ensure_ascii=False),
+                },
+            },
+        ]
+        summary = nr.summarize_records("2026-12-28", records)
+        # E2E records stripped -> window_actions_total must be 0, filtered_e2e_records == 2
+        self.assertEqual(summary["filtered_e2e_records"], 2)
+        self.assertEqual(summary["window_actions_total"], 0)
+        # Single-screen app switches = 42 (closing) + 8 (ongoing mid-cycle) = 50 (NO double count with earlier 14!)
+        self.assertEqual(summary["single_screen_app_switches"], 50)
+        # e2e_helper stripped from top_app_minutes & top_app_switch_pairs
+        app_names = [a[0] for a in summary["top_app_minutes"]]
+        self.assertNotIn("e2e_helper", app_names)
+        self.assertIn("ChatGPT", app_names)
+        pair_names = [p[0] for p in summary["top_app_switch_pairs"]]
+        self.assertFalse(any("e2e_helper" in p for p in pair_names))
+        self.assertEqual(summary["top_app_switch_pairs"][0], ["ChatGPT -> 企业微信", 18])
+
+        md = nr.render_markdown(summary)
+        self.assertIn("单屏 App 切换 50 次", md)
+        self.assertIn("跨屏热键切窗 0 次", md)
+        self.assertIn("高频单屏切换路径", md)
+        self.assertIn("ChatGPT -> 企业微信(18)", md)
+        self.assertTrue(any("单屏应用切换" in s for s in summary["local_suggestions"]))
+
 
 if __name__ == "__main__":
     unittest.main()

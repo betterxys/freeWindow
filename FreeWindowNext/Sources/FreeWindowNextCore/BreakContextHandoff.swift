@@ -286,11 +286,13 @@ public struct HandoffRefinementResult: Equatable {
     public let latencyMs: Int
     public let httpStatus: Int?
     public let errorKind: String?
+    public let urlErrorCode: String?
     public let model: String
     public let hindsightUsed: Bool
     public let hindsightLatencyMs: Int
     public let hindsightHits: Int
     public let hindsightErrorKind: String?
+    public let hindsightURLErrorCode: String?
 
     public init(
         card: ResumeHandoffCard,
@@ -298,22 +300,26 @@ public struct HandoffRefinementResult: Equatable {
         latencyMs: Int,
         httpStatus: Int? = nil,
         errorKind: String? = nil,
+        urlErrorCode: String? = nil,
         model: String,
         hindsightUsed: Bool = false,
         hindsightLatencyMs: Int = 0,
         hindsightHits: Int = 0,
-        hindsightErrorKind: String? = nil
+        hindsightErrorKind: String? = nil,
+        hindsightURLErrorCode: String? = nil
     ) {
         self.card = card
         self.usedAI = usedAI
         self.latencyMs = latencyMs
         self.httpStatus = httpStatus
         self.errorKind = errorKind
+        self.urlErrorCode = urlErrorCode
         self.model = model
         self.hindsightUsed = hindsightUsed
         self.hindsightLatencyMs = hindsightLatencyMs
         self.hindsightHits = hindsightHits
         self.hindsightErrorKind = hindsightErrorKind
+        self.hindsightURLErrorCode = hindsightURLErrorCode
     }
 
     /// Sanitized telemetry payload safe for JSONL logs (never includes recall text or secrets).
@@ -332,11 +338,42 @@ public struct HandoffRefinementResult: Equatable {
         if let errorKind, !errorKind.isEmpty {
             dict["error_kind"] = errorKind
         }
+        if let urlErrorCode, !urlErrorCode.isEmpty {
+            dict["url_error_code"] = urlErrorCode
+        }
         if let hindsightErrorKind, !hindsightErrorKind.isEmpty {
             dict["hindsight_error_kind"] = hindsightErrorKind
         }
+        if let hindsightURLErrorCode, !hindsightURLErrorCode.isEmpty {
+            dict["hindsight_url_error_code"] = hindsightURLErrorCode
+        }
         return dict
     }
+}
+
+/// A resume handoff card suspended while the user is away from the desk at `break_completed`.
+public struct PendingResumeHandoff: Equatable {
+    public let card: ResumeHandoffCard
+    public let breakCompletedAt: TimeInterval
+    public let expiresAt: TimeInterval
+
+    public init(card: ResumeHandoffCard, breakCompletedAt: TimeInterval, expiresAt: TimeInterval) {
+        self.card = card
+        self.breakCompletedAt = breakCompletedAt
+        self.expiresAt = expiresAt
+    }
+
+    public func isExpired(at now: TimeInterval) -> Bool {
+        now > expiresAt
+    }
+}
+
+/// Delivery decision when a break finishes or when a previously away user returns to their desk.
+public enum BreakResumeDeliveryDecision: Equatable {
+    case presentNow(card: ResumeHandoffCard, trigger: String)
+    case deferredUntilReturn(pending: PendingResumeHandoff)
+    case expiredAndDiscarded
+    case none
 }
 
 /// Shared behavioral telemetry event matching AI-Native v2 JSONL schema.
@@ -556,6 +593,8 @@ public final class BreakContextHandoffService {
 
     public static let maxTimeoutSeconds: TimeInterval = 8.0
     public static let defaultAutoFadeSeconds: TimeInterval = 45.0
+    public static let defaultAwayIdleThresholdSeconds: TimeInterval = 30.0
+    public static let defaultPendingExpirySeconds: TimeInterval = 45.0 * 60.0
 
     public static let systemPrompt: String =
         "你是极简高效的专注上下文接续助手。根据用户休息前的脱敏工作上下文，只输出1句自然简洁的中文接续提示（不超过36字，格式参考「休息前你在处理X，回来直接接Y」）。如果提供了「用户手动备忘」，必须以该备忘作为回来直接接续的核心动作。只输出JSON {\"headline\":\"...\"}，不要解释、不要多余标点。"
@@ -570,6 +609,7 @@ public final class BreakContextHandoffService {
     private var refinedCard: ResumeHandoffCard?
     private var refinedForNote: String?
     private var generationToken: UInt64 = 0
+    private var pendingHandoff: PendingResumeHandoff?
 
     public init(
         outcomeTracker: HandoffOutcomeTracker = HandoffOutcomeTracker(),
@@ -589,15 +629,12 @@ public final class BreakContextHandoffService {
         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void
     ) {
         let clamped = max(0.5, min(maxTimeoutSeconds, timeout))
-        let cfg = DirectHTTPPolicy.makeSessionConfiguration(
+        DirectHTTPTransport.perform(
+            request: request,
             timeout: clamped,
-            bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: request.url)
+            bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: request.url),
+            completion: completion
         )
-        let session = URLSession(configuration: cfg)
-        session.dataTask(with: request) { data, response, error in
-            defer { session.finishTasksAndInvalidate() }
-            completion(data, response as? HTTPURLResponse, error)
-        }.resume()
     }
 
     public static func buildRequestBody(
@@ -709,6 +746,90 @@ public final class BreakContextHandoffService {
         stateLock.unlock()
     }
 
+    public var pendingResumeHandoff: PendingResumeHandoff? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingHandoff
+    }
+
+    /// Evaluates whether the user is currently away at `break_completed`.
+    /// When away (`isAwayPhase || idleSeconds >= awayIdleThresholdSeconds`), suspends the handoff card
+    /// without exposing it or starting the 20s natural-return timer until the user returns to the desk.
+    public func completeBreakAndDecideDelivery(
+        idleSeconds: TimeInterval,
+        isAwayPhase: Bool = false,
+        now: Date = Date(),
+        awayIdleThresholdSeconds: TimeInterval = defaultAwayIdleThresholdSeconds,
+        expirySeconds: TimeInterval = defaultPendingExpirySeconds
+    ) -> BreakResumeDeliveryDecision {
+        guard let card = finalizeCardForResume(now: now) else {
+            clearBreakSession()
+            return .none
+        }
+        clearBreakSession()
+
+        let shouldDefer = isAwayPhase || idleSeconds >= awayIdleThresholdSeconds
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if shouldDefer {
+            let nowWall = now.timeIntervalSince1970
+            let pending = PendingResumeHandoff(
+                card: card,
+                breakCompletedAt: nowWall,
+                expiresAt: nowWall + max(1.0, expirySeconds)
+            )
+            pendingHandoff = pending
+            return .deferredUntilReturn(pending: pending)
+        }
+        pendingHandoff = nil
+        return .presentNow(card: card, trigger: "break_completed")
+    }
+
+    /// Consumes a suspended handoff card when the user returns to their desk (`resumed_working`).
+    /// Silently discards expired cards (> `expirySeconds`, default 45 min) without emitting `feature_exposed`/`feature_ignored`.
+    public func consumePendingHandoffOnUserReturn(now: Date = Date()) -> BreakResumeDeliveryDecision {
+        stateLock.lock()
+        guard let pending = pendingHandoff else {
+            stateLock.unlock()
+            return .none
+        }
+        pendingHandoff = nil
+        stateLock.unlock()
+
+        let nowWall = now.timeIntervalSince1970
+        if pending.isExpired(at: nowWall) {
+            return .expiredAndDiscarded
+        }
+        let refreshedCard = ResumeHandoffCard(
+            headline: pending.card.headline,
+            targetAppName: pending.card.targetAppName,
+            targetBundleID: pending.card.targetBundleID,
+            createdAt: now,
+            usedAI: pending.card.usedAI,
+            usedUserNote: pending.card.usedUserNote,
+            sourceTaskTag: pending.card.sourceTaskTag
+        )
+        return .presentNow(card: refreshedCard, trigger: "resumed_working")
+    }
+
+    @discardableResult
+    public func discardExpiredPendingHandoffIfNeeded(now: Date = Date()) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let pending = pendingHandoff else { return false }
+        if pending.isExpired(at: now.timeIntervalSince1970) {
+            pendingHandoff = nil
+            return true
+        }
+        return false
+    }
+
+    public func clearPendingHandoff() {
+        stateLock.lock()
+        pendingHandoff = nil
+        stateLock.unlock()
+    }
+
     /// One-shot asynchronous refinement with optional read-only Hindsight recall (<=2.5s),
     /// <= 8s hard timeout on LLM refinement, and automatic local fallback.
     public func refineCard(
@@ -769,8 +890,9 @@ public final class BreakContextHandoffService {
         let hsLatency = hindsightOutcome?.latencyMs ?? 0
         let hsHits = hindsightOutcome?.hits ?? snapshot.hindsightSnippets.count
         let hsError = hindsightOutcome?.errorKind
+        let hsURLErrorCode = hindsightOutcome?.urlErrorCode
 
-        func finishFallback(httpStatus: Int? = nil, errorKind: String) {
+        func finishFallback(httpStatus: Int? = nil, errorKind: String, urlErrorCode: String? = nil) {
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
             let fallback = Self.buildLocalFallbackCard(from: snapshot, now: now)
             completion(
@@ -780,11 +902,13 @@ public final class BreakContextHandoffService {
                     latencyMs: ms,
                     httpStatus: httpStatus,
                     errorKind: errorKind,
+                    urlErrorCode: urlErrorCode,
                     model: model,
                     hindsightUsed: hsUsed,
                     hindsightLatencyMs: hsLatency,
                     hindsightHits: hsHits,
-                    hindsightErrorKind: hsError
+                    hindsightErrorKind: hsError,
+                    hindsightURLErrorCode: hsURLErrorCode
                 )
             )
         }
@@ -817,9 +941,9 @@ public final class BreakContextHandoffService {
         req.httpBody = httpBody
 
         transport(req, clampedTimeout) { data, http, error in
-            if let err = error as NSError? {
-                let kind = (err.code == NSURLErrorTimedOut) ? "timeout" : "network_error"
-                finishFallback(errorKind: kind)
+            if let error {
+                let classified = DirectHTTPErrorClassifier.classify(error)
+                finishFallback(errorKind: classified.errorKind, urlErrorCode: classified.telemetryCode)
                 return
             }
             guard let http else {
@@ -859,11 +983,13 @@ public final class BreakContextHandoffService {
                     latencyMs: ms,
                     httpStatus: http.statusCode,
                     errorKind: nil,
+                    urlErrorCode: nil,
                     model: model,
                     hindsightUsed: hsUsed,
                     hindsightLatencyMs: hsLatency,
                     hindsightHits: hsHits,
-                    hindsightErrorKind: hsError
+                    hindsightErrorKind: hsError,
+                    hindsightURLErrorCode: hsURLErrorCode
                 )
             )
         }

@@ -361,6 +361,60 @@ class RhythmMemoryTests(unittest.TestCase):
                 loaded = json.loads(out_json.read_text(encoding="utf-8"))
                 self.assertEqual(loaded["morning_tip"], "上午9-11点留给深度开发，14点前后先静音IM减少切屏。")
 
+    def test_single_screen_switches_and_e2e_noise_filtering(self):
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = pathlib.Path(td) / "logs"
+            logs_dir.mkdir(parents=True)
+            events = [
+                # E2E noise must NOT inflate switches or top apps
+                {"ts": "2026-12-28T10:05:00+08:00", "event": "window_snap", "task_tag": "常规专注", "payload": {"app": "e2e_helper"}},
+                {"ts": "2026-12-28T10:05:01+08:00", "event": "focus_other_display", "task_tag": "常规专注", "payload": {"target_app": "e2e_helper"}},
+                {"ts": "2026-12-28T10:05:02+08:00", "event": "quick_switch_pick", "task_tag": "常规专注", "payload": {"target_app": "e2e_helper"}},
+                # Mid-cycle snapshot + closing cycle (must not double-count app_switches)
+                {
+                    "ts": "2026-12-28T10:30:00+08:00",
+                    "event": "paused_away",
+                    "task_tag": "AI深度协作",
+                    "payload": {
+                        "work_elapsed_s": "1200",
+                        "app_switches": "10",
+                        "app_switch_pairs": json.dumps({"ChatGPT -> Grok Build": 6, "e2e_helper -> ChatGPT": 4}, ensure_ascii=False),
+                        "app_seconds": json.dumps({"ChatGPT": 900, "e2e_helper": 15}, ensure_ascii=False),
+                    },
+                },
+                {
+                    "ts": "2026-12-28T10:55:00+08:00",
+                    "event": "break_started",
+                    "task_tag": "AI深度协作",
+                    "payload": {
+                        "work_elapsed_s": "2700",
+                        "app_switches": "28",
+                        "app_switch_pairs": json.dumps({"ChatGPT -> Grok Build": 12, "Grok Build -> ChatGPT": 10}, ensure_ascii=False),
+                        "app_seconds": json.dumps({"ChatGPT": 1600, "Grok Build": 1100, "e2e_helper": 15}, ensure_ascii=False),
+                    },
+                },
+            ]
+            (logs_dir / "2026-12-28.jsonl").write_text(
+                "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n",
+                encoding="utf-8",
+            )
+            stats = rm.aggregate_rhythm_window(
+                logs_dir=logs_dir,
+                days=7,
+                end_date=datetime.date(2026, 12, 28),
+            )
+            self.assertEqual(stats["filtered_e2e_records"], 3)
+            self.assertEqual(stats["cross_screen_switches_total"], 0)
+            self.assertEqual(stats["single_screen_app_switches_total"], 28)
+            self.assertNotIn("e2e_helper", [a[0] for a in stats["top_app_minutes"]])
+            self.assertEqual(stats["top_app_switch_pairs"][0], ["ChatGPT -> Grok Build", 12])
+            self.assertIn(10, stats["target_high_interrupt_hours"])
+
+            md = rm.render_rhythm_markdown({**stats, "generated_at": "2026-12-28T21:30:00+08:00", "used_ai": False, "morning_tip": "测试策略"})
+            self.assertIn("单屏 App 切换 28 次", md)
+            self.assertIn("跨屏热键切窗 0 次", md)
+            self.assertIn("ChatGPT -> Grok Build(12)", md)
+
 
 if __name__ == "__main__":
     unittest.main()

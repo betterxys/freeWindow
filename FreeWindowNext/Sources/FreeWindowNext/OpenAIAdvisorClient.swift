@@ -8,6 +8,7 @@ struct OpenAIAdviceResult {
     let latencyMs: Int
     let httpStatus: Int?
     let errorKind: String?
+    let urlErrorCode: String?
     let model: String
 }
 
@@ -79,7 +80,7 @@ final class OpenAIAdvisorClient {
         let model = config.openAIModel.isEmpty ? "gpt-4o-mini" : config.openAIModel
         let startedAt = Date()
 
-        func finishFallback(httpStatus: Int? = nil, errorKind: String) {
+        func finishFallback(httpStatus: Int? = nil, errorKind: String, urlErrorCode: String? = nil) {
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))
             let res = OpenAIAdviceResult(
                 advice: stats.localFallbackAdvice(),
@@ -87,6 +88,7 @@ final class OpenAIAdvisorClient {
                 latencyMs: ms,
                 httpStatus: httpStatus,
                 errorKind: errorKind,
+                urlErrorCode: urlErrorCode,
                 model: model
             )
             DispatchQueue.main.async { completion(res) }
@@ -124,20 +126,18 @@ final class OpenAIAdvisorClient {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.httpBody = httpBody
 
-        let sessionCfg = DirectHTTPPolicy.makeSessionConfiguration(
-            timeout: min(8.0, timeoutSeconds),
+        let clampedTimeout = min(8.0, timeoutSeconds)
+        DirectHTTPTransport.perform(
+            request: req,
+            timeout: clampedTimeout,
             bypassProxy: DirectHTTPPolicy.shouldBypassProxy(for: url)
-        )
-        let session = URLSession(configuration: sessionCfg)
-
-        session.dataTask(with: req) { data, response, error in
-            defer { session.finishTasksAndInvalidate() }
-            if let err = error as NSError? {
-                let kind = (err.code == NSURLErrorTimedOut) ? "timeout" : "network_error"
-                finishFallback(errorKind: kind)
+        ) { data, http, error in
+            if let error {
+                let classified = DirectHTTPErrorClassifier.classify(error)
+                finishFallback(errorKind: classified.errorKind, urlErrorCode: classified.telemetryCode)
                 return
             }
-            guard let http = response as? HTTPURLResponse else {
+            guard let http else {
                 finishFallback(errorKind: "invalid_response")
                 return
             }
@@ -173,9 +173,10 @@ final class OpenAIAdvisorClient {
                 latencyMs: ms,
                 httpStatus: http.statusCode,
                 errorKind: nil,
+                urlErrorCode: nil,
                 model: model
             )
             DispatchQueue.main.async { completion(res) }
-        }.resume()
+        }
     }
 }

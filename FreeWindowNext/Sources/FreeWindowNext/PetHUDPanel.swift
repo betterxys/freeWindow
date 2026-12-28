@@ -19,6 +19,7 @@ final class PetHUDModel: ObservableObject {
     @Published var taskTag: String = "常规专注"
     @Published var isElapsedTime: Bool = false
     @Published var taskMetadata: PetHUDTaskMetadata? = nil
+    @Published var canonicalTaskTitle: String? = nil
     @Published var bubbleText: String? = nil
     @Published var showWarningSnooze: Bool = false
     @Published var resumeHandoffCard: ResumeHandoffCard? = nil
@@ -426,6 +427,7 @@ private struct PetHUDView: View {
                             .foregroundColor(Color(red: 0.80, green: 0.85, blue: 0.92))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                            .help(model.canonicalTaskTitle ?? model.taskTag)
                     }
                 }
                 .frame(width: textColumnWidth, alignment: .leading)

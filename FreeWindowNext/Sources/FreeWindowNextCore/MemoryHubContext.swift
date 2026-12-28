@@ -45,23 +45,99 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
     }
 
     /// Compact <=12-char display tag suitable for FreeWindowNext UI & PetHUD.
+    /// Truncates strictly at semantic word boundaries (Chinese/English via `CFStringTokenizer`)
+    /// so titles like `"Agent 高打断用户个性化实验"` become `"Agent 高打断用户"` instead of `"Agent 高打断用户个"`.
     public func compactDisplayTag(maxLength: Int = 12) -> String {
         let candidateTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !candidateTitle.isEmpty {
-            if candidateTitle.count <= maxLength {
-                return candidateTitle
-            }
-            let clipped = String(candidateTitle.prefix(maxLength))
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            if clipped.count >= 2 {
-                return clipped
+            let abbreviated = Self.abbreviateAtSemanticBoundary(candidateTitle, maxLength: maxLength)
+            if abbreviated.count >= 2 {
+                return abbreviated
             }
         }
         let proj = project.trimmingCharacters(in: .whitespacesAndNewlines)
         if !proj.isEmpty {
-            return String(proj.prefix(maxLength))
+            return Self.abbreviateAtSemanticBoundary(proj, maxLength: maxLength)
         }
         return String(id.prefix(maxLength))
+    }
+
+    private static let trailingConnectorTokens: Set<String> = [
+        "与", "和", "的", "及", "或", "在", "对", "为", "中", "以", "把", "被", "让", "由", "向",
+        "and", "or", "of", "for", "to", "in", "on", "with", "the", "a", "an",
+    ]
+
+    /// Abbreviates `raw` to at most `maxLength` characters along semantic word boundaries
+    /// (preserving natural spacing between English/Chinese tokens and stripping dangling connectors).
+    public static func abbreviateAtSemanticBoundary(_ raw: String, maxLength: Int = 12) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        guard maxLength > 0 else { return "" }
+        if collapsed.count <= maxLength {
+            return collapsed
+        }
+
+        let nsText = collapsed as NSString
+        let cfText = collapsed as CFString
+        let fullRange = CFRange(location: 0, length: nsText.length)
+        let locale = Locale(identifier: "zh_CN") as CFLocale
+
+        var tokens: [(text: String, range: NSRange)] = []
+        if let tokenizer = CFStringTokenizerCreate(
+            kCFAllocatorDefault,
+            cfText,
+            fullRange,
+            kCFStringTokenizerUnitWord,
+            locale
+        ) {
+            var tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
+            while tokenType != [] {
+                let r = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+                if r.location != kCFNotFound, r.length > 0 {
+                    let nsRange = NSRange(location: r.location, length: r.length)
+                    let tokenText = nsText.substring(with: nsRange)
+                    tokens.append((tokenText, nsRange))
+                }
+                tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
+            }
+        }
+
+        var selected: [(text: String, range: NSRange)] = []
+        if !tokens.isEmpty {
+            for token in tokens {
+                let candidateEnd = token.range.location + token.range.length
+                let candidateSlice = nsText.substring(to: candidateEnd)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if candidateSlice.count <= maxLength {
+                    selected.append(token)
+                } else {
+                    break
+                }
+            }
+
+            // Drop trailing dangling 1-word connectors (e.g. "与", "和", "的", "and") if we still have >=2 chars.
+            while selected.count > 1,
+                  let last = selected.last,
+                  trailingConnectorTokens.contains(last.text.lowercased()) {
+                selected.removeLast()
+            }
+
+            if let last = selected.last {
+                let endLoc = last.range.location + last.range.length
+                let assembled = nsText.substring(to: endLoc)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if assembled.count >= 2 && assembled.count <= maxLength {
+                    return assembled
+                }
+            }
+        }
+
+        // Fallback when the very first token itself exceeds `maxLength` (e.g. a long CamelCase identifier).
+        let hardClipped = String(collapsed.prefix(maxLength))
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        return hardClipped.isEmpty ? String(collapsed.prefix(maxLength)) : hardClipped
     }
 
     public func promptLine() -> String {
@@ -287,7 +363,8 @@ public final class MemoryHubContextLoader {
 /// Deterministic local matcher mapping sanitized work-segment signals to Memory Hub canonical tasks.
 public enum MemoryHubTaskMatcher {
     private static let genericSignalStopWords: Set<String> = [
-        "cursor", "xcode", "code", "chrome", "safari", "terminal", "iterm",
+        "cursor", "windsurf", "xcode", "code", "chrome", "safari", "terminal", "iterm",
+        "chatgpt", "grokbuild", "grok", "claude", "codex", "perplexity",
         "work", "task", "issue", "project", "doc", "docs", "test", "tests",
         "main", "index", "readme", "config", "json", "swift", "python",
         "文档", "任务", "项目", "问题", "测试", "评审", "开发", "调试", "讨论", "常规专注",
@@ -458,7 +535,8 @@ public enum WorkspaceContextExtractor {
         "desktop", "documents", "downloads", "library", "applications", "tmp", "var", "etc",
         "bin", "sbin", "usr", "private", "volumes", "sources", "scripts", "tests", "dist", "build",
         "zsh", "bash", "sh", "fish", "tmux", "vim", "nvim", "node", "python", "python3",
-        "cursor", "xcode", "visual studio code", "vs code", "terminal", "iterm", "iterm2", "warp", "ghostty",
+        "cursor", "windsurf", "xcode", "visual studio code", "vs code", "terminal", "iterm", "iterm2", "warp", "ghostty",
+        "chatgpt", "grok build", "grok", "claude", "codex", "perplexity",
     ]
 
     /// Extracts a single sanitized workspace / repo name from an optional AXDocument path/URL and window title.
@@ -614,9 +692,10 @@ public enum WorkspaceContextExtractor {
 
     private static func isDevOrTerminalApp(_ lower: String) -> Bool {
         let keywords = [
-            "cursor", "xcode", "visual studio code", "vs code", "code",
+            "cursor", "windsurf", "xcode", "visual studio code", "vs code", "code",
             "intellij", "pycharm", "goland", "webstorm", "clion", "zed",
             "terminal", "终端", "iterm", "warp", "alacritty", "kitty", "ghostty", "hyper",
+            "chatgpt", "grok build", "grok", "claude", "codex", "perplexity",
         ]
         return keywords.contains { lower.contains($0) }
     }

@@ -149,12 +149,14 @@ def _parse_app_seconds(raw: Any) -> Dict[str, int]:
     if not raw:
         return {}
     if isinstance(raw, dict):
-        return {str(k): _safe_int(v) for k, v in raw.items() if _safe_int(v) > 0}
+        parsed = {str(k): _safe_int(v) for k, v in raw.items() if _safe_int(v) > 0}
+        return memory_integrations.strip_e2e_noise_from_app_map(parsed)
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
-                return {str(k): _safe_int(v) for k, v in parsed.items() if _safe_int(v) > 0}
+                cleaned = {str(k): _safe_int(v) for k, v in parsed.items() if _safe_int(v) > 0}
+                return memory_integrations.strip_e2e_noise_from_app_map(cleaned)
         except Exception:
             return {}
     return {}
@@ -340,7 +342,8 @@ def compute_day_task_segments(records: list) -> Tuple[List[dict], dict]:
         max_mid_canonical_project = None
         max_mid_match_source = None
 
-    for r in records:
+    clean_records, _ = memory_integrations.filter_e2e_noise_records(records)
+    for r in clean_records:
         ev = r.get("event", "")
         payload = r.get("payload") or {}
         dt = parse_iso_to_local(r.get("ts"))
@@ -738,6 +741,7 @@ def aggregate_rhythm_window(
     hour_focus_seconds: Dict[int, float] = collections.defaultdict(float)
     hour_full_cycles: Dict[int, int] = collections.defaultdict(int)
     hour_switches: Dict[int, int] = collections.defaultdict(int)
+    hour_app_switches: Dict[int, float] = collections.defaultdict(float)
     hour_interrupt_weight: Dict[int, float] = collections.defaultdict(float)
     hour_interrupt_raw: Dict[int, int] = collections.defaultdict(int)
     hour_posture_alerts: Dict[int, int] = collections.defaultdict(int)
@@ -747,6 +751,10 @@ def aggregate_rhythm_window(
     interrupt_source_hours: Dict[str, Dict[int, int]] = collections.defaultdict(collections.Counter)
     posture_issue_counts: Dict[str, int] = collections.Counter()
     total_app_seconds: Dict[str, int] = collections.Counter()
+    total_app_switch_pairs: Dict[str, int] = collections.Counter()
+    total_single_screen_app_switches = 0
+    total_cross_screen_switches = 0
+    filtered_e2e_records = 0
 
     all_task_entries: List[dict] = []
     agg_auto_stats = {
@@ -768,7 +776,9 @@ def aggregate_rhythm_window(
         log_path = logs_dir / f"{ds}.jsonl"
         if not log_path.exists():
             continue
-        records = parse_jsonl(log_path)
+        raw_records = parse_jsonl(log_path)
+        records, day_filtered_e2e = memory_integrations.filter_e2e_noise_records(raw_records)
+        filtered_e2e_records += day_filtered_e2e
         if not records:
             continue
         analyzed_dates.append(ds)
@@ -788,9 +798,16 @@ def aggregate_rhythm_window(
             for h, sec in distributed.items():
                 hour_focus_seconds[h] += sec
 
-        # App seconds without double-counting mid-cycle snapshots
+        # App seconds & single-screen app switches without double-counting mid-cycle snapshots
         day_app_closing: Dict[str, int] = collections.Counter()
         day_app_mid: Dict[str, int] = {}
+        day_pairs_closing: Dict[str, int] = collections.Counter()
+        day_pairs_mid: Dict[str, int] = {}
+        day_app_sw_closing = 0
+        day_app_sw_mid = 0
+        day_app_sw_mid_dt: Optional[datetime.datetime] = None
+        day_app_sw_mid_elapsed = 0
+        day_app_sw_mid_hour: Optional[int] = None
 
         for r in records:
             ev = r.get("event", "")
@@ -799,13 +816,39 @@ def aggregate_rhythm_window(
             hour = dt.hour if dt is not None else None
             elapsed = max(0, _safe_int(payload.get("work_elapsed_s"), 0))
             app_map = _parse_app_seconds(payload.get("app_seconds"))
+            app_sw = max(0, _safe_int(payload.get("app_switches"), 0))
+            pairs_map = memory_integrations.parse_app_switch_pairs(payload.get("app_switch_pairs"))
 
             if ev in CYCLE_CLOSING_EVENTS:
                 for k, v in app_map.items():
                     day_app_closing[k] += v
+                for k, v in pairs_map.items():
+                    day_pairs_closing[k] += v
+                if app_sw > 0:
+                    day_app_sw_closing += app_sw
+                    dist = _distribute_seconds_across_hours(dt, max(60, elapsed), hour)
+                    dist_total = sum(dist.values())
+                    if dist_total > 0:
+                        for h, sec in dist.items():
+                            hour_app_switches[h] += app_sw * (sec / dist_total)
+                    elif hour is not None:
+                        hour_app_switches[hour] += app_sw
                 day_app_mid = {}
-            elif app_map:
-                day_app_mid = app_map
+                day_pairs_mid = {}
+                day_app_sw_mid = 0
+                day_app_sw_mid_dt = None
+                day_app_sw_mid_elapsed = 0
+                day_app_sw_mid_hour = None
+            else:
+                if app_map:
+                    day_app_mid = app_map
+                if pairs_map:
+                    day_pairs_mid = pairs_map
+                if app_sw > day_app_sw_mid:
+                    day_app_sw_mid = app_sw
+                    day_app_sw_mid_dt = dt
+                    day_app_sw_mid_elapsed = elapsed
+                    day_app_sw_mid_hour = hour
 
             if ev == "break_started" and elapsed >= FULL_FOCUS_THRESHOLD_SECONDS:
                 total_full_cycles += 1
@@ -814,6 +857,7 @@ def aggregate_rhythm_window(
 
             if ev in SWITCH_EVENTS and hour is not None:
                 hour_switches[hour] += 1
+                total_cross_screen_switches += 1
                 if ev == "quick_switch_cancelled":
                     src = _normalize_interrupt_source(ev, payload)
                     interrupt_source_counts[src] += 1
@@ -843,6 +887,23 @@ def aggregate_rhythm_window(
             total_app_seconds[k] += v
         for k, v in day_app_mid.items():
             total_app_seconds[k] += v
+        for k, v in day_pairs_closing.items():
+            total_app_switch_pairs[k] += v
+        for k, v in day_pairs_mid.items():
+            total_app_switch_pairs[k] += v
+        if day_app_sw_mid > 0:
+            dist = _distribute_seconds_across_hours(
+                day_app_sw_mid_dt,
+                max(60, day_app_sw_mid_elapsed),
+                day_app_sw_mid_hour,
+            )
+            dist_total = sum(dist.values())
+            if dist_total > 0:
+                for h, sec in dist.items():
+                    hour_app_switches[h] += day_app_sw_mid * (sec / dist_total)
+            elif day_app_sw_mid_hour is not None:
+                hour_app_switches[day_app_sw_mid_hour] += day_app_sw_mid
+        total_single_screen_app_switches += day_app_sw_closing + day_app_sw_mid
 
     days_count = len(analyzed_dates)
     total_focus_minutes = round(sum(e["seconds"] for e in all_task_entries) / 60.0, 1)
@@ -854,6 +915,7 @@ def aggregate_rhythm_window(
         cycles = hour_full_cycles.get(h, 0)
         intr = hour_interrupt_raw.get(h, 0)
         sw = hour_switches.get(h, 0)
+        app_sw = int(round(hour_app_switches.get(h, 0.0)))
         if f_min >= 1.0 or cycles > 0:
             score = round(f_min + cycles * 25.0 - hour_interrupt_weight.get(h, 0.0) * 3.0, 1)
             hourly_focus_profile.append({
@@ -863,6 +925,7 @@ def aggregate_rhythm_window(
                 "full_cycles": cycles,
                 "interrupts": intr,
                 "switches": sw,
+                "app_switches": app_sw,
                 "score": score,
             })
     hourly_focus_profile.sort(key=lambda x: (-x["score"], -x["focus_minutes"], x["hour"]))
@@ -873,9 +936,10 @@ def aggregate_rhythm_window(
     for h in range(24):
         iw = hour_interrupt_weight.get(h, 0.0)
         sw = hour_switches.get(h, 0)
-        if iw > 0 or sw >= 3:
-            sc = round(iw * 3.0 + sw * 0.5, 1)
-            interrupt_hour_scores.append((sc, hour_interrupt_raw.get(h, 0), sw, h))
+        app_sw = int(round(hour_app_switches.get(h, 0.0)))
+        if iw > 0 or sw >= 3 or app_sw >= 20:
+            sc = round(iw * 3.0 + sw * 0.5 + (app_sw * 0.1 if app_sw >= 20 else 0.0), 1)
+            interrupt_hour_scores.append((sc, hour_interrupt_raw.get(h, 0), sw + app_sw, h))
     interrupt_hour_scores.sort(key=lambda t: (-t[0], -t[1], -t[2], t[3]))
     high_interrupt_hours = [t[3] for t in interrupt_hour_scores[:3]]
     target_high_interrupt_hours = sorted(high_interrupt_hours)
@@ -896,6 +960,15 @@ def aggregate_rhythm_window(
         str(h): round(hour_switches.get(h, 0) / max(1, days_count), 2)
         for h in target_high_interrupt_hours
     }
+    baseline_hourly_app_switches = {
+        str(h): round(hour_app_switches.get(h, 0.0) / max(1, days_count), 2)
+        for h in target_high_interrupt_hours
+    }
+    top_app_switch_pairs = [
+        [pair, cnt]
+        for pair, cnt in total_app_switch_pairs.most_common(5)
+        if cnt > 0
+    ]
 
     # 3) Posture / sedentary risk hours
     posture_candidates = []
@@ -939,14 +1012,19 @@ def aggregate_rhythm_window(
         "days_analyzed": days_count,
         "analyzed_dates": analyzed_dates,
         "total_events": total_events,
+        "filtered_e2e_records": filtered_e2e_records,
         "total_focus_minutes": total_focus_minutes,
         "completed_full_focus_cycles": total_full_cycles,
+        "single_screen_app_switches_total": total_single_screen_app_switches,
+        "cross_screen_switches_total": total_cross_screen_switches,
+        "top_app_switch_pairs": top_app_switch_pairs,
         "best_focus_hours": best_focus_hours,
         "hourly_focus_profile": hourly_focus_profile[:8],
         "high_interrupt_hours": high_interrupt_hours,
         "target_high_interrupt_hours": target_high_interrupt_hours,
         "top_interrupt_sources": top_interrupt_sources,
         "baseline_hourly_switches": baseline_hourly_switches,
+        "baseline_hourly_app_switches": baseline_hourly_app_switches,
         "posture_risk_hours": posture_risk_hours,
         "posture_issue_counts": dict(posture_issue_counts),
         "project_time_bill": project_time_bill,
@@ -995,6 +1073,9 @@ def build_rhythm_ai_payload(stats: dict, model: str) -> dict:
         "days_analyzed": stats["days_analyzed"],
         "total_focus_minutes": stats["total_focus_minutes"],
         "completed_full_focus_cycles": stats["completed_full_focus_cycles"],
+        "single_screen_app_switches_total": stats.get("single_screen_app_switches_total", 0),
+        "cross_screen_switches_total": stats.get("cross_screen_switches_total", 0),
+        "top_app_switch_pairs": stats.get("top_app_switch_pairs", [])[:4],
         "best_focus_hours": [format_hour_slot(h) for h in stats["best_focus_hours"]],
         "target_high_interrupt_hours": [format_hour_slot(h) for h in stats["target_high_interrupt_hours"]],
         "top_interrupt_sources": stats["top_interrupt_sources"][:4],
@@ -1218,20 +1299,24 @@ def render_rhythm_markdown(memory: dict) -> str:
         f"- **更新时间**：`{memory.get('generated_at', '')}`",
         f"- **统计窗口**：`{dr.get('start', '')}` ~ `{dr.get('end', '')}`（有效日志 {memory.get('days_analyzed', 0)} 天，共 {memory.get('total_events', 0)} 条事件）",
         f"- **累计有效专注**：{memory.get('total_focus_minutes', 0)} 分钟（完整 45 分钟专注 {memory.get('completed_full_focus_cycles', 0)} 次）",
+        f"- **累计切换概况**：单屏 App 切换 {memory.get('single_screen_app_switches_total', 0)} 次，跨屏热键切窗 {memory.get('cross_screen_switches_total', 0)} 次",
         f"- **生成模式**：{'AI（' + str((memory.get('ai_meta') or {}).get('model', '')) + '）' if memory.get('used_ai') else '本地规则降级'}",
         "",
         "## 次日桌宠早间一句策略",
         f"> {memory.get('morning_tip', '')}",
         "",
-        f"- **行为验收目标高打断小时**：`{memory.get('target_high_interrupt_hours', [])}`（基线日均切屏：`{json.dumps(memory.get('baseline_hourly_switches', {}), ensure_ascii=False)}`）",
+        f"- **行为验收目标高打断小时**：`{memory.get('target_high_interrupt_hours', [])}`（基线日均跨屏热键：`{json.dumps(memory.get('baseline_hourly_switches', {}), ensure_ascii=False)}`，基线日均单屏切换：`{json.dumps(memory.get('baseline_hourly_app_switches', {}), ensure_ascii=False)}`）",
         "",
         "## 1. 最佳深度专注时段",
         f"- **推荐黄金时段**：{format_hour_list(memory.get('best_focus_hours') or [])}",
     ]
     for item in (memory.get("hourly_focus_profile") or [])[:5]:
         lines.append(
-            f"  - `{item['label']}`：有效专注 {item['focus_minutes']}m，完整周期 {item['full_cycles']} 次，打断 {item['interrupts']} 次，切屏 {item['switches']} 次"
+            f"  - `{item['label']}`：有效专注 {item['focus_minutes']}m，完整周期 {item['full_cycles']} 次，打断 {item['interrupts']} 次，单屏切换 {item.get('app_switches', 0)} 次，跨屏热键 {item['switches']} 次"
         )
+    if memory.get("top_app_switch_pairs"):
+        pairs_str = "、".join(f"{p}({c})" for p, c in memory["top_app_switch_pairs"][:5])
+        lines.append(f"- **高频单屏切换路径**：{pairs_str}")
 
     lines.extend([
         "",

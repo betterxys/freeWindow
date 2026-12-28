@@ -43,9 +43,12 @@ private struct BreakOverlayView: View {
                 if isPrimaryScreen {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("本轮专注复盘（任务：\(PhaseStats.sanitizeTaskTag(model.stats.taskTag))）")
+                            let displayTag = PhaseStats.sanitizeTaskTag(model.stats.taskTag)
+                            let fullTitle = model.stats.canonicalTaskTitle.map { PhaseStats.sanitizeTaskTag($0) }
+                            Text("本轮专注复盘（任务：\(displayTag)）")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(.white)
+                                .help(fullTitle ?? displayTag)
                             Spacer()
                             Text(model.usedAI ? "AI 建议" : "本地统计汇总")
                                 .font(.system(size: 11, weight: .medium))
@@ -56,9 +59,10 @@ private struct BreakOverlayView: View {
                                 .cornerRadius(6)
                         }
 
-                        HStack(spacing: 18) {
+                        HStack(spacing: 14) {
                             statPill("专注时长", "\(model.stats.focusMinutes)m")
-                            statPill("跨屏切窗", "\(model.stats.crossScreenSwitches) 次")
+                            statPill("单屏切换", "\(model.stats.appSwitches) 次")
+                            statPill("跨屏热键", "\(model.stats.crossScreenSwitches) 次")
                             statPill("窗口排布", "\(model.stats.windowActions) 次")
                             statPill("坐姿提醒", "\(model.stats.postureAlerts) 次")
                         }
