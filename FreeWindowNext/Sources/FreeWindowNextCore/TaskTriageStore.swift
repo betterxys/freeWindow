@@ -2,6 +2,7 @@ import Foundation
 
 /// Local triage action type performed inline on a candidate card or planner row.
 public enum TaskTriageActionKind: String, Codable, Sendable {
+    case promote = "promote"
     case complete = "complete"
     case snoozeToday = "snooze_today"
     case archive = "archive"
@@ -122,6 +123,8 @@ public struct DailyTaskPlan: Codable, Equatable, Sendable {
     public var activeTaskLabel: String?
     /// High-priority / newly discovered task IDs already surfaced or acknowledged today.
     public var seenHighPriorityIDs: [String]
+    /// Set to `true` when the previously active focus task was completed/archived/snoozed so the next cycle prompts.
+    public var activeTaskWasCleared: Bool
 
     public init(
         dayKey: String,
@@ -130,7 +133,8 @@ public struct DailyTaskPlan: Codable, Equatable, Sendable {
         morningPlannerShownDayKey: String? = nil,
         activeTaskID: String? = nil,
         activeTaskLabel: String? = nil,
-        seenHighPriorityIDs: [String] = []
+        seenHighPriorityIDs: [String] = [],
+        activeTaskWasCleared: Bool = false
     ) {
         self.dayKey = dayKey
         self.orderedTaskIDs = orderedTaskIDs
@@ -139,10 +143,89 @@ public struct DailyTaskPlan: Codable, Equatable, Sendable {
         self.activeTaskID = activeTaskID
         self.activeTaskLabel = activeTaskLabel
         self.seenHighPriorityIDs = seenHighPriorityIDs
+        self.activeTaskWasCleared = activeTaskWasCleared
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case dayKey, orderedTaskIDs, confirmedAtISO, morningPlannerShownDayKey
+        case activeTaskID, activeTaskLabel, seenHighPriorityIDs, activeTaskWasCleared
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.dayKey = try c.decode(String.self, forKey: .dayKey)
+        self.orderedTaskIDs = (try? c.decodeIfPresent([String].self, forKey: .orderedTaskIDs)) ?? []
+        self.confirmedAtISO = try? c.decodeIfPresent(String.self, forKey: .confirmedAtISO)
+        self.morningPlannerShownDayKey = try? c.decodeIfPresent(String.self, forKey: .morningPlannerShownDayKey)
+        self.activeTaskID = try? c.decodeIfPresent(String.self, forKey: .activeTaskID)
+        self.activeTaskLabel = try? c.decodeIfPresent(String.self, forKey: .activeTaskLabel)
+        self.seenHighPriorityIDs = (try? c.decodeIfPresent([String].self, forKey: .seenHighPriorityIDs)) ?? []
+        self.activeTaskWasCleared = (try? c.decodeIfPresent(Bool.self, forKey: .activeTaskWasCleared)) ?? false
     }
 
     public var isConfirmedForDay: Bool {
         confirmedAtISO != nil
+    }
+}
+
+/// User-owned formal Todo item in Today's Checklist ("今日清单").
+/// Strictly separated from automatic recommendations: only items manually created,
+/// explicitly promoted from recommendations, or confirmed into today's plan enter this list.
+public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public var title: String
+    public var project: String
+    public var priority: String
+    public var nextStep: String
+    /// `"custom"` | `"promoted_candidate"` | `"confirmed_plan"`
+    public var source: String
+    public var originTaskID: String?
+    /// Local `YYYY-MM-DD` day key this formal item belongs to.
+    public var dayKey: String
+    public var addedAtISO: String
+    public var updatedAtISO: String
+
+    public init(
+        id: String,
+        title: String,
+        project: String = "",
+        priority: String = "P1",
+        nextStep: String = "",
+        source: String = "promoted_candidate",
+        originTaskID: String? = nil,
+        dayKey: String,
+        addedAtISO: String? = nil,
+        updatedAtISO: String? = nil
+    ) {
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        self.project = String(project.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        self.priority = priority.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nextStep = String(nextStep.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        self.source = source
+        self.originTaskID = originTaskID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.dayKey = dayKey
+        self.addedAtISO = addedAtISO ?? nowISO
+        self.updatedAtISO = updatedAtISO ?? nowISO
+    }
+
+    public func toIntentionCandidate(score: Double = 100.0) -> IntentionCandidate {
+        let candSource: IntentionCandidateSource = source == "custom" ? .custom : .memoryHub
+        return IntentionCandidate(
+            id: id,
+            taskID: originTaskID ?? id,
+            title: title,
+            shortLabel: nil,
+            reason: source == "custom" ? "自建事项" : "今日清单",
+            nextStep: nextStep.isEmpty ? nil : nextStep,
+            project: project.isEmpty ? nil : project,
+            priority: priority.isEmpty ? nil : priority,
+            aliases: [title],
+            source: candSource,
+            score: score,
+            isFormalTodo: true
+        )
     }
 }
 
@@ -159,9 +242,11 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
     public var overrides: [String: TaskLocalOverride]
     public var dailyPlan: DailyTaskPlan?
     public var lastAdoptedAtByKey: [String: String]
+    /// Explicit user-owned formal Today's Checklist ("今日清单"), strictly separated from candidate recommendations.
+    public var formalTodos: [FormalTodoItem]
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         updatedAtISO: String = ISO8601DateFormatter().string(from: Date()),
         completed: [String: TaskTriageRecord] = [:],
         snoozed: [String: TaskSnoozeRecord] = [:],
@@ -170,7 +255,8 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         customTasks: [LocalCustomTask] = [],
         overrides: [String: TaskLocalOverride] = [:],
         dailyPlan: DailyTaskPlan? = nil,
-        lastAdoptedAtByKey: [String: String] = [:]
+        lastAdoptedAtByKey: [String: String] = [:],
+        formalTodos: [FormalTodoItem] = []
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAtISO = updatedAtISO
@@ -182,6 +268,81 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         self.overrides = overrides
         self.dailyPlan = dailyPlan
         self.lastAdoptedAtByKey = lastAdoptedAtByKey
+        self.formalTodos = formalTodos
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, updatedAtISO, completed, snoozed, archived
+        case pinnedIDs, customTasks, overrides, dailyPlan, lastAdoptedAtByKey, formalTodos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        self.updatedAtISO = (try? c.decodeIfPresent(String.self, forKey: .updatedAtISO)) ?? ISO8601DateFormatter().string(from: Date())
+        self.completed = (try? c.decodeIfPresent([String: TaskTriageRecord].self, forKey: .completed)) ?? [:]
+        self.snoozed = (try? c.decodeIfPresent([String: TaskSnoozeRecord].self, forKey: .snoozed)) ?? [:]
+        self.archived = (try? c.decodeIfPresent([String: TaskTriageRecord].self, forKey: .archived)) ?? [:]
+        self.pinnedIDs = (try? c.decodeIfPresent([String].self, forKey: .pinnedIDs)) ?? []
+        self.customTasks = (try? c.decodeIfPresent([LocalCustomTask].self, forKey: .customTasks)) ?? []
+        self.overrides = (try? c.decodeIfPresent([String: TaskLocalOverride].self, forKey: .overrides)) ?? [:]
+        self.dailyPlan = try? c.decodeIfPresent(DailyTaskPlan.self, forKey: .dailyPlan)
+        self.lastAdoptedAtByKey = (try? c.decodeIfPresent([String: String].self, forKey: .lastAdoptedAtByKey)) ?? [:]
+        self.formalTodos = (try? c.decodeIfPresent([FormalTodoItem].self, forKey: .formalTodos)) ?? []
+    }
+
+    /// Active, non-hidden formal Todo items belonging to `todayKey` (strictly preserving user order, zero auto-backfill).
+    public func activeFormalTodos(onDayKey todayKey: String) -> [FormalTodoItem] {
+        var result: [FormalTodoItem] = []
+        var seenIDs: Set<String> = []
+        var seenNormTitles: Set<String> = []
+        for item in formalTodos where item.dayKey == todayKey {
+            guard !isCandidateHidden(id: item.id, taskID: item.originTaskID, title: item.title, onDayKey: todayKey) else {
+                continue
+            }
+            let key = Self.normalizeKey(item.id)
+            let normTitle = Self.normalizeTitleKey(item.title)
+            if seenIDs.insert(key).inserted && (normTitle.count < 2 || seenNormTitles.insert(normTitle).inserted) {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    /// Whether a candidate already resides in today's formal checklist (by ID, originTaskID, or normalized title).
+    public func isInFormalTodos(
+        id: String,
+        taskID: String? = nil,
+        title: String? = nil,
+        shortLabel: String? = nil,
+        onDayKey todayKey: String
+    ) -> Bool {
+        let activeFormal = activeFormalTodos(onDayKey: todayKey)
+        guard !activeFormal.isEmpty else { return false }
+
+        let normID = Self.normalizeKey(id)
+        let normTaskID = taskID.map { Self.normalizeKey($0) }
+        var candNormTitles: Set<String> = []
+        for raw in [title, shortLabel].compactMap({ $0 }) {
+            let n = Self.normalizeTitleKey(raw)
+            if n.count >= 2 { candNormTitles.insert(n) }
+        }
+
+        for item in activeFormal {
+            let itemKey = Self.normalizeKey(item.id)
+            let originKey = item.originTaskID.map { Self.normalizeKey($0) }
+            if itemKey == normID || originKey == normID {
+                return true
+            }
+            if let normTaskID, !normTaskID.isEmpty, (itemKey == normTaskID || originKey == normTaskID) {
+                return true
+            }
+            let itemNormTitle = Self.normalizeTitleKey(item.title)
+            if itemNormTitle.count >= 2 && candNormTitles.contains(itemNormTitle) {
+                return true
+            }
+        }
+        return false
     }
 
     public func isPinned(_ taskID: String) -> Bool {
@@ -567,7 +728,7 @@ public final class TaskTriageStore {
         after.completed[key] = TaskTriageRecord(taskID: taskID, title: title, reason: "manual", updatedAtISO: nowISO)
         after.snoozed.removeValue(forKey: key)
         after.archived.removeValue(forKey: key)
-        removeFromActivePlanLocked(taskID: taskID, state: &after)
+        removeFromActivePlanLocked(taskID: taskID, title: title, state: &after)
         after.updatedAtISO = nowISO
         saveStateLocked(after)
 
@@ -600,7 +761,7 @@ public final class TaskTriageStore {
         let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
         let nowISO = ISO8601DateFormatter().string(from: now)
         after.snoozed[key] = TaskSnoozeRecord(taskID: taskID, title: title, untilDayKey: todayKey, updatedAtISO: nowISO)
-        removeFromActivePlanLocked(taskID: taskID, state: &after)
+        removeFromActivePlanLocked(taskID: taskID, title: title, state: &after)
         after.updatedAtISO = nowISO
         saveStateLocked(after)
 
@@ -639,7 +800,7 @@ public final class TaskTriageStore {
         if let customIdx = after.customTasks.firstIndex(where: { TaskTriageState.normalizeKey($0.id) == key }) {
             after.customTasks[customIdx].pinned = false
         }
-        removeFromActivePlanLocked(taskID: taskID, state: &after)
+        removeFromActivePlanLocked(taskID: taskID, title: title, state: &after)
         after.updatedAtISO = nowISO
         saveStateLocked(after)
 
@@ -656,6 +817,121 @@ public final class TaskTriageStore {
         )
         latestUndo = entry
         return entry
+    }
+
+    /// Promotes a recommended candidate into today's formal checklist ("今日清单") with 5-second Undo.
+    /// Never writes to MemoryHub; persisted strictly in `~/.freewindow/task-triage.json` (`0600`).
+    @discardableResult
+    public func promoteCandidateToFormalTodo(
+        candidate: IntentionCandidate,
+        insertAtTop: Bool = false,
+        now: Date = Date(),
+        undoWindowSeconds: TimeInterval = defaultUndoWindowSeconds
+    ) -> TaskTriageUndoEntry {
+        lock.lock()
+        defer { lock.unlock() }
+        let before = loadStateLocked()
+        var after = before
+        let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
+        let nowISO = ISO8601DateFormatter().string(from: now)
+        let canonicalID = candidate.taskID ?? candidate.id
+        let key = TaskTriageState.normalizeKey(canonicalID)
+        let normTitle = TaskTriageState.normalizeTitleKey(candidate.title)
+
+        // Ensure not hidden if user explicitly promotes it
+        after.snoozed.removeValue(forKey: key)
+        after.archived.removeValue(forKey: key)
+        after.completed.removeValue(forKey: key)
+
+        // Deduplicate any existing formal entry for today by ID or normalized title
+        after.formalTodos.removeAll { existing in
+            guard existing.dayKey == todayKey else { return false }
+            let eKey = TaskTriageState.normalizeKey(existing.id)
+            let eOrig = existing.originTaskID.map { TaskTriageState.normalizeKey($0) }
+            let eTitle = TaskTriageState.normalizeTitleKey(existing.title)
+            return eKey == key || eOrig == key || (normTitle.count >= 2 && eTitle == normTitle)
+        }
+
+        let formalItem = FormalTodoItem(
+            id: canonicalID,
+            title: candidate.title,
+            project: candidate.project ?? "",
+            priority: candidate.priority ?? "P1",
+            nextStep: candidate.nextStep ?? "",
+            source: "promoted_candidate",
+            originTaskID: candidate.taskID ?? candidate.id,
+            dayKey: todayKey,
+            addedAtISO: nowISO,
+            updatedAtISO: nowISO
+        )
+        if insertAtTop {
+            after.formalTodos.insert(formalItem, at: 0)
+        } else {
+            after.formalTodos.append(formalItem)
+        }
+
+        var plan = after.dailyPlan?.dayKey == todayKey ? after.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
+        plan.orderedTaskIDs.removeAll { TaskTriageState.normalizeKey($0) == key }
+        if insertAtTop {
+            plan.orderedTaskIDs.insert(canonicalID, at: 0)
+        } else {
+            plan.orderedTaskIDs.append(canonicalID)
+        }
+        after.dailyPlan = plan
+        after.lastAdoptedAtByKey[key] = nowISO
+        after.schemaVersion = max(after.schemaVersion, 2)
+        after.updatedAtISO = nowISO
+        saveStateLocked(after)
+
+        let entry = TaskTriageUndoEntry(
+            id: UUID().uuidString,
+            action: .promote,
+            taskID: canonicalID,
+            taskTitle: candidate.title,
+            message: "已加入今日：\(shortLabel(candidate.title))",
+            previousState: before,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(undoWindowSeconds)
+        )
+        latestUndo = entry
+        return entry
+    }
+
+    /// Reorders today's formal checklist ("今日清单") in place (drag-and-drop / ⌥↑↓).
+    public func reorderFormalTodos(_ orderedIDs: [String], now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        var state = loadStateLocked()
+        let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
+        let nowISO = ISO8601DateFormatter().string(from: now)
+        let rankMap = Dictionary(uniqueKeysWithValues: orderedIDs.enumerated().map {
+            (TaskTriageState.normalizeKey($0.element), $0.offset)
+        })
+
+        var todayItems: [FormalTodoItem] = []
+        var otherDayItems: [FormalTodoItem] = []
+        for item in state.formalTodos {
+            if item.dayKey == todayKey {
+                todayItems.append(item)
+            } else {
+                otherDayItems.append(item)
+            }
+        }
+        todayItems = todayItems.enumerated().sorted { lhs, rhs in
+            let lKey = TaskTriageState.normalizeKey(lhs.element.id)
+            let rKey = TaskTriageState.normalizeKey(rhs.element.id)
+            let lRank = rankMap[lKey] ?? (lhs.element.originTaskID.flatMap { rankMap[TaskTriageState.normalizeKey($0)] }) ?? Int.max
+            let rRank = rankMap[rKey] ?? (rhs.element.originTaskID.flatMap { rankMap[TaskTriageState.normalizeKey($0)] }) ?? Int.max
+            if lRank != rRank { return lRank < rRank }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        state.formalTodos = otherDayItems + todayItems
+        var plan = state.dailyPlan?.dayKey == todayKey ? state.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
+        plan.orderedTaskIDs = orderedIDs
+        state.dailyPlan = plan
+        state.updatedAtISO = nowISO
+        saveStateLocked(state)
     }
 
     /// Restores a previously archived / snoozed / completed / TTL-decayed task back into active pool
@@ -765,6 +1041,24 @@ public final class TaskTriageStore {
         state.lastAdoptedAtByKey[TaskTriageState.normalizeKey(task.id)] = nowISO
 
         let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
+        let formalItem = FormalTodoItem(
+            id: task.id,
+            title: task.title,
+            project: task.project,
+            priority: task.priority,
+            nextStep: task.nextStep,
+            source: "custom",
+            originTaskID: task.id,
+            dayKey: todayKey,
+            addedAtISO: nowISO,
+            updatedAtISO: nowISO
+        )
+        if insertAtTop {
+            state.formalTodos.insert(formalItem, at: 0)
+        } else {
+            state.formalTodos.append(formalItem)
+        }
+
         var plan = state.dailyPlan?.dayKey == todayKey ? state.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
         if insertAtTop {
             plan.orderedTaskIDs.insert(task.id, at: 0)
@@ -772,6 +1066,7 @@ public final class TaskTriageStore {
             plan.orderedTaskIDs.append(task.id)
         }
         state.dailyPlan = plan
+        state.schemaVersion = max(state.schemaVersion, 2)
         state.updatedAtISO = nowISO
         saveStateLocked(state)
         return task
@@ -817,6 +1112,20 @@ public final class TaskTriageStore {
 
         if let activeID = state.dailyPlan?.activeTaskID, TaskTriageState.normalizeKey(activeID) == key {
             state.dailyPlan?.activeTaskLabel = String(trimmed.prefix(80))
+        }
+        for idx in state.formalTodos.indices {
+            let fKey = TaskTriageState.normalizeKey(state.formalTodos[idx].id)
+            let fOrig = state.formalTodos[idx].originTaskID.map { TaskTriageState.normalizeKey($0) }
+            if fKey == key || fOrig == key {
+                state.formalTodos[idx].title = String(trimmed.prefix(80))
+                if let ns = newNextStep {
+                    state.formalTodos[idx].nextStep = String(ns.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+                }
+                if let pri = newPriority, !pri.isEmpty {
+                    state.formalTodos[idx].priority = pri
+                }
+                state.formalTodos[idx].updatedAtISO = nowISO
+            }
         }
         state.updatedAtISO = nowISO
         saveStateLocked(state)
@@ -929,6 +1238,7 @@ public final class TaskTriageStore {
         var plan = state.dailyPlan?.dayKey == todayKey ? state.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
         plan.activeTaskID = taskID
         plan.activeTaskLabel = label
+        plan.activeTaskWasCleared = false
         var mergedSeen = Set(plan.seenHighPriorityIDs)
         for id in acknowledgeHighPriorityIDs { mergedSeen.insert(id) }
         plan.seenHighPriorityIDs = Array(mergedSeen).sorted()
@@ -1263,12 +1573,22 @@ public final class TaskTriageStore {
 
     // MARK: - Private Helpers
 
-    private func removeFromActivePlanLocked(taskID: String, state: inout TaskTriageState) {
+    private func removeFromActivePlanLocked(taskID: String, title: String? = nil, state: inout TaskTriageState) {
         let key = TaskTriageState.normalizeKey(taskID)
+        let normTitle = title.map { TaskTriageState.normalizeTitleKey($0) } ?? ""
         state.dailyPlan?.orderedTaskIDs.removeAll { TaskTriageState.normalizeKey($0) == key }
         if let activeID = state.dailyPlan?.activeTaskID, TaskTriageState.normalizeKey(activeID) == key {
             state.dailyPlan?.activeTaskID = nil
             state.dailyPlan?.activeTaskLabel = nil
+            state.dailyPlan?.activeTaskWasCleared = true
+        }
+        state.formalTodos.removeAll { item in
+            let itemKey = TaskTriageState.normalizeKey(item.id)
+            let origKey = item.originTaskID.map { TaskTriageState.normalizeKey($0) }
+            let itemTitle = TaskTriageState.normalizeTitleKey(item.title)
+            return itemKey == key
+                || origKey == key
+                || (normTitle.count >= 2 && itemTitle == normTitle)
         }
     }
 

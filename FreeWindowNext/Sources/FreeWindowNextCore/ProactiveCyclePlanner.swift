@@ -118,11 +118,191 @@ public struct ProactiveCycleEvaluationInput {
     }
 }
 
+/// Dual-section output separating the finite, user-owned Formal Today's Checklist ("今日清单")
+/// from the Importance × Urgency ranked Candidate Recommendations ("候选推荐").
+public struct DualSectionPlan: Equatable {
+    public let formalTodos: [IntentionCandidate]
+    public let recommendedCandidates: [IntentionCandidate]
+    public let defaultVisibleRecommendedCount: Int
+    public let highPriorityCandidateIDs: [String]
+
+    public init(
+        formalTodos: [IntentionCandidate],
+        recommendedCandidates: [IntentionCandidate],
+        defaultVisibleRecommendedCount: Int = 4,
+        highPriorityCandidateIDs: [String] = []
+    ) {
+        self.formalTodos = formalTodos
+        self.recommendedCandidates = recommendedCandidates
+        self.defaultVisibleRecommendedCount = max(1, defaultVisibleRecommendedCount)
+        self.highPriorityCandidateIDs = highPriorityCandidateIDs
+    }
+}
+
 /// Core planner uniting:
 /// 1. Morning Priority & Order Planner (once on daily first cycle, or manually anytime)
-/// 2. Smart Per-Cycle Proactive Recommendation (only on workspace change, high-priority insert, or missing active task)
-/// 3. Silent auto-continuation when nothing changed (protecting deep flow)
+/// 2. Dual-Section Separation ("今日清单" formal todos + Importance × Urgency "候选推荐")
+/// 3. Smart Per-Cycle Proactive Recommendation (only on workspace change, high-priority insert, or missing active task)
+/// 4. Silent auto-continuation when nothing changed (protecting deep flow)
 public enum ProactiveCyclePlanner {
+    /// Builds the strictly separated Dual-Section Plan:
+    /// - Top section (`formalTodos`): ONLY user-added, promoted, or confirmed formal items for today (zero silent auto-backfill).
+    /// - Bottom section (`recommendedCandidates`): Importance × Urgency ranked recommendations strictly excluding
+    ///   formal todos, hidden/archived/completed/snoozed items, and TTL-decayed items.
+    public static func buildDualSectionPlan(
+        _ input: ProactiveCycleEvaluationInput,
+        maxRecommended: Int = 16,
+        defaultVisibleRecommendedCount: Int = 4
+    ) -> DualSectionPlan {
+        let todayKey = MemoryHubFreshness.dayKey(for: input.now, timeZone: input.timeZone)
+        let ruleMatch = DeterministicTaskRuleMatcher.match(rules: input.deterministicRules, signal: input.workspaceSignal)
+        let matchedRuleTaskIDs: Set<String> = {
+            if let id = ruleMatch?.rule.targetTaskID, !id.isEmpty { return [id] }
+            return []
+        }()
+
+        var activeWorkspaces = input.workspaceSignal.workspaceNames
+        for repo in input.workspaceSignal.gitRepoRoots {
+            let name = (repo as NSString).lastPathComponent
+            if !name.isEmpty && !activeWorkspaces.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                activeWorkspaces.append(name)
+            }
+        }
+        for recentWs in input.recentFocus.recentWorkspaces.map(\.name) {
+            if !activeWorkspaces.contains(where: { $0.caseInsensitiveCompare(recentWs) == .orderedSame }) {
+                activeWorkspaces.append(recentWs)
+            }
+        }
+
+        let merged = TaskTriageStore.mergeActiveCandidates(
+            memoryHubTasks: input.memoryHubTasks,
+            triageState: input.triageState,
+            activeWorkspaceNames: activeWorkspaces,
+            matchedRuleTaskIDs: matchedRuleTaskIDs,
+            recentlyAdoptedLabels: input.recentFocus.confirmedFocusItems.map(\.label),
+            applyTTLDecay: true,
+            referenceDate: input.now,
+            timeZone: input.timeZone
+        )
+        let activeTasks = merged.activeCandidates
+        let activeTaskLookup: [String: MemoryHubTaskCandidate] = Dictionary(
+            uniqueKeysWithValues: activeTasks.map { (TaskTriageState.normalizeKey($0.id), $0) }
+        )
+
+        // 1. Top Section: Formal Today's Checklist (finite, user-owned, zero silent auto-backfill)
+        let activeFormalItems = input.triageState.activeFormalTodos(onDayKey: todayKey)
+        let formalTodos: [IntentionCandidate] = activeFormalItems.enumerated().map { idx, item in
+            let key = TaskTriageState.normalizeKey(item.originTaskID ?? item.id)
+            let matchedRaw = activeTaskLookup[key]
+            let title = item.title.isEmpty ? (matchedRaw?.title ?? "今日事项") : item.title
+            let project = item.project.isEmpty ? matchedRaw?.project : item.project
+            let nextStep = item.nextStep.isEmpty ? matchedRaw?.nextStep : item.nextStep
+            let priority = item.priority.isEmpty ? matchedRaw?.priority : item.priority
+            let source: IntentionCandidateSource = item.source == "custom" ? .custom : .memoryHub
+            return IntentionCandidate(
+                id: item.id,
+                taskID: item.originTaskID ?? item.id,
+                title: title,
+                shortLabel: nil,
+                reason: item.source == "custom" ? "自建事项" : "今日清单",
+                nextStep: nextStep,
+                project: project,
+                priority: priority,
+                aliases: Array(Set([title] + (matchedRaw?.aliases ?? []))),
+                source: source,
+                score: 200.0 - Double(idx),
+                isFormalTodo: true
+            )
+        }
+
+        // 2. Bottom Section: Candidate Recommendations strictly excluding Formal Todos & hidden items
+        let poolMax = max(maxRecommended, 12)
+        let rawPool = buildCandidates(
+            activeTasks: activeTasks,
+            input: input,
+            ruleMatch: ruleMatch,
+            maxCount: poolMax + formalTodos.count,
+            respectDailyOrder: false
+        )
+
+        let normActiveWS = activeWorkspaces.first.map { MemoryHubTaskMatcher.normalize($0) }
+        let matchedRuleKey = ruleMatch.map { TaskTriageState.normalizeKey($0.rule.targetTaskID ?? "rule:\($0.rule.id)") }
+
+        var recommended: [IntentionCandidate] = []
+        var seenIDs: Set<String> = []
+        var seenNormTitles: Set<String> = []
+
+        for cand in rawPool {
+            guard !input.triageState.isCandidateHidden(
+                id: cand.id,
+                taskID: cand.taskID,
+                title: cand.title,
+                shortLabel: cand.shortLabel,
+                onDayKey: todayKey
+            ) else { continue }
+
+            guard !input.triageState.isInFormalTodos(
+                id: cand.id,
+                taskID: cand.taskID,
+                title: cand.title,
+                shortLabel: cand.shortLabel,
+                onDayKey: todayKey
+            ) else { continue }
+
+            let key = TaskTriageState.normalizeKey(cand.taskID ?? cand.id)
+            let normTitle = TaskTriageState.normalizeTitleKey(cand.title)
+            guard seenIDs.insert(key).inserted,
+                  (normTitle.isEmpty || seenNormTitles.insert(normTitle).inserted) else { continue }
+
+            let enriched: IntentionCandidate
+            if cand.priorityTier != nil {
+                enriched = cand.markedAsFormalTodo(false)
+            } else {
+                let rawTask = activeTaskLookup[key]
+                let matchesWS: Bool = {
+                    if cand.source == .activeWorkspace { return true }
+                    guard let ws = normActiveWS, ws.count >= 3 else { return false }
+                    let normProj = MemoryHubTaskMatcher.normalize(cand.project ?? "")
+                    let normT = MemoryHubTaskMatcher.normalize(cand.title)
+                    return (!normProj.isEmpty && (ws == normProj || ws.contains(normProj) || normProj.contains(ws)))
+                        || normT.contains(ws)
+                }()
+                let fbDelta = input.feedbackProfile.scoreAdjustment(forKey: cand.taskID ?? cand.id, hour: Calendar.current.component(.hour, from: input.now))
+                let assessment = CandidatePriorityRanker.assess(
+                    CandidatePriorityInput(
+                        title: cand.title,
+                        nextStep: cand.nextStep ?? rawTask?.nextStep,
+                        project: cand.project ?? rawTask?.project,
+                        explicitPriority: rawTask?.priority ?? cand.priority,
+                        personalFocus: rawTask?.personalFocus,
+                        dueDate: rawTask?.dueDate,
+                        derivedKind: rawTask?.derivedKind,
+                        effectiveDateISO: rawTask?.effectiveDateISO ?? rawTask?.updatedAt,
+                        isActiveWorkspace: matchesWS,
+                        matchesDeterministicRule: matchedRuleKey != nil && key == matchedRuleKey,
+                        feedbackScoreDelta: fbDelta,
+                        referenceDate: input.now,
+                        timeZone: input.timeZone
+                    )
+                )
+                enriched = cand.withPriorityAssessment(assessment, adjustedScore: assessment.compositeScore, isFormalTodo: false)
+            }
+            recommended.append(enriched)
+        }
+
+        let sortedRecommended = Array(CandidatePriorityRanker.sortCandidates(recommended).prefix(maxRecommended))
+        let highPriIDs = sortedRecommended
+            .filter { ($0.priorityTier?.isHighPriorityForCyclePrompt ?? false) || $0.priority == "P0" }
+            .map { $0.taskID ?? $0.id }
+
+        return DualSectionPlan(
+            formalTodos: formalTodos,
+            recommendedCandidates: sortedRecommended,
+            defaultVisibleRecommendedCount: defaultVisibleRecommendedCount,
+            highPriorityCandidateIDs: highPriIDs
+        )
+    }
+
     public static func evaluateCycleStart(_ input: ProactiveCycleEvaluationInput) -> ProactiveCycleDecision {
         let todayKey = MemoryHubFreshness.dayKey(for: input.now, timeZone: input.timeZone)
         let ruleMatch = DeterministicTaskRuleMatcher.match(rules: input.deterministicRules, signal: input.workspaceSignal)
@@ -157,7 +337,7 @@ public enum ProactiveCyclePlanner {
         )
 
         let activeTasks = merged.activeCandidates
-        let highPriorityIDs = identifyHighPriorityTaskIDs(activeTasks)
+        let highPriorityIDs = identifyHighPriorityTaskIDs(activeTasks, referenceDate: input.now, timeZone: input.timeZone)
 
         // 2. Check whether today's Morning Planner should run (first start of day or manual request).
         let isTodayPlanShown = input.triageState.dailyPlan?.morningPlannerShownDayKey == todayKey
@@ -200,11 +380,14 @@ public enum ProactiveCyclePlanner {
         )
 
         for task in activeTasks {
-            guard isHighPriorityTask(task) else { continue }
+            guard isHighPriorityTask(task, referenceDate: input.now, timeZone: input.timeZone) else { continue }
             let normID = TaskTriageState.normalizeKey(task.id)
             if !seenHighPriority.contains(normID) {
                 if let active = currentActiveTask,
                    TaskTriageState.normalizeKey(active.taskID ?? active.id) == normID {
+                    continue
+                }
+                if input.triageState.isInFormalTodos(id: task.id, taskID: task.id, title: task.title, onDayKey: todayKey) {
                     continue
                 }
                 reasons.append(.highPriorityInserted(taskID: task.id, taskTitle: task.title))
@@ -250,7 +433,11 @@ public enum ProactiveCyclePlanner {
 
     // MARK: - Helpers
 
-    public static func isHighPriorityTask(_ task: MemoryHubTaskCandidate) -> Bool {
+    public static func isHighPriorityTask(
+        _ task: MemoryHubTaskCandidate,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> Bool {
         let pri = (task.priority ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if pri == "p0" || pri == "urgent" || pri == "high" || pri == "critical" || pri.contains("紧急") || pri.contains("高优") {
             return true
@@ -258,11 +445,32 @@ public enum ProactiveCyclePlanner {
         if task.derivedKind == "blocker" {
             return true
         }
+        let assessment = CandidatePriorityRanker.assess(
+            CandidatePriorityInput(
+                title: task.title,
+                nextStep: task.nextStep,
+                project: task.project,
+                explicitPriority: task.priority,
+                personalFocus: task.personalFocus,
+                dueDate: task.dueDate,
+                derivedKind: task.derivedKind,
+                effectiveDateISO: task.effectiveDateISO ?? task.updatedAt,
+                referenceDate: referenceDate,
+                timeZone: timeZone
+            )
+        )
+        if assessment.tier == .urgentImportant || assessment.tier == .urgent {
+            return true
+        }
         return false
     }
 
-    private static func identifyHighPriorityTaskIDs(_ tasks: [MemoryHubTaskCandidate]) -> [String] {
-        tasks.filter { isHighPriorityTask($0) }.map(\.id)
+    private static func identifyHighPriorityTaskIDs(
+        _ tasks: [MemoryHubTaskCandidate],
+        referenceDate: Date,
+        timeZone: TimeZone
+    ) -> [String] {
+        tasks.filter { isHighPriorityTask($0, referenceDate: referenceDate, timeZone: timeZone) }.map(\.id)
     }
 
     private static func resolveCurrentActiveTask(
@@ -271,11 +479,17 @@ public enum ProactiveCyclePlanner {
         previousLocked: LockedCycleIntention?,
         todayKey: String
     ) -> IntentionCandidate? {
-        if let plan = triageState.dailyPlan, plan.dayKey == todayKey, let activeID = plan.activeTaskID, !activeID.isEmpty {
+        let activeFormal = triageState.activeFormalTodos(onDayKey: todayKey)
+        let planForToday = (triageState.dailyPlan?.dayKey == todayKey) ? triageState.dailyPlan : nil
+
+        // 1. Explicit active task set for today (if still not hidden)
+        if let plan = planForToday, let activeID = plan.activeTaskID, !activeID.isEmpty {
             let normActive = TaskTriageState.normalizeKey(activeID)
+            let isFormal = triageState.isInFormalTodos(id: activeID, taskID: activeID, title: plan.activeTaskLabel, onDayKey: todayKey)
             if let matched = activeTasks.first(where: { TaskTriageState.normalizeKey($0.id) == normActive }),
                !triageState.isCandidateHidden(id: matched.id, taskID: matched.id, title: matched.title, onDayKey: todayKey) {
-                return makeCandidate(from: matched, score: 100.0, reason: "当前队列焦点")
+                return makeCandidate(from: matched, score: 100.0, reason: isFormal ? "今日清单" : "当前队列焦点")
+                    .markedAsFormalTodo(isFormal)
             }
             if let label = plan.activeTaskLabel, !label.isEmpty,
                !triageState.isCandidateHidden(id: activeID, taskID: activeID, title: label, onDayKey: todayKey) {
@@ -284,17 +498,33 @@ public enum ProactiveCyclePlanner {
                     taskID: activeID,
                     title: label,
                     shortLabel: nil,
-                    reason: "延续当前焦点",
+                    reason: isFormal ? "今日清单" : "延续当前焦点",
                     nextStep: nil,
                     project: nil,
                     priority: nil,
                     aliases: [label],
                     source: .custom,
-                    score: 95.0
+                    score: 95.0,
+                    isFormalTodo: isFormal
                 )
             }
         }
 
+        // 2. If the previous active task was explicitly completed/archived/snoozed, prompt user to confirm next focus
+        if planForToday?.activeTaskWasCleared == true {
+            return nil
+        }
+
+        // 3. Default to the first uncompleted item in Today's Formal Checklist ("今日清单")
+        if let firstFormal = activeFormal.first {
+            let formalKey = TaskTriageState.normalizeKey(firstFormal.originTaskID ?? firstFormal.id)
+            if let matched = activeTasks.first(where: { TaskTriageState.normalizeKey($0.id) == formalKey }) {
+                return makeCandidate(from: matched, score: 100.0, reason: "今日清单").markedAsFormalTodo(true)
+            }
+            return firstFormal.toIntentionCandidate(score: 100.0)
+        }
+
+        // 4. Fallback to previous cycle locked intention when formal checklist is not yet populated
         if let locked = previousLocked {
             if let primary = locked.selectedCandidates.first {
                 let candidateID = primary.taskID ?? primary.id

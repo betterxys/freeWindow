@@ -918,4 +918,274 @@ func runProactiveTriageAndRulesTests() {
     check("Restoring a task by title clears cross-source archived records so it can cleanly re-enter active pool",
           !restoredCrossState.isCandidateHidden(id: "tag:跨源测试任务", taskID: nil, title: "跨源测试任务", onDayKey: "2026-12-28")
           && !restoredCrossState.isCandidateHidden(id: "mem-999", taskID: "mem-999", title: "跨源测试任务", onDayKey: "2026-12-28"))
+
+    // =========================================================================
+    // 8. Dual-Section Separation ("今日清单" vs "候选推荐"), Zero Auto-Backfill,
+    //    Promote + 5s Undo, Importance × Urgency Ranker & Dual-Section Layout
+    // =========================================================================
+
+    // 8a. CandidatePriorityRanker Importance × Urgency four-quadrant & noise-sinking matrix
+    let rankRef = makeDate(2026, 12, 28, 10, 0) // Monday 2026-12-28
+    let aUrgentImp = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "12-28 线上故障止血并推动核心服务推全合版",
+            explicitPriority: "P0",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aDueSoonImp = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "实验方案评审与验收对齐",
+            explicitPriority: "P1",
+            dueDate: "2026-12-30",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aCrossYearDate = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "01-07 季度核心里程碑验收汇报",
+            explicitPriority: "P1",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aImportantOnly = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "核心架构重构与性能压测补齐 #1042",
+            explicitPriority: "P1",
+            effectiveDateISO: "2026-12-24T10:00:00+08:00",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aUrgentOnly = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "明天确认回滚脚本配置",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aNormal = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "整理本地开发脚本说明",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aVague = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "方向目前未定，以后再说先放着观望",
+            effectiveDateISO: "2026-12-22T10:00:00+08:00",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aChatter1 = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "确实没问题",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+    let aChatter2 = CandidatePriorityRanker.assess(
+        CandidatePriorityInput(
+            title: "好的收到",
+            referenceDate: rankRef,
+            timeZone: tz
+        )
+    )
+
+    check("Ranker classifies urgent+important deliverables as .urgentImportant with calm badge",
+          aUrgentImp.tier == .urgentImportant
+          && aUrgentImp.tier.calmBadgeText == "重要紧急"
+          && aUrgentImp.daysUntilDeadline == 0
+          && aDueSoonImp.tier == .urgentImportant
+          && aDueSoonImp.daysUntilDeadline == 2)
+
+    check("Ranker parses cross-year MM-DD (01-07 relative to 2026-12-28 -> 2027-01-07, +10 days)",
+          aCrossYearDate.matchedDeadlineDayKey == "2027-01-07"
+          && aCrossYearDate.daysUntilDeadline == 10
+          && aCrossYearDate.tier == .important)
+
+    check("Ranker distinguishes Important-only, Urgent-only, Normal, Vague deferral, and Chatter fragments",
+          aImportantOnly.tier == .important && aImportantOnly.tier.calmBadgeText == "重要"
+          && aUrgentOnly.tier == .urgent && aUrgentOnly.tier.calmBadgeText == "紧急"
+          && aNormal.tier == .normal && aNormal.tier.calmBadgeText == nil
+          && aVague.tier == .low && aVague.tier.calmBadgeText == nil
+          && aChatter1.tier == .low && aChatter1.isNoiseFragment
+          && aChatter2.tier == .low && aChatter2.isNoiseFragment)
+
+    // 8b. Dual-section isolation, zero silent auto-backfill, promote + 5s Undo, and Importance × Urgency ordering
+    let dualURL = tmpRoot.appendingPathComponent("triage-dual-section.json")
+    // Verify backward-compatible decoding of legacy v1 JSON without `formalTodos`
+    let legacyV1JSON = """
+    {"schemaVersion":1,"updatedAtISO":"2026-12-28T08:00:00+08:00","completed":{},"snoozed":{},"archived":{},"pinnedIDs":[],"customTasks":[],"overrides":{},"lastAdoptedAtByKey":{}}
+    """
+    try? legacyV1JSON.data(using: .utf8)?.write(to: dualURL)
+    let dualStore = TaskTriageStore(fileURL: dualURL, timeZone: tz)
+    check("Legacy v1 task-triage.json decodes cleanly with empty formalTodos",
+          dualStore.loadState().formalTodos.isEmpty)
+
+    let dualMemoryTasks: [MemoryHubTaskCandidate] = [
+        makeCandidate(id: "d-chatter", title: "确实没问题", project: "Chat", priority: "P2", updatedAt: "2026-12-28T09:00:00+08:00"),
+        makeCandidate(id: "d-vague", title: "长期方向未定先放着观望", project: "Misc", priority: "P2", updatedAt: "2026-12-23T09:00:00+08:00"),
+        makeCandidate(id: "d-normal", title: "整理本地开发脚本说明", project: "Tools", priority: "P2", updatedAt: "2026-12-28T09:00:00+08:00"),
+        makeCandidate(id: "d-urgent", title: "明天确认回滚脚本配置", project: "Ops", priority: "P2", updatedAt: "2026-12-28T09:00:00+08:00"),
+        makeCandidate(id: "d-important", title: "核心架构重构与性能压测补齐 #1042", project: "Core", priority: "P1", updatedAt: "2026-12-26T09:00:00+08:00"),
+        makeCandidate(id: "d-ui-1", title: "12-28 线上故障止血并推动推全合版", project: "Pay", priority: "P0", updatedAt: "2026-12-28T09:00:00+08:00"),
+        makeCandidate(id: "d-ui-2", title: "12-30 核心实验方案评审验收", project: "Exp", priority: "P1", updatedAt: "2026-12-28T09:00:00+08:00"),
+    ]
+
+    func evalDual(state: TaskTriageState) -> DualSectionPlan {
+        ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: dualMemoryTasks,
+                triageState: state,
+                manualMorningPlannerRequest: true,
+                now: rankRef,
+                timeZone: tz
+            ),
+            maxRecommended: 16,
+            defaultVisibleRecommendedCount: 4
+        )
+    }
+
+    let emptyFormalPlan = evalDual(state: dualStore.loadState())
+    check("Before user adds/promotes anything, formalTodos is strictly empty (zero auto-backfill) while recommendedCandidates is ranked urgentImportant -> important -> urgent -> normal -> low",
+          emptyFormalPlan.formalTodos.isEmpty
+          && emptyFormalPlan.recommendedCandidates.count == 7
+          && emptyFormalPlan.recommendedCandidates[0].taskID == "d-ui-1"
+          && emptyFormalPlan.recommendedCandidates[0].priorityTier == .urgentImportant
+          && emptyFormalPlan.recommendedCandidates[1].taskID == "d-ui-2"
+          && emptyFormalPlan.recommendedCandidates[2].taskID == "d-important"
+          && emptyFormalPlan.recommendedCandidates[2].priorityTier == .important
+          && emptyFormalPlan.recommendedCandidates[3].taskID == "d-urgent"
+          && emptyFormalPlan.recommendedCandidates[3].priorityTier == .urgent
+          && Set(emptyFormalPlan.recommendedCandidates.suffix(2).compactMap(\.taskID)) == Set(["d-vague", "d-chatter"]))
+
+    // User manually adds one formal Todo AND promotes one recommended candidate -> both enter formalTodos & vanish from recommended
+    let addedFormal = dualStore.addCustomTask(title: "今日主线自建交付", priority: "P1", now: rankRef)!
+    let topRec = emptyFormalPlan.recommendedCandidates[0]
+    let promoteUndo = dualStore.promoteCandidateToFormalTodo(candidate: topRec, insertAtTop: false, now: rankRef)
+    let afterPromotePlan = evalDual(state: dualStore.loadState())
+    check("Promote moves candidate into formalTodos, removes it from recommendedCandidates, and preserves strict 0600 file perms",
+          afterPromotePlan.formalTodos.count == 2
+          && afterPromotePlan.formalTodos[0].taskID == addedFormal.id
+          && afterPromotePlan.formalTodos[1].taskID == "d-ui-1"
+          && afterPromotePlan.formalTodos.allSatisfy(\.isFormalTodo)
+          && !afterPromotePlan.recommendedCandidates.contains(where: { $0.taskID == "d-ui-1" })
+          && (((try? fm.attributesOfItem(atPath: dualURL.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777) == 0o600)
+
+    // 5-second Undo reverts promotion cleanly back to recommendedCandidates
+    let undonePromote = dualStore.undoLastAction(at: rankRef.addingTimeInterval(2.0))
+    let afterUndoPromote = evalDual(state: dualStore.loadState())
+    check("5s Undo cleanly reverts promoteCandidateToFormalTodo back to recommendedCandidates",
+          undonePromote?.id == promoteUndo.id
+          && undonePromote?.action == .promote
+          && afterUndoPromote.formalTodos.count == 1
+          && afterUndoPromote.recommendedCandidates.contains(where: { $0.taskID == "d-ui-1" }))
+
+    // Re-promote, reorder formalTodos, then complete & archive ALL formalTodos -> formalTodos reaches 0 with ZERO silent backfill!
+    _ = dualStore.promoteCandidateToFormalTodo(candidate: topRec, insertAtTop: false, now: rankRef)
+    dualStore.reorderFormalTodos(["d-ui-1", addedFormal.id], now: rankRef)
+    let afterReorderPlan = evalDual(state: dualStore.loadState())
+    check("Reordering formalTodos persists exact user order without perturbing recommendedCandidates",
+          afterReorderPlan.formalTodos.map(\.taskID) == ["d-ui-1", addedFormal.id])
+
+    _ = dualStore.markCompleted(taskID: "d-ui-1", title: topRec.title, now: rankRef)
+    let afterCompleteOne = evalDual(state: dualStore.loadState())
+    _ = dualStore.archiveTask(taskID: addedFormal.id, title: addedFormal.title, reason: "manual", now: rankRef)
+    let afterClearAllFormal = evalDual(state: dualStore.loadState())
+    check("Completing/archiving formal todos strictly shrinks formalTodos to zero with ZERO silent auto-backfill from recommendations",
+          afterCompleteOne.formalTodos.count == 1
+          && afterCompleteOne.formalTodos[0].taskID == addedFormal.id
+          && afterClearAllFormal.formalTodos.isEmpty
+          && !afterClearAllFormal.recommendedCandidates.isEmpty)
+
+    // 8c. Pomodoro cycle start: silently continues #1 formal Todo when unchanged; prompts on new urgent/important insert or cleared formal item
+    let cycleDualURL = tmpRoot.appendingPathComponent("triage-cycle-dual.json")
+    let cycleDualStore = TaskTriageStore(fileURL: cycleDualURL, timeZone: tz)
+    let formal1 = cycleDualStore.addCustomTask(title: "正式清单主线任务", priority: "P1", now: rankRef)!
+    let formal2 = cycleDualStore.addCustomTask(title: "正式清单次要任务", priority: "P2", insertAtTop: false, now: rankRef)!
+    cycleDualStore.markMorningPlannerShown(seenHighPriorityIDs: [], now: rankRef)
+
+    let calmRecTasks = [
+        makeCandidate(id: "calm-1", title: "整理文档目录说明", project: "Docs", priority: "P2", updatedAt: "2026-12-28T09:00:00+08:00")
+    ]
+    let silentFormalDecision = ProactiveCyclePlanner.evaluateCycleStart(
+        ProactiveCycleEvaluationInput(
+            memoryHubTasks: calmRecTasks,
+            triageState: cycleDualStore.loadState(),
+            now: rankRef.addingTimeInterval(3000),
+            timeZone: tz
+        )
+    )
+    if case let .autoContinueSilently(active) = silentFormalDecision {
+        check("Pomodoro cycle defaults to silently continuing #1 formal Todo when unchanged",
+              active.taskID == formal1.id && active.isFormalTodo)
+    } else {
+        check("Pomodoro cycle defaults to silently continuing #1 formal Todo when unchanged", false)
+    }
+
+    // Newly discovered urgent/important candidate triggers per-cycle change prompt
+    let withNewUrgentCandidate = calmRecTasks + [
+        makeCandidate(id: "new-hotfix", title: "12-28 线上告警紧急止血推全", project: "Gateway", priority: "P1", updatedAt: "2026-12-28T10:30:00+08:00")
+    ]
+    let urgentInsertDecision = ProactiveCyclePlanner.evaluateCycleStart(
+        ProactiveCycleEvaluationInput(
+            memoryHubTasks: withNewUrgentCandidate,
+            triageState: cycleDualStore.loadState(),
+            now: rankRef.addingTimeInterval(3600),
+            timeZone: tz
+        )
+    )
+    if case let .presentCycleChangePrompt(reasons, _, active, _) = urgentInsertDecision {
+        let hitNewHotfix = reasons.contains {
+            if case let .highPriorityInserted(id, _) = $0 { return id == "new-hotfix" }
+            return false
+        }
+        check("New urgent/important candidate triggers per-cycle confirmation prompt while keeping #1 formal Todo as current active",
+              hitNewHotfix && active?.taskID == formal1.id && formal2.id != formal1.id)
+    } else {
+        check("New urgent/important candidate triggers per-cycle confirmation prompt", false)
+    }
+
+    // 8d. Dual-section Direction B layout metrics: zero clipping for collapsed & expanded states
+    let collapsedDual = OverlayDirectionBLayout.computeDualSectionMetrics(
+        isMorningPlanner: true,
+        formalCount: 2,
+        recommendedTotalCount: 9,
+        defaultVisibleRecommendedCount: 4,
+        isRecommendedExpanded: false,
+        hasSubtitle: false,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    let expandedDual = OverlayDirectionBLayout.computeDualSectionMetrics(
+        isMorningPlanner: true,
+        formalCount: 2,
+        recommendedTotalCount: 9,
+        defaultVisibleRecommendedCount: 4,
+        isRecommendedExpanded: true,
+        hasSubtitle: false,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    let emptyFormalDual = OverlayDirectionBLayout.computeDualSectionMetrics(
+        isMorningPlanner: true,
+        formalCount: 0,
+        recommendedTotalCount: 6,
+        defaultVisibleRecommendedCount: 4,
+        isRecommendedExpanded: false,
+        hasSubtitle: false,
+        maxAvailableScreenHeight: standardScreenH
+    )
+    check("Dual-section layout renders collapsed Top 4 + toggle with zero clipping, expands cleanly with scroll when needed, and reserves exact empty-state row when formalTodos=0",
+          !collapsedDual.needsListScroll
+          && collapsedDual.listViewportHeight == collapsedDual.listContentHeight
+          && expandedDual.listContentHeight > collapsedDual.listContentHeight
+          && expandedDual.needsListScroll
+          && !emptyFormalDual.needsListScroll
+          && emptyFormalDual.listViewportHeight == emptyFormalDual.listContentHeight
+          && emptyFormalDual.panelHeight == ceil(emptyFormalDual.headerHeight + emptyFormalDual.listViewportHeight + emptyFormalDual.addSectionHeight + emptyFormalDual.footerHeight))
 }

@@ -11,7 +11,13 @@ struct UndoBannerState: Equatable {
 
 final class CycleIntentionOverlayModel: ObservableObject {
     @Published var mode: ProactiveOverlayMode = .morningPlanner(rhythmTip: nil)
-    @Published var candidates: [IntentionCandidate] = []
+    /// Top section: finite, user-owned Formal Today's Checklist ("今日清单").
+    @Published var formalTodos: [IntentionCandidate] = []
+    /// Bottom section: Importance × Urgency ranked Candidate Recommendations ("候选推荐").
+    @Published var recommendedCandidates: [IntentionCandidate] = []
+    @Published var defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit
+    @Published var isRecommendedExpanded: Bool = false
+
     @Published var pinnedIDs: Set<String> = []
     @Published var selectedIDs: [String] = []
     @Published var focusedCandidateID: String? = nil
@@ -40,11 +46,33 @@ final class CycleIntentionOverlayModel: ObservableObject {
     @Published var savedRules: [DeterministicTaskRule] = []
 
     // Deterministic viewport/panel metrics kept in sync with NSPanel frame
-    @Published var layoutMetrics: OverlayDirectionBMetrics = OverlayDirectionBLayout.computeMetrics(
+    @Published var layoutMetrics: OverlayDirectionBMetrics = OverlayDirectionBLayout.computeDualSectionMetrics(
         isMorningPlanner: true,
-        itemCount: 0,
+        formalCount: 0,
+        recommendedTotalCount: 0,
         hasSubtitle: false
     )
+
+    var visibleRecommendedCandidates: [IntentionCandidate] {
+        if isRecommendedExpanded {
+            return recommendedCandidates
+        }
+        return Array(recommendedCandidates.prefix(max(1, defaultVisibleRecommendedCount)))
+    }
+
+    var hiddenRecommendedCount: Int {
+        max(0, recommendedCandidates.count - visibleRecommendedCandidates.count)
+    }
+
+    /// Unified keyboard-navigable order: Formal Todos followed by currently visible Candidate Recommendations.
+    var navigableItems: [IntentionCandidate] {
+        formalTodos + visibleRecommendedCandidates
+    }
+
+    /// Complete flat list across both sections (for lookup/confirmation).
+    var allItems: [IntentionCandidate] {
+        formalTodos + recommendedCandidates
+    }
 
     var isMorningPlanner: Bool {
         if case .morningPlanner = mode { return true }
@@ -79,9 +107,12 @@ final class CycleIntentionOverlayModel: ObservableObject {
     }
 
     func recomputeLayoutMetrics(maxAvailableScreenHeight: CGFloat? = nil) -> OverlayDirectionBMetrics {
-        let metrics = OverlayDirectionBLayout.computeMetrics(
+        let metrics = OverlayDirectionBLayout.computeDualSectionMetrics(
             isMorningPlanner: isMorningPlanner,
-            itemCount: candidates.count,
+            formalCount: formalTodos.count,
+            recommendedTotalCount: recommendedCandidates.count,
+            defaultVisibleRecommendedCount: defaultVisibleRecommendedCount,
+            isRecommendedExpanded: isRecommendedExpanded,
             hasSubtitle: subtitleText != nil,
             hasHint: !(hintMessage?.isEmpty ?? true),
             isEditingAnyRow: editingCandidateID != nil,
@@ -95,19 +126,25 @@ final class CycleIntentionOverlayModel: ObservableObject {
 
     func reset(
         mode: ProactiveOverlayMode,
-        candidates newCandidates: [IntentionCandidate],
+        formalTodos: [IntentionCandidate],
+        recommendedCandidates: [IntentionCandidate],
+        defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit,
         pinnedIDs: Set<String>,
         suggestedRuleCondition: String?,
         savedRules: [DeterministicTaskRule]
     ) {
         self.mode = mode
-        self.candidates = newCandidates
+        self.formalTodos = formalTodos
+        self.recommendedCandidates = recommendedCandidates
+        self.defaultVisibleRecommendedCount = max(1, defaultVisibleRecommendedCount)
+        self.isRecommendedExpanded = false
         self.pinnedIDs = pinnedIDs
-        self.selectedIDs = newCandidates.first.map { [$0.id] } ?? []
-        self.focusedCandidateID = newCandidates.first?.id
+        let firstNav = (formalTodos + Array(recommendedCandidates.prefix(max(1, defaultVisibleRecommendedCount)))).first
+        self.selectedIDs = firstNav.map { [$0.id] } ?? []
+        self.focusedCandidateID = firstNav?.id
         self.hoveredCandidateID = nil
         self.hintMessage = nil
-        self.isAddingTask = newCandidates.isEmpty
+        self.isAddingTask = formalTodos.isEmpty && recommendedCandidates.isEmpty
         self.newTaskTitle = ""
         self.newTaskIsP0 = false
         self.editingCandidateID = nil
@@ -122,33 +159,47 @@ final class CycleIntentionOverlayModel: ObservableObject {
         self.savedRules = savedRules
     }
 
-    func refreshCandidates(
-        _ updated: [IntentionCandidate],
+    func refreshDualSections(
+        formalTodos updatedFormal: [IntentionCandidate],
+        recommendedCandidates updatedRecommended: [IntentionCandidate],
         pinnedIDs: Set<String>,
-        savedRules: [DeterministicTaskRule]? = nil
+        savedRules: [DeterministicTaskRule]? = nil,
+        preferredFocusID: String? = nil
     ) {
-        let prevFocusIndex = candidates.firstIndex(where: { $0.id == focusedCandidateID })
-        self.candidates = updated
+        let prevNav = navigableItems
+        let prevFocusIndex = prevNav.firstIndex(where: { $0.id == focusedCandidateID })
+
+        self.formalTodos = updatedFormal
+        self.recommendedCandidates = updatedRecommended
         self.pinnedIDs = pinnedIDs
         if let savedRules {
             self.savedRules = savedRules
         }
-        let validIDs = Set(updated.map(\.id))
+        if updatedRecommended.count <= defaultVisibleRecommendedCount {
+            self.isRecommendedExpanded = false
+        }
+
+        let currentNav = navigableItems
+        let validIDs = Set(currentNav.map(\.id))
         self.selectedIDs = self.selectedIDs.filter { validIDs.contains($0) }
-        if let currentFocus = focusedCandidateID, validIDs.contains(currentFocus) {
+
+        if let preferred = preferredFocusID, validIDs.contains(preferred) {
+            self.focusedCandidateID = preferred
+            self.selectedIDs = [preferred]
+        } else if let currentFocus = focusedCandidateID, validIDs.contains(currentFocus) {
             if self.selectedIDs.isEmpty {
                 self.selectedIDs = [currentFocus]
             }
-        } else if let prevIdx = prevFocusIndex, !updated.isEmpty {
-            let clamped = max(0, min(updated.count - 1, prevIdx))
-            let nextID = updated[clamped].id
+        } else if let prevIdx = prevFocusIndex, !currentNav.isEmpty {
+            let clamped = max(0, min(currentNav.count - 1, prevIdx))
+            let nextID = currentNav[clamped].id
             self.focusedCandidateID = nextID
             if self.selectedIDs.isEmpty {
                 self.selectedIDs = [nextID]
             }
         } else {
-            self.focusedCandidateID = updated.first?.id
-            if self.selectedIDs.isEmpty, let first = updated.first {
+            self.focusedCandidateID = currentNav.first?.id
+            if self.selectedIDs.isEmpty, let first = currentNav.first {
                 self.selectedIDs = [first.id]
             }
         }
@@ -156,20 +207,35 @@ final class CycleIntentionOverlayModel: ObservableObject {
 
     /// Keyboard actions strictly follow keyboard focus (mouse hover never steals keyboard selection).
     func keyboardFocusedCandidate() -> IntentionCandidate? {
-        if let focused = focusedCandidateID, let cand = candidates.first(where: { $0.id == focused }) {
+        let nav = navigableItems
+        if let focused = focusedCandidateID, let cand = nav.first(where: { $0.id == focused }) {
             return cand
         }
-        if let sel = selectedIDs.first, let cand = candidates.first(where: { $0.id == sel }) {
+        if let sel = selectedIDs.first, let cand = nav.first(where: { $0.id == sel }) {
             return cand
         }
-        return candidates.first
+        return nav.first
+    }
+
+    func isCandidateInFormalSection(_ candidate: IntentionCandidate) -> Bool {
+        formalTodos.contains(where: { $0.id == candidate.id })
+    }
+
+    func isCandidateInRecommendedSection(_ candidate: IntentionCandidate) -> Bool {
+        recommendedCandidates.contains(where: { $0.id == candidate.id })
+    }
+
+    func isFocusedInRecommendedSection() -> Bool {
+        guard let focused = keyboardFocusedCandidate() else { return false }
+        return isCandidateInRecommendedSection(focused)
     }
 
     func moveFocus(delta: Int) {
-        guard !candidates.isEmpty else { return }
-        let curIdx = candidates.firstIndex(where: { $0.id == focusedCandidateID }) ?? 0
-        let nextIdx = max(0, min(candidates.count - 1, curIdx + delta))
-        let targetID = candidates[nextIdx].id
+        let nav = navigableItems
+        guard !nav.isEmpty else { return }
+        let curIdx = nav.firstIndex(where: { $0.id == focusedCandidateID }) ?? 0
+        let nextIdx = max(0, min(nav.count - 1, curIdx + delta))
+        let targetID = nav[nextIdx].id
         focusedCandidateID = targetID
         selectedIDs = [targetID]
     }
@@ -181,11 +247,23 @@ final class CycleIntentionOverlayModel: ObservableObject {
         return cKey == aKey
     }
 
-    func calmMetaLabel(for candidate: IntentionCandidate) -> String? {
-        guard !isMorningPlanner else { return nil }
-        if isCurrentActiveTask(candidate) { return "当前" }
-        if candidate.priority?.uppercased() == "P0" { return "高优" }
-        return "建议"
+    /// Quiet, monochrome trailing meta text at rest (strictly NO colored pill walls or emoji).
+    func calmMetaLabel(for candidate: IntentionCandidate, isFormalSection: Bool) -> String? {
+        if isFormalSection {
+            if !isMorningPlanner && isCurrentActiveTask(candidate) {
+                return "当前"
+            }
+            return nil
+        }
+        // Recommended section: only top Importance × Urgency tiers show subtle grey text
+        if let tierText = candidate.priorityTier?.calmBadgeText {
+            return tierText
+        }
+        if !isMorningPlanner {
+            if isCurrentActiveTask(candidate) { return "当前" }
+            if candidate.priority?.uppercased() == "P0" { return "重要紧急" }
+        }
+        return nil
     }
 }
 
@@ -380,7 +458,7 @@ private struct CycleIntentionOverlayView: View {
 
                 Spacer(minLength: 8)
 
-                Text("\(model.candidates.count) 项")
+                Text(model.formalTodos.isEmpty ? "今日已清空" : "今日 \(model.formalTodos.count) 项")
                     .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
                     .foregroundColor(palette.tertiaryText)
             }
@@ -402,62 +480,138 @@ private struct CycleIntentionOverlayView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - Deterministic Unclipped Task List
+    // MARK: - Deterministic Unclipped Dual-Section List ("今日清单" + "候选推荐")
 
     @ViewBuilder
     private var listSection: some View {
-        if model.candidates.isEmpty {
-            HStack {
-                Text("还没有今日事项")
-                    .font(.system(size: OverlayDirectionBLayout.rowFontSize, weight: .regular))
-                    .foregroundColor(palette.secondaryText)
-                Spacer()
-            }
-            .frame(height: OverlayDirectionBLayout.rowHeight)
-            .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
-            .padding(.vertical, 2)
-        } else if metrics.needsListScroll {
+        if metrics.needsListScroll {
             ScrollView(.vertical, showsIndicators: true) {
-                taskListStack
+                dualSectionStack
             }
             .frame(height: metrics.listViewportHeight)
         } else {
-            taskListStack
+            dualSectionStack
                 .frame(height: metrics.listViewportHeight, alignment: .top)
         }
     }
 
-    private var taskListStack: some View {
-        VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
-            ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, cand in
-                taskRow(index: idx, candidate: cand)
-                    .if(model.isMorningPlanner && model.candidates.count > 1) { view in
-                        view
-                            .onDrop(
-                                of: [UTType.text],
-                                delegate: CandidateDropDelegate(
-                                    targetCandidate: cand,
-                                    draggedID: $draggedCandidateID,
-                                    candidates: model.candidates,
-                                    onReorder: onReorderCandidates
-                                )
-                            )
+    private var dualSectionStack: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 1. Top Section: Formal Today's Checklist ("今日清单", finite & user-owned)
+            sectionHeaderRow(title: "今日清单", countText: "\(model.formalTodos.count)")
+
+            if model.formalTodos.isEmpty {
+                HStack(spacing: 8) {
+                    Text(
+                        model.recommendedCandidates.isEmpty
+                            ? "今日清单已清空，可在下方添加今日事项"
+                            : "今日清单已清空，可从下方候选收入或新增"
+                    )
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    Spacer()
+                }
+                .frame(height: OverlayDirectionBLayout.emptyFormalRowHeight)
+                .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+            } else {
+                VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
+                    ForEach(Array(model.formalTodos.enumerated()), id: \.element.id) { idx, cand in
+                        taskRow(index: idx, candidate: cand, isFormalSection: true)
+                            .if(model.isMorningPlanner && model.formalTodos.count > 1) { view in
+                                view
+                                    .onDrop(
+                                        of: [UTType.text],
+                                        delegate: CandidateDropDelegate(
+                                            targetCandidate: cand,
+                                            draggedID: $draggedCandidateID,
+                                            candidates: model.formalTodos,
+                                            onReorder: onReorderCandidates
+                                        )
+                                    )
+                            }
                     }
+                }
+                .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
+            }
+
+            // 2. Bottom Section: Candidate Recommendations ("候选推荐", ranked by Importance × Urgency)
+            if !model.recommendedCandidates.isEmpty {
+                Rectangle()
+                    .fill(palette.separator)
+                    .frame(height: 1)
+                    .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+                    .padding(.vertical, 6)
+
+                sectionHeaderRow(title: "候选推荐", countText: "\(model.recommendedCandidates.count)")
+
+                VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
+                    ForEach(Array(model.visibleRecommendedCandidates.enumerated()), id: \.element.id) { idx, cand in
+                        taskRow(index: idx, candidate: cand, isFormalSection: false)
+                    }
+
+                    if model.recommendedCandidates.count > model.defaultVisibleRecommendedCount {
+                        recommendedExpandToggleRow
+                    }
+                }
+                .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
             }
         }
-        .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
         .padding(.vertical, 2)
     }
 
-    private func taskRow(index: Int, candidate: IntentionCandidate) -> some View {
+    private func sectionHeaderRow(title: String, countText: String) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(palette.tertiaryText)
+            Text(countText)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundColor(palette.tertiaryText.opacity(0.8))
+            Spacer()
+        }
+        .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
+        .frame(height: OverlayDirectionBLayout.sectionHeaderHeight)
+    }
+
+    private var recommendedExpandToggleRow: some View {
+        Button {
+            onUserInteraction()
+            model.isRecommendedExpanded.toggle()
+            onLayoutChange()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: model.isRecommendedExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(palette.tertiaryText)
+                Text(
+                    model.isRecommendedExpanded
+                        ? "收起较低优先级项"
+                        : "展开其余 \(model.hiddenRecommendedCount) 项"
+                )
+                .font(.system(size: 12, weight: .regular))
+                .foregroundColor(palette.tertiaryText)
+                Spacer()
+            }
+            .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
+            .frame(height: OverlayDirectionBLayout.expandToggleRowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(model.isRecommendedExpanded ? "折叠低优先级候选" : "查看其余较低优先级候选")
+    }
+
+    private func taskRow(index: Int, candidate: IntentionCandidate, isFormalSection: Bool) -> some View {
         let isFocused = model.focusedCandidateID == candidate.id
         let isHovered = model.hoveredCandidateID == candidate.id
         let showActions = isFocused || isHovered
         let isPinned = model.pinnedIDs.contains(TaskTriageState.normalizeKey(candidate.taskID ?? candidate.id))
         let isEditing = model.editingCandidateID == candidate.id
-        let isFirst = index == 0
-        let isLast = index == model.candidates.count - 1
+        let isFirst = isFormalSection && index == 0
+        let isLast = isFormalSection && index == model.formalTodos.count - 1
         let isCircleHovered = hoveredCircleID == candidate.id
+        let canReorderFormal = isFormalSection && model.isMorningPlanner && model.formalTodos.count > 1
 
         return Group {
             if isEditing {
@@ -483,38 +637,58 @@ private struct CycleIntentionOverlayView: View {
                     }
 
                     HStack(alignment: .center, spacing: 11) {
-                        // Things 3 light circular check control (18pt; click to complete + 5s Undo)
-                        Button {
-                            onUserInteraction()
-                            onTriageAction(candidate, .complete)
-                        } label: {
-                            Image(systemName: isCircleHovered ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: OverlayDirectionBLayout.circleDiameter, weight: .light))
-                                .foregroundColor(isCircleHovered ? palette.accent : palette.tertiaryText)
-                                .frame(width: 20, height: 20)
-                                .contentShape(Circle())
+                        if isFormalSection {
+                            // Formal Todo: Things 3 light circular check control (18pt; click to complete + 5s Undo)
+                            Button {
+                                onUserInteraction()
+                                onTriageAction(candidate, .complete)
+                            } label: {
+                                Image(systemName: isCircleHovered ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: OverlayDirectionBLayout.circleDiameter, weight: .light))
+                                    .foregroundColor(isCircleHovered ? palette.accent : palette.tertiaryText)
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hovering in
+                                hoveredCircleID = hovering ? candidate.id : (hoveredCircleID == candidate.id ? nil : hoveredCircleID)
+                            }
+                            .help("标为已完成 (E)")
+                            .accessibilityLabel("完成「\(candidate.title)」")
+                        } else {
+                            // Recommended Candidate: quiet plus.circle leading action (click to promote into Today's Checklist + 5s Undo)
+                            Button {
+                                onUserInteraction()
+                                onTriageAction(candidate, .promote)
+                            } label: {
+                                Image(systemName: isCircleHovered ? "plus.circle.fill" : "plus.circle")
+                                    .font(.system(size: OverlayDirectionBLayout.circleDiameter - 1, weight: .light))
+                                    .foregroundColor(isCircleHovered ? palette.accent : palette.tertiaryText.opacity(0.82))
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hovering in
+                                hoveredCircleID = hovering ? candidate.id : (hoveredCircleID == candidate.id ? nil : hoveredCircleID)
+                            }
+                            .help("收入今日清单 (A)")
+                            .accessibilityLabel("收入今日「\(candidate.title)」")
                         }
-                        .buttonStyle(.plain)
-                        .onHover { hovering in
-                            hoveredCircleID = hovering ? candidate.id : (hoveredCircleID == candidate.id ? nil : hoveredCircleID)
-                        }
-                        .help("标为已完成 (E)")
-                        .accessibilityLabel("完成「\(candidate.title)」")
 
                         // Single-line spacious Chinese/English system typography (14.5pt)
-                        // Selection, double-click inline edit, and morning drag live strictly on this
-                        // content area so leading circle & trailing action buttons never have clicks swallowed.
+                        // Selection, double-click inline edit, and formal-list drag live strictly on this
+                        // content area so leading & trailing action buttons never have clicks swallowed.
                         HStack(spacing: 6) {
                             Text(candidate.title)
                                 .font(.system(
                                     size: OverlayDirectionBLayout.rowFontSize,
                                     weight: isFocused ? .medium : .regular
                                 ))
-                                .foregroundColor(palette.primaryText)
+                                .foregroundColor(isFormalSection ? palette.primaryText : palette.primaryText.opacity(0.92))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
-                            if isPinned {
+                            if isPinned && isFormalSection {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 10, weight: .regular))
                                     .foregroundColor(palette.tertiaryText)
@@ -529,7 +703,7 @@ private struct CycleIntentionOverlayView: View {
                         .onTapGesture(count: 1) {
                             onSelectCandidate(candidate.id)
                         }
-                        .if(model.isMorningPlanner && model.candidates.count > 1) { view in
+                        .if(canReorderFormal) { view in
                             view.onDrag {
                                 draggedCandidateID = candidate.id
                                 onUserInteraction()
@@ -540,6 +714,18 @@ private struct CycleIntentionOverlayView: View {
                         // Right trailing slot: zero button wall at rest; monochrome SF Symbols on hover/focus
                         if showActions {
                             HStack(spacing: 3) {
+                                if !isFormalSection {
+                                    rowSymbolButton(
+                                        key: "\(candidate.id)-promote",
+                                        systemName: "plus.circle",
+                                        hoverSymbolName: "plus.circle.fill",
+                                        help: "加入今日清单 (A)",
+                                        isDestructive: false
+                                    ) {
+                                        onTriageAction(candidate, .promote)
+                                    }
+                                }
+
                                 rowSymbolButton(
                                     key: "\(candidate.id)-complete",
                                     systemName: "checkmark.circle",
@@ -570,7 +756,7 @@ private struct CycleIntentionOverlayView: View {
                                     onTriageAction(candidate, .archive)
                                 }
 
-                                if model.isMorningPlanner && model.candidates.count > 1 {
+                                if canReorderFormal {
                                     rowSymbolButton(
                                         key: "\(candidate.id)-up",
                                         systemName: "chevron.up",
@@ -596,11 +782,11 @@ private struct CycleIntentionOverlayView: View {
                                     }
                                 }
                             }
-                        } else if let calmMeta = model.calmMetaLabel(for: candidate) {
+                        } else if let calmMeta = model.calmMetaLabel(for: candidate, isFormalSection: isFormalSection) {
                             Text(calmMeta)
-                                .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                                .font(.system(size: 11.5, weight: .regular))
                                 .foregroundColor(palette.tertiaryText)
-                        } else if model.isMorningPlanner && model.candidates.count > 1 {
+                        } else if canReorderFormal {
                             Image(systemName: "line.3.horizontal")
                                 .font(.system(size: 12, weight: .regular))
                                 .foregroundColor(palette.tertiaryText.opacity(0.72))
@@ -621,13 +807,21 @@ private struct CycleIntentionOverlayView: View {
                     }
                 }
                 .contextMenu {
+                    if !isFormalSection {
+                        Button("加入今日清单 (A)") {
+                            onTriageAction(candidate, .promote)
+                        }
+                        Divider()
+                    }
                     Button("编辑标题与下一步…") {
                         beginInlineEdit(for: candidate)
                     }
-                    Button(isPinned ? "取消置顶" : "置顶（豁免 TTL 自动沉底）") {
-                        onTogglePin(candidate)
+                    if isFormalSection {
+                        Button(isPinned ? "取消置顶" : "置顶（豁免 TTL 自动沉底）") {
+                            onTogglePin(candidate)
+                        }
                     }
-                    if model.isMorningPlanner && model.candidates.count > 1 {
+                    if canReorderFormal {
                         Divider()
                         Button("上移优先级 (⌥↑)") {
                             onMoveCandidate(candidate, -1)
@@ -986,10 +1180,16 @@ private struct CycleIntentionOverlayView: View {
                 } else {
                     HStack(spacing: 8) {
                         kbdPair("↑↓", "选择")
-                        kbdPair("↵", primaryEnterHintLabel)
-                        kbdPair("E", "完成")
-                        if model.isMorningPlanner && model.candidates.count > 1 {
-                            kbdPair("⌥↑↓", "排序")
+                        if model.isFocusedInRecommendedSection() {
+                            kbdPair("A", "加入今日")
+                            kbdPair("↵", primaryEnterHintLabel)
+                            kbdPair("X", "归档")
+                        } else {
+                            kbdPair("↵", primaryEnterHintLabel)
+                            kbdPair("E", "完成")
+                            if model.isMorningPlanner && model.formalTodos.count > 1 {
+                                kbdPair("⌥↑↓", "排序")
+                            }
                         }
                     }
                 }
@@ -1035,13 +1235,13 @@ private struct CycleIntentionOverlayView: View {
                         .foregroundColor(palette.secondaryText)
                     }
 
-                    Button(model.isMorningPlanner ? "开始" : "确认") {
+                    Button(primaryActionButtonTitle) {
                         onConfirmSelection()
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(model.candidates.isEmpty ? palette.tertiaryText : palette.accent)
-                    .disabled(model.candidates.isEmpty)
+                    .foregroundColor(model.allItems.isEmpty ? palette.tertiaryText : palette.accent)
+                    .disabled(model.allItems.isEmpty)
                 }
             }
             .padding(.horizontal, OverlayDirectionBLayout.panelHorizontalPadding)
@@ -1049,8 +1249,18 @@ private struct CycleIntentionOverlayView: View {
         }
     }
 
+    private var primaryActionButtonTitle: String {
+        if model.isFocusedInRecommendedSection() {
+            return model.isMorningPlanner ? "加入今日" : "加入并专注"
+        }
+        return model.isMorningPlanner ? "开始" : "确认"
+    }
+
     private var primaryEnterHintLabel: String {
-        if model.isMorningPlanner { return "确认" }
+        if model.isFocusedInRecommendedSection() {
+            return model.isMorningPlanner ? "加入今日" : "加入并专注"
+        }
+        if model.isMorningPlanner { return "开始" }
         if let focused = model.keyboardFocusedCandidate(), model.isCurrentActiveTask(focused) {
             return "保持"
         }
@@ -1115,6 +1325,7 @@ final class CycleIntentionOverlayController {
     private weak var previouslyActiveApp: NSRunningApplication?
 
     var onSelectionConfirmed: (([String], [String], Bool) -> Void)?
+    var onPromoteAndStart: ((IntentionCandidate, Bool) -> Void)?
     var onKeepCurrentTask: ((IntentionCandidate) -> Void)?
     var onRejectionSubmitted: ((String?, Bool) -> Void)?
     var onSkipped: (() -> Void)?
@@ -1157,7 +1368,9 @@ final class CycleIntentionOverlayController {
 
     func show(
         mode: ProactiveOverlayMode,
-        candidates: [IntentionCandidate],
+        formalTodos: [IntentionCandidate],
+        recommendedCandidates: [IntentionCandidate],
+        defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit,
         pinnedIDs: Set<String> = [],
         suggestedRuleCondition: String? = nil,
         savedRules: [DeterministicTaskRule] = []
@@ -1170,7 +1383,9 @@ final class CycleIntentionOverlayController {
         clearUndoBanner(shouldResize: false)
         model.reset(
             mode: mode,
-            candidates: candidates,
+            formalTodos: formalTodos,
+            recommendedCandidates: recommendedCandidates,
+            defaultVisibleRecommendedCount: defaultVisibleRecommendedCount,
             pinnedIDs: pinnedIDs,
             suggestedRuleCondition: suggestedRuleCondition,
             savedRules: savedRules
@@ -1250,17 +1465,26 @@ final class CycleIntentionOverlayController {
     }
 
     func updateLiveState(
-        candidates: [IntentionCandidate],
+        formalTodos: [IntentionCandidate],
+        recommendedCandidates: [IntentionCandidate],
         pinnedIDs: Set<String>,
-        savedRules: [DeterministicTaskRule]? = nil
+        savedRules: [DeterministicTaskRule]? = nil,
+        preferredFocusID: String? = nil
     ) {
-        model.refreshCandidates(candidates, pinnedIDs: pinnedIDs, savedRules: savedRules)
+        model.refreshDualSections(
+            formalTodos: formalTodos,
+            recommendedCandidates: recommendedCandidates,
+            pinnedIDs: pinnedIDs,
+            savedRules: savedRules,
+            preferredFocusID: preferredFocusID
+        )
         resizeAndPositionPanel(on: preferredDisplayScreen(), animated: true)
     }
 
     func showUndoBanner(_ entry: TaskTriageUndoEntry) {
         let calmMessage: String = {
             switch entry.action {
+            case .promote: return "已加入今日"
             case .complete: return "已完成"
             case .snoozeToday: return "已移出今日"
             case .archive: return "已归档"
@@ -1470,13 +1694,13 @@ final class CycleIntentionOverlayController {
 
     private func handleMoveCandidate(_ candidate: IntentionCandidate, delta: Int) {
         guard model.isMorningPlanner else { return }
-        guard let idx = model.candidates.firstIndex(where: { $0.id == candidate.id }) else { return }
+        guard let idx = model.formalTodos.firstIndex(where: { $0.id == candidate.id }) else { return }
         let target = idx + delta
-        guard model.candidates.indices.contains(target) else { return }
-        var reordered = model.candidates
+        guard model.formalTodos.indices.contains(target) else { return }
+        var reordered = model.formalTodos
         let item = reordered.remove(at: idx)
         reordered.insert(item, at: target)
-        model.candidates = reordered
+        model.formalTodos = reordered
         model.focusedCandidateID = candidate.id
         model.selectedIDs = [candidate.id]
         onUserInteraction?()
@@ -1485,10 +1709,10 @@ final class CycleIntentionOverlayController {
 
     private func handleReorderCandidates(_ orderedIDs: [String]) {
         guard model.isMorningPlanner else { return }
-        let lookup = Dictionary(uniqueKeysWithValues: model.candidates.map { ($0.id, $0) })
+        let lookup = Dictionary(uniqueKeysWithValues: model.formalTodos.map { ($0.id, $0) })
         let reordered = orderedIDs.compactMap { lookup[$0] }
-        guard reordered.count == model.candidates.count else { return }
-        model.candidates = reordered
+        guard reordered.count == model.formalTodos.count else { return }
+        model.formalTodos = reordered
         if let first = reordered.first, model.focusedCandidateID == nil {
             model.focusedCandidateID = first.id
             model.selectedIDs = [first.id]
@@ -1497,29 +1721,47 @@ final class CycleIntentionOverlayController {
         onReorderCandidates?(reordered.map { $0.taskID ?? $0.id })
     }
 
-    private func handleConfirmSelection(preferSuggestedInChangeMode: Bool = false) {
+    private func handleConfirmSelection(preferSuggestedInChangeMode: Bool = false, forceStartIfRecommended: Bool = false) {
         onUserInteraction?()
-        if model.candidates.isEmpty {
+        if model.allItems.isEmpty {
             onSkipped?()
             return
         }
 
         if !model.isMorningPlanner {
             if preferSuggestedInChangeMode,
-               let suggested = model.candidates.first(where: { !model.isCurrentActiveTask($0) }) {
-                let orderedTaskIDs = model.candidates.map { $0.taskID ?? $0.id }
-                onSelectionConfirmed?([suggested.id], orderedTaskIDs, model.rememberWorkspaceRule)
+               let suggested = model.recommendedCandidates.first ?? model.formalTodos.first(where: { !model.isCurrentActiveTask($0) }) {
+                if model.isCandidateInRecommendedSection(suggested) {
+                    onPromoteAndStart?(suggested, model.rememberWorkspaceRule)
+                } else {
+                    let orderedTaskIDs = model.formalTodos.map { $0.taskID ?? $0.id }
+                    onSelectionConfirmed?([suggested.id], orderedTaskIDs, model.rememberWorkspaceRule)
+                }
                 return
             }
-            if let focused = model.keyboardFocusedCandidate(),
-               model.isCurrentActiveTask(focused) {
-                handleKeepCurrentTask()
-                return
+            if let focused = model.keyboardFocusedCandidate() {
+                if model.isCurrentActiveTask(focused) {
+                    handleKeepCurrentTask()
+                    return
+                }
+                if model.isCandidateInRecommendedSection(focused) {
+                    onPromoteAndStart?(focused, model.rememberWorkspaceRule)
+                    return
+                }
             }
+        } else if let focused = model.keyboardFocusedCandidate(),
+                  model.isCandidateInRecommendedSection(focused) {
+            if forceStartIfRecommended {
+                onPromoteAndStart?(focused, model.rememberWorkspaceRule)
+            } else {
+                // Morning planner: Enter on a recommended candidate promotes it into Formal Today's Checklist and selects it
+                onTriageAction?(focused, .promote)
+            }
+            return
         }
 
-        let orderedTaskIDs = model.candidates.map { $0.taskID ?? $0.id }
-        let primaryID = model.focusedCandidateID ?? model.selectedIDs.first ?? model.candidates.first?.id
+        let orderedTaskIDs = model.formalTodos.map { $0.taskID ?? $0.id }
+        let primaryID = model.focusedCandidateID ?? model.selectedIDs.first ?? model.formalTodos.first?.id ?? model.recommendedCandidates.first?.id
         guard let chosen = primaryID else {
             onSkipped?()
             return
@@ -1556,25 +1798,29 @@ final class CycleIntentionOverlayController {
                 return nil
             }
 
-            // Cmd+Enter: Morning -> confirm & start #1; Change prompt -> switch to top suggested/high-pri item
+            // Cmd+Enter: Morning -> confirm & start #1 formal (or promote & start focused candidate); Change prompt -> switch to top suggested/high-pri item
             if mods.contains(.command), (event.keyCode == 36 || event.keyCode == 76) {
                 if !isEditingText {
-                    if self.model.isMorningPlanner, let first = self.model.candidates.first {
-                        self.model.focusedCandidateID = first.id
-                        self.model.selectedIDs = [first.id]
+                    if self.model.isMorningPlanner, let firstFormal = self.model.formalTodos.first {
+                        self.model.focusedCandidateID = firstFormal.id
+                        self.model.selectedIDs = [firstFormal.id]
                     }
-                    self.handleConfirmSelection(preferSuggestedInChangeMode: true)
+                    self.handleConfirmSelection(preferSuggestedInChangeMode: true, forceStartIfRecommended: true)
                     return nil
                 }
             }
 
-            // Option+Up / Option+Down: Morning Planner priority reorder
+            // Option+Up / Option+Down: Morning Planner priority reorder (strictly within Formal Today's Checklist)
             if mods.contains(.option), !isEditingText, self.model.isMorningPlanner {
-                if event.keyCode == 126, let target = self.model.keyboardFocusedCandidate() {
+                if event.keyCode == 126,
+                   let target = self.model.keyboardFocusedCandidate(),
+                   self.model.isCandidateInFormalSection(target) {
                     self.handleMoveCandidate(target, delta: -1)
                     return nil
                 }
-                if event.keyCode == 125, let target = self.model.keyboardFocusedCandidate() {
+                if event.keyCode == 125,
+                   let target = self.model.keyboardFocusedCandidate(),
+                   self.model.isCandidateInFormalSection(target) {
                     self.handleMoveCandidate(target, delta: 1)
                     return nil
                 }
@@ -1642,6 +1888,13 @@ final class CycleIntentionOverlayController {
                 }
                 if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {
                     switch chars {
+                    case "a":
+                        if let target = self.model.keyboardFocusedCandidate(),
+                           self.model.isCandidateInRecommendedSection(target) {
+                            self.onUserInteraction?()
+                            self.onTriageAction?(target, .promote)
+                            return nil
+                        }
                     case "e":
                         if let target = self.model.keyboardFocusedCandidate() {
                             self.onUserInteraction?()
@@ -1663,8 +1916,9 @@ final class CycleIntentionOverlayController {
                     case "1", "2", "3", "4", "5", "6", "7", "8":
                         if let digit = Int(chars) {
                             let idx = digit - 1
-                            if idx < self.model.candidates.count {
-                                let cand = self.model.candidates[idx]
+                            let nav = self.model.navigableItems
+                            if idx < nav.count {
+                                let cand = nav[idx]
                                 self.handleSelectCandidate(cand.id)
                                 return nil
                             }

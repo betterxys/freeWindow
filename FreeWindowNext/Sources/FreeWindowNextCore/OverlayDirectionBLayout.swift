@@ -93,8 +93,115 @@ public enum OverlayDirectionBLayout {
     public static let hoverButtonSize: CGFloat = 24
     public static let symbolSize: CGFloat = 13.5
 
+    // Dual-section deterministic chrome tokens
+    public static let sectionHeaderHeight: CGFloat = 24
+    public static let sectionDividerBlockHeight: CGFloat = 13 // top 6 + 1px line + bottom 6
+    public static let emptyFormalRowHeight: CGFloat = 44
+    public static let expandToggleRowHeight: CGFloat = 32
+    public static let defaultVisibleRecommendedLimit: Int = 4
+    /// Maximum unscrolled content height before smooth internal ScrollView engages (~8.5 rows + headers).
+    public static let maxDualUnscrolledContentHeight: CGFloat = 460
+
     public static func panelWidth(isMorningPlanner: Bool) -> CGFloat {
         isMorningPlanner ? morningPanelWidth : cyclePromptPanelWidth
+    }
+
+    /// Exact natural height for the unified Dual-Section list ("今日清单" + "候选推荐" + optional expand row).
+    public static func dualSectionContentHeight(
+        formalCount: Int,
+        recommendedTotalCount: Int,
+        defaultVisibleRecommendedCount: Int = defaultVisibleRecommendedLimit,
+        isRecommendedExpanded: Bool = false,
+        isEditingAnyRow: Bool = false
+    ) -> (
+        formalSectionHeight: CGFloat,
+        recommendedSectionHeight: CGFloat,
+        visibleRecommendedCount: Int,
+        hiddenRecommendedCount: Int,
+        totalContentHeight: CGFloat
+    ) {
+        let formalRowsH: CGFloat
+        if formalCount == 0 {
+            formalRowsH = emptyFormalRowHeight
+        } else {
+            formalRowsH = CGFloat(formalCount) * rowHeight + CGFloat(max(0, formalCount - 1)) * rowSpacing
+        }
+        let formalSectionH = sectionHeaderHeight + formalRowsH
+
+        let visibleRec = isRecommendedExpanded
+            ? recommendedTotalCount
+            : min(recommendedTotalCount, max(1, defaultVisibleRecommendedCount))
+        let hiddenRec = max(0, recommendedTotalCount - visibleRec)
+
+        let recommendedSectionH: CGFloat
+        if recommendedTotalCount <= 0 {
+            recommendedSectionH = 0
+        } else {
+            let recRowsH = CGFloat(visibleRec) * rowHeight + CGFloat(max(0, visibleRec - 1)) * rowSpacing
+            let toggleH: CGFloat = (recommendedTotalCount > defaultVisibleRecommendedCount) ? (rowSpacing + expandToggleRowHeight) : 0
+            recommendedSectionH = sectionDividerBlockHeight + sectionHeaderHeight + recRowsH + toggleH
+        }
+
+        let editExtra: CGFloat = (isEditingAnyRow && (formalCount > 0 || visibleRec > 0)) ? inlineEditExtraHeight : 0
+        let total = formalSectionH + recommendedSectionH + listVerticalPadding + editExtra
+        return (formalSectionH, recommendedSectionH, visibleRec, hiddenRec, total)
+    }
+
+    /// Computes complete deterministic panel & list viewport metrics for the Dual-Section layout.
+    /// Zero half-row clipping when within viewport cap; smooth internal scrolling when expanded beyond cap.
+    public static func computeDualSectionMetrics(
+        isMorningPlanner: Bool,
+        formalCount: Int,
+        recommendedTotalCount: Int,
+        defaultVisibleRecommendedCount: Int = defaultVisibleRecommendedLimit,
+        isRecommendedExpanded: Bool = false,
+        hasSubtitle: Bool,
+        hasHint: Bool = false,
+        isEditingAnyRow: Bool = false,
+        isRulesDrawerExpanded: Bool = false,
+        savedRuleCount: Int = 0,
+        maxAvailableScreenHeight: CGFloat? = nil
+    ) -> OverlayDirectionBMetrics {
+        let width = panelWidth(isMorningPlanner: isMorningPlanner)
+        let headerH = hasSubtitle ? headerHeightWithSubtitle : headerHeightNoSubtitle
+        let hintH = hasHint ? hintRowHeight : 0
+        let drawerH = rulesDrawerHeight(isExpanded: isRulesDrawerExpanded, savedRuleCount: savedRuleCount)
+        let chromeH = headerH + hintH + addSectionHeight + drawerH + footerHeight
+
+        let parts = dualSectionContentHeight(
+            formalCount: formalCount,
+            recommendedTotalCount: recommendedTotalCount,
+            defaultVisibleRecommendedCount: defaultVisibleRecommendedCount,
+            isRecommendedExpanded: isRecommendedExpanded,
+            isEditingAnyRow: isEditingAnyRow
+        )
+        let fullContentH = parts.totalContentHeight
+        let capByDefault = maxDualUnscrolledContentHeight + (isEditingAnyRow ? inlineEditExtraHeight : 0)
+        var targetViewportH = fullContentH <= capByDefault ? fullContentH : capByDefault
+
+        if let maxScreenH = maxAvailableScreenHeight {
+            let maxPanelH = max(minPanelHeight, floor(maxScreenH - defaultScreenEdgeMargin * 2))
+            let maxViewportByScreen = max(rowHeight * 2 + sectionHeaderHeight + listVerticalPadding, maxPanelH - chromeH)
+            if targetViewportH > maxViewportByScreen {
+                targetViewportH = maxViewportByScreen
+            }
+        }
+
+        let needsScroll = fullContentH > targetViewportH + 0.5
+        let totalHeight = max(minPanelHeight, ceil(chromeH + targetViewportH))
+
+        return OverlayDirectionBMetrics(
+            panelWidth: width,
+            headerHeight: headerH,
+            listContentHeight: fullContentH,
+            listViewportHeight: ceil(targetViewportH),
+            needsListScroll: needsScroll,
+            hintHeight: hintH,
+            addSectionHeight: addSectionHeight,
+            rulesDrawerHeight: drawerH,
+            footerHeight: footerHeight,
+            panelHeight: totalHeight
+        )
     }
 
     /// Exact natural height required to render `itemCount` rows without clipping.

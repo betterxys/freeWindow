@@ -22,6 +22,10 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
     public let aliases: [String]
     public let source: IntentionCandidateSource
     public let score: Double
+    public let priorityTier: CandidatePriorityTier?
+    public let urgencyScore: Double?
+    public let importanceScore: Double?
+    public let isFormalTodo: Bool
 
     public init(
         id: String,
@@ -34,7 +38,11 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         priority: String? = nil,
         aliases: [String] = [],
         source: IntentionCandidateSource = .memoryHub,
-        score: Double = 0
+        score: Double = 0,
+        priorityTier: CandidatePriorityTier? = nil,
+        urgencyScore: Double? = nil,
+        importanceScore: Double? = nil,
+        isFormalTodo: Bool = false
     ) {
         let cleanTitle = MemoryHubContextLoader.sanitizeShortText(title, maxLength: 60)
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -58,6 +66,95 @@ public struct IntentionCandidate: Codable, Equatable, Identifiable {
         self.aliases = aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         self.source = source
         self.score = (score * 100.0).rounded() / 100.0
+        self.priorityTier = priorityTier
+        self.urgencyScore = urgencyScore.map { ($0 * 100.0).rounded() / 100.0 }
+        self.importanceScore = importanceScore.map { ($0 * 100.0).rounded() / 100.0 }
+        self.isFormalTodo = isFormalTodo
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, taskID, title, shortLabel, reason, nextStep, project, priority, aliases, source, score
+        case priorityTier, urgencyScore, importanceScore, isFormalTodo
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let taskID = try c.decodeIfPresent(String.self, forKey: .taskID)
+        let title = try c.decode(String.self, forKey: .title)
+        let shortLabel = try c.decodeIfPresent(String.self, forKey: .shortLabel)
+        let reason = try c.decode(String.self, forKey: .reason)
+        let nextStep = try c.decodeIfPresent(String.self, forKey: .nextStep)
+        let project = try c.decodeIfPresent(String.self, forKey: .project)
+        let priority = try c.decodeIfPresent(String.self, forKey: .priority)
+        let aliases = (try? c.decodeIfPresent([String].self, forKey: .aliases)) ?? []
+        let source = (try? c.decodeIfPresent(IntentionCandidateSource.self, forKey: .source)) ?? .memoryHub
+        let score = (try? c.decodeIfPresent(Double.self, forKey: .score)) ?? 0
+        let priorityTier = try c.decodeIfPresent(CandidatePriorityTier.self, forKey: .priorityTier)
+        let urgencyScore = try c.decodeIfPresent(Double.self, forKey: .urgencyScore)
+        let importanceScore = try c.decodeIfPresent(Double.self, forKey: .importanceScore)
+        let isFormalTodo = (try? c.decodeIfPresent(Bool.self, forKey: .isFormalTodo)) ?? false
+        self.init(
+            id: id,
+            taskID: taskID,
+            title: title,
+            shortLabel: shortLabel,
+            reason: reason,
+            nextStep: nextStep,
+            project: project,
+            priority: priority,
+            aliases: aliases,
+            source: source,
+            score: score,
+            priorityTier: priorityTier,
+            urgencyScore: urgencyScore,
+            importanceScore: importanceScore,
+            isFormalTodo: isFormalTodo
+        )
+    }
+
+    public func withPriorityAssessment(
+        _ assessment: CandidatePriorityAssessment,
+        adjustedScore: Double? = nil,
+        isFormalTodo: Bool? = nil
+    ) -> IntentionCandidate {
+        IntentionCandidate(
+            id: id,
+            taskID: taskID,
+            title: title,
+            shortLabel: shortLabel,
+            reason: reason,
+            nextStep: nextStep,
+            project: project,
+            priority: priority,
+            aliases: aliases,
+            source: source,
+            score: adjustedScore ?? score,
+            priorityTier: assessment.tier,
+            urgencyScore: assessment.urgencyScore,
+            importanceScore: assessment.importanceScore,
+            isFormalTodo: isFormalTodo ?? self.isFormalTodo
+        )
+    }
+
+    public func markedAsFormalTodo(_ flag: Bool = true) -> IntentionCandidate {
+        IntentionCandidate(
+            id: id,
+            taskID: taskID,
+            title: title,
+            shortLabel: shortLabel,
+            reason: reason,
+            nextStep: nextStep,
+            project: project,
+            priority: priority,
+            aliases: aliases,
+            source: source,
+            score: score,
+            priorityTier: priorityTier,
+            urgencyScore: urgencyScore,
+            importanceScore: importanceScore,
+            isFormalTodo: flag
+        )
     }
 }
 
@@ -1401,6 +1498,54 @@ public enum CycleIntentionRecommender {
             }
         }
 
+        // Enrich every candidate with deterministic Importance × Urgency assessment
+        // so high-impact/urgent items rise cleanly and chatter/vague fragments sink to the bottom.
+        let taskLookup: [String: MemoryHubTaskCandidate] = Dictionary(
+            uniqueKeysWithValues: context.memoryHubTasks.map { (TaskTriageState.normalizeKey($0.id), $0) }
+        )
+        let matchedRuleKey: String? = {
+            guard let signal = context.activeRuleSignal,
+                  !context.deterministicRules.isEmpty,
+                  let ruleMatch = DeterministicTaskRuleMatcher.match(rules: context.deterministicRules, signal: signal) else {
+                return nil
+            }
+            return TaskTriageState.normalizeKey(ruleMatch.rule.targetTaskID ?? "rule:\(ruleMatch.rule.id)")
+        }()
+
+        scoredCandidates = scoredCandidates.map { cand in
+            let candKey = TaskTriageState.normalizeKey(cand.taskID ?? cand.id)
+            let rawTask = taskLookup[candKey]
+            let matchesWS: Bool = {
+                if cand.source == .activeWorkspace { return true }
+                guard let ws = normActiveWS, ws.count >= 3 else { return false }
+                let normProj = MemoryHubTaskMatcher.normalize(cand.project ?? "")
+                let normT = MemoryHubTaskMatcher.normalize(cand.title)
+                return (!normProj.isEmpty && (ws == normProj || ws.contains(normProj) || normProj.contains(ws)))
+                    || normT.contains(ws)
+            }()
+            let fbDelta = context.feedbackProfile.scoreAdjustment(forKey: cand.taskID ?? cand.id, hour: context.currentHour)
+            let assessment = CandidatePriorityRanker.assess(
+                CandidatePriorityInput(
+                    title: cand.title,
+                    nextStep: cand.nextStep ?? rawTask?.nextStep,
+                    project: cand.project ?? rawTask?.project,
+                    explicitPriority: rawTask?.priority ?? cand.priority,
+                    personalFocus: rawTask?.personalFocus,
+                    dueDate: rawTask?.dueDate,
+                    derivedKind: rawTask?.derivedKind,
+                    effectiveDateISO: rawTask?.effectiveDateISO ?? rawTask?.updatedAt,
+                    isActiveWorkspace: matchesWS,
+                    matchesDeterministicRule: matchedRuleKey != nil && candKey == matchedRuleKey,
+                    feedbackScoreDelta: fbDelta,
+                    referenceDate: context.referenceDate,
+                    timeZone: context.timeZone
+                )
+            )
+            // Blend Importance × Urgency into recommender score while preserving rhythm & feedback monotonicity
+            let priorityDelta = (assessment.urgencyScore * 0.18 + assessment.importanceScore * 0.14) - assessment.noisePenalty
+            return cand.withPriorityAssessment(assessment, adjustedScore: cand.score + priorityDelta)
+        }
+
         // Note: Intentionally NO fallback padding with stale tasks or unverified config.currentTaskTag.
         // Quality over quantity: 0 fresh candidates -> [] (triggers clean single-line custom goal input).
 
@@ -1420,6 +1565,11 @@ public enum CycleIntentionRecommender {
             }
             if abs(lhs.score - rhs.score) > 0.001 {
                 return lhs.score > rhs.score
+            }
+            let lTier = lhs.priorityTier?.rank ?? 1
+            let rTier = rhs.priorityTier?.rank ?? 1
+            if lTier != rTier {
+                return lTier > rTier
             }
             if lhs.source != rhs.source {
                 return sourceSortRank(lhs.source) < sourceSortRank(rhs.source)
