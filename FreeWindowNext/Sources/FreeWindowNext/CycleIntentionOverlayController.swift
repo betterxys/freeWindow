@@ -610,15 +610,6 @@ private struct CycleIntentionOverlayView: View {
                         pillActionButton(label: "X", help: "归档不再推荐 (X)", tint: .red) {
                             onTriageAction(candidate, .archive)
                         }
-                        if isHovered || isFocused {
-                            iconActionButton(
-                                systemName: "trash",
-                                help: "删除/移除任务",
-                                tint: .red.opacity(0.85)
-                            ) {
-                                onTriageAction(candidate, .delete)
-                            }
-                        }
                     }
                 }
                 .padding(.horizontal, 10)

@@ -292,7 +292,7 @@ func runProactiveTriageAndRulesTests() {
     }
 
     // =========================================================================
-    // 3. Inline Micro-Actions (Complete E / Snooze H / Archive X / Delete) + 5-second Undo
+    // 3. Inline Micro-Actions (Complete E / Snooze H / Archive X) + 5-second Undo
     // =========================================================================
     let undoTriageURL = tmpRoot.appendingPathComponent("undo-triage.json")
     let undoStore = TaskTriageStore(fileURL: undoTriageURL, timeZone: tz)
@@ -323,15 +323,23 @@ func runProactiveTriageAndRulesTests() {
           && undoStore.undoLastAction(at: t0.addingTimeInterval(5.2)) == nil
           && undoStore.loadState().isArchived("t5"))
 
-    // 3d. Delete custom task + Undo within 5s restores custom task
-    let tempCustom = undoStore.addCustomTask(title: "临时评审准备", priority: "P1", now: t0)!
-    _ = undoStore.deleteTask(taskID: tempCustom.id, title: tempCustom.title, now: t0.addingTimeInterval(10))
-    check("P0-3 Delete removes custom task immediately",
-          undoStore.loadState().isDeleted(tempCustom.id)
-          && !undoStore.loadState().customTasks.contains(where: { $0.id == tempCustom.id }))
+    // 3d. Archiving custom task via X hides it cleanly and Undo within 5s restores it
+    let tempCustom = undoStore.addCustomTask(title: "临时评审准备", priority: "P1", pinned: true, now: t0)!
+    _ = undoStore.archiveTask(taskID: tempCustom.id, title: tempCustom.title, reason: "manual", now: t0.addingTimeInterval(10))
+    let customSearchableWhileArchived = TaskTriageStore.buildSearchableTasks(
+        memoryHubTasks: [],
+        triageState: undoStore.loadState(),
+        referenceDate: t0.addingTimeInterval(11),
+        timeZone: tz
+    )
+    check("P0-3 Archive (X) on custom task hides from active pool while staying searchable",
+          undoStore.loadState().isArchived(tempCustom.id)
+          && undoStore.loadState().isHiddenFromActivePool(tempCustom.id, onDayKey: todayKey)
+          && customSearchableWhileArchived.contains(where: { $0.id == tempCustom.id && $0.status == .archivedManual }))
     _ = undoStore.undoLastAction(at: t0.addingTimeInterval(12))
-    check("P0-3 Undo within 5s restores deleted custom task",
-          !undoStore.loadState().isDeleted(tempCustom.id)
+    check("P0-3 Undo within 5s restores archived custom task",
+          !undoStore.loadState().isArchived(tempCustom.id)
+          && undoStore.loadState().isPinned(tempCustom.id)
           && undoStore.loadState().customTasks.contains(where: { $0.id == tempCustom.id }))
 
     // =========================================================================

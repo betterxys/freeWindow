@@ -431,7 +431,7 @@ private struct QuickSwitcherView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("打开今日晨间排期与优先级排序")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("调整今日任务顺序、状态、新增/删除或管理确定性规则")
+                    Text("调整今日任务顺序、状态、新增任务或管理确定性规则")
                         .font(.system(size: 11))
                         .opacity(0.82)
                 }

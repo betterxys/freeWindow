@@ -5,7 +5,6 @@ public enum TaskTriageActionKind: String, Codable, Sendable {
     case complete = "complete"
     case snoozeToday = "snooze_today"
     case archive = "archive"
-    case delete = "delete"
     case restore = "restore"
     case pin = "pin"
     case unpin = "unpin"
@@ -155,7 +154,6 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
     public var completed: [String: TaskTriageRecord]
     public var snoozed: [String: TaskSnoozeRecord]
     public var archived: [String: TaskTriageRecord]
-    public var deletedIDs: [String]
     public var pinnedIDs: [String]
     public var customTasks: [LocalCustomTask]
     public var overrides: [String: TaskLocalOverride]
@@ -168,7 +166,6 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         completed: [String: TaskTriageRecord] = [:],
         snoozed: [String: TaskSnoozeRecord] = [:],
         archived: [String: TaskTriageRecord] = [:],
-        deletedIDs: [String] = [],
         pinnedIDs: [String] = [],
         customTasks: [LocalCustomTask] = [],
         overrides: [String: TaskLocalOverride] = [:],
@@ -180,7 +177,6 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         self.completed = completed
         self.snoozed = snoozed
         self.archived = archived
-        self.deletedIDs = deletedIDs
         self.pinnedIDs = pinnedIDs
         self.customTasks = customTasks
         self.overrides = overrides
@@ -207,18 +203,13 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         archived[Self.normalizeKey(taskID)] != nil
     }
 
-    public func isDeleted(_ taskID: String) -> Bool {
-        let key = Self.normalizeKey(taskID)
-        return deletedIDs.contains { Self.normalizeKey($0) == key }
-    }
-
     public func isSnoozed(_ taskID: String, onDayKey todayKey: String) -> Bool {
         guard let record = snoozed[Self.normalizeKey(taskID)] else { return false }
         return record.untilDayKey >= todayKey
     }
 
     public func isHiddenFromActivePool(_ taskID: String, onDayKey todayKey: String) -> Bool {
-        isCompleted(taskID) || isArchived(taskID) || isDeleted(taskID) || isSnoozed(taskID, onDayKey: todayKey)
+        isCompleted(taskID) || isArchived(taskID) || isSnoozed(taskID, onDayKey: todayKey)
     }
 
     public static func normalizeKey(_ raw: String) -> String {
@@ -577,6 +568,9 @@ public final class TaskTriageStore {
         after.archived[key] = TaskTriageRecord(taskID: taskID, title: title, reason: reason, updatedAtISO: nowISO)
         after.snoozed.removeValue(forKey: key)
         after.pinnedIDs.removeAll { TaskTriageState.normalizeKey($0) == key }
+        if let customIdx = after.customTasks.firstIndex(where: { TaskTriageState.normalizeKey($0.id) == key }) {
+            after.customTasks[customIdx].pinned = false
+        }
         removeFromActivePlanLocked(taskID: taskID, state: &after)
         after.updatedAtISO = nowISO
         saveStateLocked(after)
@@ -596,45 +590,6 @@ public final class TaskTriageStore {
         return entry
     }
 
-    @discardableResult
-    public func deleteTask(
-        taskID: String,
-        title: String,
-        now: Date = Date(),
-        undoWindowSeconds: TimeInterval = defaultUndoWindowSeconds
-    ) -> TaskTriageUndoEntry {
-        lock.lock()
-        defer { lock.unlock() }
-        let before = loadStateLocked()
-        var after = before
-        let key = TaskTriageState.normalizeKey(taskID)
-        let nowISO = ISO8601DateFormatter().string(from: now)
-        after.customTasks.removeAll { TaskTriageState.normalizeKey($0.id) == key }
-        if !after.deletedIDs.contains(where: { TaskTriageState.normalizeKey($0) == key }) {
-            after.deletedIDs.append(taskID)
-        }
-        after.pinnedIDs.removeAll { TaskTriageState.normalizeKey($0) == key }
-        after.snoozed.removeValue(forKey: key)
-        after.archived.removeValue(forKey: key)
-        after.completed.removeValue(forKey: key)
-        removeFromActivePlanLocked(taskID: taskID, state: &after)
-        after.updatedAtISO = nowISO
-        saveStateLocked(after)
-
-        let entry = TaskTriageUndoEntry(
-            id: UUID().uuidString,
-            action: .delete,
-            taskID: taskID,
-            taskTitle: title,
-            message: "已移除任务：\(shortLabel(title))",
-            previousState: before,
-            createdAt: now,
-            expiresAt: now.addingTimeInterval(undoWindowSeconds)
-        )
-        latestUndo = entry
-        return entry
-    }
-
     /// Restores a previously archived / snoozed / completed / TTL-decayed task back into active pool
     /// and records a fresh adoption timestamp so TTL resets cleanly.
     public func restoreTask(taskID: String, now: Date = Date()) {
@@ -646,7 +601,6 @@ public final class TaskTriageStore {
         state.archived.removeValue(forKey: key)
         state.snoozed.removeValue(forKey: key)
         state.completed.removeValue(forKey: key)
-        state.deletedIDs.removeAll { TaskTriageState.normalizeKey($0) == key }
         state.lastAdoptedAtByKey[key] = nowISO
         state.updatedAtISO = nowISO
         saveStateLocked(state)
@@ -919,7 +873,7 @@ public final class TaskTriageStore {
         var changed = false
         for candidate in candidates {
             let key = TaskTriageState.normalizeKey(candidate.id)
-            if state.archived[key] == nil && state.completed[key] == nil && !state.isDeleted(candidate.id) {
+            if state.archived[key] == nil && state.completed[key] == nil {
                 state.archived[key] = TaskTriageRecord(
                     taskID: candidate.id,
                     title: candidate.title,
@@ -1051,7 +1005,7 @@ public final class TaskTriageStore {
             status: SearchableTaskItem.AvailabilityStatus
         ) {
             let key = TaskTriageState.normalizeKey(id)
-            guard !triageState.isDeleted(id), seen.insert(key).inserted else { return }
+            guard seen.insert(key).inserted else { return }
             items.append(SearchableTaskItem(
                 id: id,
                 title: title,
@@ -1139,6 +1093,20 @@ public final class TaskTriageStore {
                     nextStep: overridden.nextStep ?? "",
                     isCustom: false,
                     status: .archivedTTL
+                )
+            }
+        }
+        for custom in triageState.customTasks {
+            let key = TaskTriageState.normalizeKey(custom.id)
+            if let rec = triageState.archived[key] {
+                appendItem(
+                    id: custom.id,
+                    title: custom.title,
+                    project: custom.project.isEmpty ? "自建任务" : custom.project,
+                    priority: custom.priority,
+                    nextStep: custom.nextStep,
+                    isCustom: true,
+                    status: rec.reason == "ttl_auto" ? .archivedTTL : .archivedManual
                 )
             }
         }

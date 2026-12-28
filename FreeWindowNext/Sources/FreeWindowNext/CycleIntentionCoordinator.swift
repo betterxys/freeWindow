@@ -707,8 +707,6 @@ final class CycleIntentionCoordinator {
                 undoEntry = self.taskTriageStore.snoozeForToday(taskID: targetID, title: candidate.title, now: nowDate)
             case .archive:
                 undoEntry = self.taskTriageStore.archiveTask(taskID: targetID, title: candidate.title, reason: "manual", now: nowDate)
-            case .delete:
-                undoEntry = self.taskTriageStore.deleteTask(taskID: targetID, title: candidate.title, now: nowDate)
             case .restore, .pin, .unpin:
                 undoEntry = nil
             }
@@ -727,7 +725,7 @@ final class CycleIntentionCoordinator {
                 if case .morningPlanner = self.stateMachine.currentOverlayMode { return .morningRhythmTip }
                 return .autoTaskTagger
             }()
-            if actionKind == .archive || actionKind == .delete {
+            if actionKind == .archive {
                 self.logger.logFeature(
                     .overridden(feature: telemetryFeature, override: "triage_\(actionKind.rawValue)", withinSeconds: 0),
                     taskTag: candidate.shortLabel,

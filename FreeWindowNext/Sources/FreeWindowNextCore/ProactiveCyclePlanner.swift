@@ -7,7 +7,7 @@ public enum CycleProactiveTriggerReason: Equatable, Sendable {
     case workspaceChanged(workspaceLabel: String, suggestedTaskTitle: String?)
     /// A new unacknowledged high-priority / urgent / blocker task appeared in MemoryHub or local queue.
     case highPriorityInserted(taskID: String, taskTitle: String)
-    /// Current active task was completed, archived, snoozed, deleted, or never selected.
+    /// Current active task was completed, archived, snoozed, or never selected.
     case activeTaskUnavailable
 
     public var badgeTitle: String {
