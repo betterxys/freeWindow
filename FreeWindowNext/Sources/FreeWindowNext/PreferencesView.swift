@@ -12,6 +12,7 @@ struct PreferencesView: View {
     @State var config: AppConfig
     @State var apiKeyInput: String
     @State var statusMessage: String = ""
+    @State var taskRules: [DeterministicTaskRule]
     @State private var isCalibrating: Bool = false
     @State private var calibrationMessage: String = ""
     @State private var calibrationIsError: Bool = false
@@ -21,6 +22,7 @@ struct PreferencesView: View {
     let onSave: (AppConfig, String) -> Void
     let onCalibratePosture: (@escaping (PostureCalibrationFeedback) -> Void) -> Void
     let onRequestAXTrust: () -> Void
+    let onDeleteTaskRule: (DeterministicTaskRule) -> [DeterministicTaskRule]
 
     var body: some View {
         Form {
@@ -30,8 +32,45 @@ struct PreferencesView: View {
                 Stepper("长休时长（每 4 轮）：\(config.longBreakMinutes) 分钟", value: $config.longBreakMinutes, in: 5...45, step: 5)
                 TextField("当前任务标签", text: $config.currentTaskTag, prompt: Text("例如：常规专注"))
                     .textFieldStyle(.roundedBorder)
-                Toggle("开局焦点推荐（每轮开局选 1–2 件焦点任务）", isOn: $config.cycleIntentionEnabled)
+                Toggle("晨间排期与按变化主动推荐（无变化时自动延续不打断）", isOn: $config.cycleIntentionEnabled)
                 Toggle("高频跨屏往返轻提醒（进阶可关）", isOn: $config.thrashAlertEnabled)
+            }
+
+            Section("本地确定性任务映射规则（优先级高于 hy4 LLM · 0600）") {
+                if taskRules.isEmpty {
+                    Text("暂无规则。在晨间排期、番茄钟推荐卡、QuickSwitcher 或手动修改任务标签时勾选「记住此工作区映射」，即可沉淀永久规则。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(taskRules) { rule in
+                        HStack(spacing: 8) {
+                            Text(rule.kind.displayLabel)
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14))
+                                .foregroundColor(.accentColor)
+                                .cornerRadius(4)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(rule.ruleConditionDescription) → \(rule.targetTaskTitle)")
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                Text("标签：\(rule.targetTaskTag) · 命中 \(rule.hitCount) 次")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                taskRules = onDeleteTaskRule(rule)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("删除此确定性规则")
+                        }
+                    }
+                }
             }
 
             Section("端侧摄像头坐姿与距离提醒") {
@@ -121,6 +160,6 @@ struct PreferencesView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 640)
+        .frame(width: 600, height: 700)
     }
 }

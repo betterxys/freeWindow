@@ -49,8 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var phaseSanitizedTitles: [String] = []
     private var phaseTitleWeights: [String: Int] = [:]
     private var phaseWorkspaceWeights: [String: Int] = [:]
+    private var phaseGitRepoWeights: [String: Int] = [:]
+    private var phaseProjectDirWeights: [String: Int] = [:]
+    private var phaseURLDomainWeights: [String: Int] = [:]
     private var lastObservedSanitizedTitle: String?
     private var lastObservedWorkspace: String?
+    private var lastObservedRuleSignal: WorkspaceRuleSignal = WorkspaceRuleSignal()
     private var lastTitleSampleAt: TimeInterval = 0
     private var preBreakCachedSnapshot: PreBreakContextSnapshot?
     private var lastMatchedTask: MemoryHubTaskCandidate?
@@ -319,6 +323,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        windowCoord.onOpenMorningPlannerRequested = { [weak self] in
+            self?.openCycleIntentionOverlayManually()
+        }
+        windowCoord.searchableTasksProvider = { [weak self] in
+            self?.cycleIntention.searchableTasksForQuickSwitcher() ?? []
+        }
+        windowCoord.suggestedRuleConditionProvider = { [weak self] in
+            self?.cycleIntention.suggestedRuleDescriptionForCurrentWorkspace()
+        }
+        windowCoord.onTaskSelectedFromQuickSwitcher = { [weak self] task, rememberRule in
+            self?.cycleIntention.activateTaskFromQuickSwitcher(task, rememberWorkspaceRule: rememberRule)
+        }
         windowCoord.start()
     }
 
@@ -368,6 +384,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         cycleIntention.recentWorkspacesProvider = { [weak self] in
             self?.rankedPhaseWorkspaces(limit: 4) ?? []
+        }
+        cycleIntention.activeWorkspaceSignalProvider = { [weak self] in
+            self?.captureLiveWorkspaceRuleSignal() ?? WorkspaceRuleSignal()
+        }
+        cycleIntention.onToast = { [weak self] msg in
+            self?.pet.showBubble(msg, duration: 4.5)
         }
         cycleIntention.onIntentionLocked = { [weak self] locked in
             guard let self else { return }
@@ -675,7 +697,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isScreenAsleepOrLocked: screenAsleepOrLocked,
             isUserPresent: userPresent,
             idleSeconds: live.idleSeconds,
-            isBreakOverlayPresented: overlay.isPresented
+            isBreakOverlayPresented: overlay.isPresented,
+            isCommsMode: commsDetector.isInCommsMode
         )
         let gatedForIntention = cycleIntention.shouldPausePomodoroTick(
             workElapsed: engine.workElapsed,
@@ -792,7 +815,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     isScreenAsleepOrLocked: screenAsleepOrLocked,
                     isUserPresent: userPresent,
                     idleSeconds: live.idleSeconds,
-                    isBreakOverlayPresented: overlay.isPresented
+                    isBreakOverlayPresented: overlay.isPresented,
+                    isCommsMode: commsDetector.isInCommsMode
                 )
             }
         }
@@ -829,8 +853,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Daily first-work-start morning rhythm strategy tip (at most once per calendar day)
-        if engine.phase == .working && !postTickGatedForIntention && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
+        // Daily first-work-start morning rhythm strategy tip (integrated into Morning Planner when cycleIntentionEnabled)
+        if !config.cycleIntentionEnabled && engine.phase == .working && !postTickGatedForIntention && !live.isMeetingActive && !overlay.isPresented && checkedMorningTipDayKey != todayKey {
             checkedMorningTipDayKey = todayKey
             deliverMorningRhythmTipIfAvailable(date: nowDate)
         }
@@ -1235,9 +1259,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         phaseSanitizedTitles.removeAll()
         phaseTitleWeights.removeAll()
         phaseWorkspaceWeights.removeAll()
+        phaseGitRepoWeights.removeAll()
+        phaseProjectDirWeights.removeAll()
+        phaseURLDomainWeights.removeAll()
         recentTrailSamples.removeAll()
         lastObservedSanitizedTitle = nil
         lastObservedWorkspace = nil
+        lastObservedRuleSignal = WorkspaceRuleSignal()
         lastTitleSampleAt = 0
         _ = midFocusTagScheduler.resetForNewSegment()
         commsDetector.resetForNewCycle()
@@ -1385,7 +1413,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 lastObservedWorkspace = nil
             }
+            let richSignal = WorkspaceRuleSignalExtractor.extract(
+                appName: appName,
+                windowTitle: rawTitle,
+                documentPath: docPath
+            )
+            lastObservedRuleSignal = richSignal
+            for repo in richSignal.gitRepoRoots {
+                phaseGitRepoWeights[repo, default: 0] += 10
+            }
+            for dir in richSignal.projectDirectories {
+                phaseProjectDirWeights[dir, default: 0] += 10
+            }
+            for domain in richSignal.urlDomains {
+                phaseURLDomainWeights[domain, default: 0] += 10
+            }
         }
+    }
+
+    private func captureLiveWorkspaceRuleSignal() -> WorkspaceRuleSignal {
+        if AccessibilityService.shared.isTrusted,
+           let front = NSWorkspace.shared.frontmostApplication,
+           let frontName = front.localizedName {
+            let selfBundle = Bundle.main.bundleIdentifier ?? "com.freewindow.next"
+            let isOwnApp = (front.bundleIdentifier ?? "").caseInsensitiveCompare(selfBundle) == .orderedSame
+            if !isOwnApp {
+                let rawTitle = AccessibilityService.shared.focusedWindowTitle(for: front.processIdentifier)
+                let docPath = AccessibilityService.shared.focusedWindowDocumentPath(for: front.processIdentifier)
+                let live = WorkspaceRuleSignalExtractor.extract(
+                    appName: frontName,
+                    windowTitle: rawTitle,
+                    documentPath: docPath
+                )
+                if !live.isEmpty {
+                    lastObservedRuleSignal = live
+                    if let ws = live.workspaceNames.first {
+                        lastObservedWorkspace = ws
+                    }
+                    return live
+                }
+            }
+        }
+        return lastObservedRuleSignal
+    }
+
+    private func rankedKeys(_ weights: [String: Int], limit: Int = 4) -> [String] {
+        weights
+            .filter { $0.value > 0 }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map(\.key)
     }
 
     private func buildRecentAppTrail(nowWall: TimeInterval) -> [AppTrailEntry] {
@@ -1472,7 +1552,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         durationSeconds: Int,
         ticket: FocusSegmentTagTicket
     ) {
-        let activeCandidates = memoryHubLoader.loadActiveTasks()
+        let activeCandidates = cycleIntention.loadActiveTasksAfterTriageAndTTL()
+        let deterministicRules = cycleIntention.taskRulesStore.loadRules()
+        let gitRepoRoots = rankedKeys(phaseGitRepoWeights, limit: 4)
+        let projectDirs = rankedKeys(phaseProjectDirWeights, limit: 4)
+        let urlDomains = rankedKeys(phaseURLDomainWeights, limit: 4)
+
         let snapshot: TaskSegmentSnapshot
         if !titleWeights.isEmpty {
             snapshot = TaskSegmentSnapshot.fromWeightedSamples(
@@ -1481,7 +1566,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 workspaceNames: workspaceNames,
                 durationSeconds: durationSeconds,
                 fallbackTaskTag: config.currentTaskTag,
-                memoryHubCandidates: activeCandidates
+                memoryHubCandidates: activeCandidates,
+                gitRepoRoots: gitRepoRoots,
+                projectDirectories: projectDirs,
+                urlDomains: urlDomains,
+                deterministicRules: deterministicRules
             )
         } else {
             snapshot = TaskSegmentSnapshot(
@@ -1489,9 +1578,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 windowTitleKeywords: sanitizedTitles,
                 workspaceNames: workspaceNames,
                 memoryHubCandidates: activeCandidates,
+                gitRepoRoots: gitRepoRoots,
+                projectDirectories: projectDirs,
+                urlDomains: urlDomains,
+                deterministicRules: deterministicRules,
                 durationSeconds: durationSeconds,
                 fallbackTaskTag: config.currentTaskTag
             )
+        }
+        if let matchedRule = DeterministicTaskRuleMatcher.match(
+            rules: deterministicRules,
+            signal: snapshot.workspaceRuleSignal()
+        ) {
+            cycleIntention.taskRulesStore.recordHit(id: matchedRule.rule.id)
         }
         let apiKey = OpenAIAdvisorClient.resolveAPIKey(config: config)
         let cfgCopy = config
@@ -1726,17 +1825,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func promptTaskTag() {
         pet.hideHoverPopover(animated: false)
+        let liveSignal = captureLiveWorkspaceRuleSignal()
+        let suggestedRule = DeterministicTaskRuleMatcher.suggestRule(
+            from: liveSignal,
+            targetTaskID: nil,
+            targetTaskTitle: config.currentTaskTag
+        )
+
         let alert = NSAlert()
         alert.messageText = "设置当前任务标签"
-        alert.informativeText = "用于阶段复盘统计与后续 MemoryHub 对接（不阻塞计时）："
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        alert.informativeText = "用于阶段复盘统计与本地确定性规则学习（不阻塞计时）："
+
+        let containerHeight: CGFloat = suggestedRule != nil ? 54 : 26
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: containerHeight))
+        let field = NSTextField(frame: NSRect(x: 0, y: containerHeight - 24, width: 320, height: 24))
         field.stringValue = config.currentTaskTag
-        alert.accessoryView = field
+        container.addSubview(field)
+
+        var rememberCheckbox: NSButton?
+        if let suggestedRule {
+            let cb = NSButton(
+                checkboxWithTitle: "记住此工作区映射（\(suggestedRule.ruleConditionDescription)）",
+                target: nil,
+                action: nil
+            )
+            cb.frame = NSRect(x: 0, y: 2, width: 320, height: 20)
+            cb.state = .on
+            container.addSubview(cb)
+            rememberCheckbox = cb
+        }
+
+        alert.accessoryView = container
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            let newTag = PhaseStats.sanitizeTaskTag(field.stringValue)
+            let rawInput = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let newTag = PhaseStats.sanitizeTaskTag(rawInput)
             let nowWall = Date().timeIntervalSince1970
             if let autoInfo = lastAutoTagInfo,
                autoInfo.tag != newTag,
@@ -1749,6 +1874,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ),
                     taskTag: newTag
                 )
+            }
+            if rememberCheckbox?.state == .on, !rawInput.isEmpty {
+                if let saved = cycleIntention.saveWorkspaceRuleIfPossible(
+                    signal: liveSignal,
+                    targetTaskID: nil,
+                    targetTaskTitle: rawInput,
+                    targetTaskTag: newTag,
+                    source: "manual_task_tag_prompt"
+                ) {
+                    pet.showBubble("已记住规则：\(saved.ruleConditionDescription) → \(saved.targetTaskTag)", duration: 4.5)
+                }
             }
             lastAutoTagInfo = nil
             if let updated = try? AppConfigStore.update({ cfg in
@@ -1779,6 +1915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let view = PreferencesView(
             config: config,
             apiKeyInput: OpenAIAdvisorClient.resolveAPIKey(config: config) ?? "",
+            taskRules: cycleIntention.taskRulesStore.loadRules(),
             hotkeyResults: HotkeyService.shared.results,
             isAXTrusted: currentTrusted,
             isOnACPower: onAC,
@@ -1906,7 +2043,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             },
-            onRequestAXTrust: { [weak self] in self?.requestAccessibilityTrust() }
+            onRequestAXTrust: { [weak self] in self?.requestAccessibilityTrust() },
+            onDeleteTaskRule: { [weak self] rule in
+                guard let self else { return [] }
+                if self.cycleIntention.taskRulesStore.delete(id: rule.id) {
+                    self.logger.log(
+                        event: "task_rule_deleted",
+                        taskTag: rule.targetTaskTag,
+                        payload: ["rule_id": rule.id, "kind": rule.kind.rawValue, "source": "preferences"]
+                    )
+                }
+                return self.cycleIntention.taskRulesStore.loadRules()
+            }
         )
 
         func activateAndFocus(_ window: NSWindow) {
@@ -1920,14 +2068,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if let w = prefsWindow {
-            w.setContentSize(NSSize(width: 560, height: 640))
+            w.setContentSize(NSSize(width: 600, height: 700))
             w.contentViewController = NSHostingController(rootView: view)
             activateAndFocus(w)
             return
         }
 
         let w = EditableKeyWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 700),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false

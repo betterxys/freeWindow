@@ -833,6 +833,9 @@ public struct CycleIntentionRecommendationContext: Equatable {
     public let minCandidates: Int
     public let maxCandidates: Int
     public let maxTaskAgeDays: Double
+    public let activeRuleSignal: WorkspaceRuleSignal?
+    public let deterministicRules: [DeterministicTaskRule]
+    public let dailyOrderedTaskIDs: [String]
 
     public init(
         memoryHubTasks: [MemoryHubTaskCandidate] = [],
@@ -846,7 +849,10 @@ public struct CycleIntentionRecommendationContext: Equatable {
         referenceDate: Date = Date(),
         minCandidates: Int = 3,
         maxCandidates: Int = 4,
-        maxTaskAgeDays: Double = MemoryHubFreshness.defaultMaxAgeDays
+        maxTaskAgeDays: Double = MemoryHubFreshness.defaultMaxAgeDays,
+        activeRuleSignal: WorkspaceRuleSignal? = nil,
+        deterministicRules: [DeterministicTaskRule] = [],
+        dailyOrderedTaskIDs: [String] = []
     ) {
         self.memoryHubTasks = memoryHubTasks
         self.recentHistory = recentHistory
@@ -860,8 +866,11 @@ public struct CycleIntentionRecommendationContext: Equatable {
         self.currentTaskTag = currentTaskTag?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.referenceDate = referenceDate
         self.minCandidates = max(0, minCandidates)
-        self.maxCandidates = max(1, min(4, maxCandidates))
+        self.maxCandidates = max(1, min(8, maxCandidates))
         self.maxTaskAgeDays = max(1.0, maxTaskAgeDays)
+        self.activeRuleSignal = activeRuleSignal
+        self.deterministicRules = deterministicRules
+        self.dailyOrderedTaskIDs = dailyOrderedTaskIDs
     }
 }
 
@@ -1306,10 +1315,69 @@ public enum CycleIntentionRecommender {
             }
         }
 
+        // 6. Apply deterministic local rule boost (outranks heuristic scoring when foreground workspace matches a saved rule)
+        if let signal = context.activeRuleSignal,
+           !context.deterministicRules.isEmpty,
+           let ruleMatch = DeterministicTaskRuleMatcher.match(rules: context.deterministicRules, signal: signal) {
+            let targetIDNorm = ruleMatch.rule.targetTaskID.map { TaskTriageState.normalizeKey($0) }
+            let targetTitleLower = ruleMatch.rule.targetTaskTitle.lowercased()
+            if let idx = scoredCandidates.firstIndex(where: { cand in
+                let candIDNorm = TaskTriageState.normalizeKey(cand.taskID ?? cand.id)
+                return (targetIDNorm != nil && candIDNorm == targetIDNorm)
+                    || cand.title.lowercased() == targetTitleLower
+            }) {
+                let existing = scoredCandidates[idx]
+                scoredCandidates[idx] = IntentionCandidate(
+                    id: existing.id,
+                    taskID: existing.taskID,
+                    title: existing.title,
+                    shortLabel: existing.shortLabel,
+                    reason: "命中规则 · \(ruleMatch.rule.kind.displayLabel)",
+                    nextStep: existing.nextStep,
+                    project: existing.project ?? ruleMatch.rule.targetProject,
+                    priority: existing.priority,
+                    aliases: existing.aliases,
+                    source: existing.source,
+                    score: max(existing.score + 42.0, 125.0)
+                )
+            } else {
+                let ruleCandID = ruleMatch.rule.targetTaskID ?? "rule:\(ruleMatch.rule.id)"
+                scoredCandidates.insert(
+                    IntentionCandidate(
+                        id: ruleCandID,
+                        taskID: ruleMatch.rule.targetTaskID,
+                        title: ruleMatch.rule.targetTaskTitle,
+                        shortLabel: ruleMatch.rule.targetTaskTag,
+                        reason: "命中规则 · \(ruleMatch.rule.kind.displayLabel)",
+                        nextStep: nil,
+                        project: ruleMatch.rule.targetProject,
+                        priority: nil,
+                        aliases: [ruleMatch.rule.pattern],
+                        source: .activeWorkspace,
+                        score: 128.0
+                    ),
+                    at: 0
+                )
+            }
+        }
+
         // Note: Intentionally NO fallback padding with stale tasks or unverified config.currentTaskTag.
         // Quality over quantity: 0 fresh candidates -> [] (triggers clean single-line custom goal input).
 
+        let dailyRankMap: [String: Int] = Dictionary(
+            uniqueKeysWithValues: context.dailyOrderedTaskIDs.enumerated().map {
+                (TaskTriageState.normalizeKey($0.element), $0.offset)
+            }
+        )
+
         scoredCandidates.sort { lhs, rhs in
+            if !dailyRankMap.isEmpty {
+                let lRank = dailyRankMap[TaskTriageState.normalizeKey(lhs.taskID ?? lhs.id)]
+                let rRank = dailyRankMap[TaskTriageState.normalizeKey(rhs.taskID ?? rhs.id)]
+                if let lRank, let rRank, lRank != rRank {
+                    return lRank < rRank
+                }
+            }
             if abs(lhs.score - rhs.score) > 0.001 {
                 return lhs.score > rhs.score
             }

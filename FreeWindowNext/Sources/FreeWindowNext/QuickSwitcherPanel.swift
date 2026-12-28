@@ -9,31 +9,60 @@ struct QuickSwitcherItem: Identifiable {
     let displayName: String
 }
 
+enum QuickSwitcherEntry: Identifiable {
+    case window(QuickSwitcherItem)
+    case task(SearchableTaskItem)
+    case openMorningPlanner
+
+    var id: String {
+        switch self {
+        case .window(let item): return "win:\(item.id.uuidString)"
+        case .task(let task): return "task:\(task.id)"
+        case .openMorningPlanner: return "action:morning_planner"
+        }
+    }
+}
+
 final class QuickSwitcherModel: ObservableObject {
     var allItems: [QuickSwitcherItem] = []
+    var allTasks: [SearchableTaskItem] = []
     @Published var query: String = "" {
         didSet {
             recomputeFilteredState()
         }
     }
     @Published var items: [QuickSwitcherItem] = []
+    @Published var matchedTasks: [SearchableTaskItem] = []
+    @Published var entries: [QuickSwitcherEntry] = []
     @Published var selectedIndex: Int = 0
     @Published var isNaturalLanguageMode: Bool = false
     @Published var naturalLanguageQuery: String = ""
     @Published var isExecutingLayout: Bool = false
     @Published var statusMessage: String? = nil
     @Published var statusIsError: Bool = false
+    @Published var suggestedRuleCondition: String? = nil
+    @Published var rememberWorkspaceRule: Bool = true
 
-    func reset(with sourceItems: [QuickSwitcherItem], initialSelectedIndex: Int) {
+    func reset(
+        with sourceItems: [QuickSwitcherItem],
+        tasks: [SearchableTaskItem],
+        suggestedRuleCondition: String?,
+        initialSelectedIndex: Int
+    ) {
         allItems = sourceItems
+        allTasks = tasks
+        self.suggestedRuleCondition = suggestedRuleCondition
+        self.rememberWorkspaceRule = suggestedRuleCondition != nil
         isExecutingLayout = false
         statusMessage = nil
         statusIsError = false
         query = ""
         items = sourceItems
+        matchedTasks = []
+        entries = sourceItems.map { .window($0) }
         isNaturalLanguageMode = false
         naturalLanguageQuery = ""
-        if sourceItems.indices.contains(initialSelectedIndex) {
+        if entries.indices.contains(initialSelectedIndex) {
             selectedIndex = initialSelectedIndex
         } else {
             selectedIndex = 0
@@ -44,40 +73,85 @@ final class QuickSwitcherModel: ObservableObject {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             items = allItems
+            matchedTasks = []
+            entries = allItems.map { .window($0) }
             isNaturalLanguageMode = false
             naturalLanguageQuery = ""
-            if !items.indices.contains(selectedIndex) {
-                selectedIndex = items.isEmpty ? 0 : min(selectedIndex, items.count - 1)
+            if !entries.indices.contains(selectedIndex) {
+                selectedIndex = entries.isEmpty ? 0 : min(selectedIndex, entries.count - 1)
             }
             return
         }
 
         if WorkspaceQuickSwitcherIntent.hasExplicitPrefix(trimmed) {
             items = []
+            matchedTasks = []
+            entries = []
             naturalLanguageQuery = WorkspaceQuickSwitcherIntent.normalizedNaturalLanguageQuery(trimmed)
             isNaturalLanguageMode = !naturalLanguageQuery.isEmpty
             selectedIndex = 0
             return
         }
 
-        let scored: [(index: Int, score: Int, item: QuickSwitcherItem)] = allItems.enumerated().compactMap { idx, item in
-            guard let s = WorkspaceQuickSwitcherIntent.fuzzyScore(
-                query: trimmed,
-                appName: item.handle.appName,
-                title: item.handle.title
-            ) else {
-                return nil
+        let lower = trimmed.lowercased()
+        let isPlannerCommand = ["plan", "planner", "排期", "规划", "晨间", "排序", "优先级"].contains { lower == $0 || lower.contains($0) }
+        let isExplicitTaskSearch = trimmed.hasPrefix("#") || trimmed.hasPrefix("@")
+        let taskQuery = isExplicitTaskSearch
+            ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmed
+
+        // 1. Match tasks (including active, snoozed, and TTL/manually archived tasks for on-demand recall)
+        let filteredTasks: [SearchableTaskItem] = {
+            if isExplicitTaskSearch && taskQuery.isEmpty {
+                return Array(allTasks.prefix(12))
             }
-            return (idx, s, item)
-        }.sorted { a, b in
-            if a.score != b.score { return a.score > b.score }
-            return a.index < b.index
+            let qLower = taskQuery.lowercased()
+            guard !qLower.isEmpty else { return [] }
+            return allTasks.filter { task in
+                task.title.lowercased().contains(qLower)
+                    || task.project.lowercased().contains(qLower)
+                    || task.nextStep.lowercased().contains(qLower)
+                    || task.status.badgeText.lowercased().contains(qLower)
+                    || (qLower.contains("归档") && (task.status == .archivedTTL || task.status == .archivedManual))
+                    || (qLower.contains("沉底") && task.status == .archivedTTL)
+            }
+        }()
+
+        // 2. Match windows unless user explicitly typed `#` task search
+        let filteredWindows: [QuickSwitcherItem]
+        if isExplicitTaskSearch {
+            filteredWindows = []
+        } else {
+            let scored: [(index: Int, score: Int, item: QuickSwitcherItem)] = allItems.enumerated().compactMap { idx, item in
+                guard let s = WorkspaceQuickSwitcherIntent.fuzzyScore(
+                    query: trimmed,
+                    appName: item.handle.appName,
+                    title: item.handle.title
+                ) else {
+                    return nil
+                }
+                return (idx, s, item)
+            }.sorted { a, b in
+                if a.score != b.score { return a.score > b.score }
+                return a.index < b.index
+            }
+            filteredWindows = scored.map(\.item)
         }
 
-        items = scored.map(\.item)
-        isNaturalLanguageMode = WorkspaceQuickSwitcherIntent.isNaturalLanguageLayoutQuery(
+        items = filteredWindows
+        matchedTasks = Array(filteredTasks.prefix(10))
+
+        var builtEntries: [QuickSwitcherEntry] = []
+        if isPlannerCommand {
+            builtEntries.append(.openMorningPlanner)
+        }
+        builtEntries.append(contentsOf: filteredWindows.map { .window($0) })
+        builtEntries.append(contentsOf: matchedTasks.map { .task($0) })
+        entries = builtEntries
+
+        isNaturalLanguageMode = builtEntries.isEmpty && WorkspaceQuickSwitcherIntent.isNaturalLanguageLayoutQuery(
             trimmed,
-            matchedWindowCount: items.count
+            matchedWindowCount: filteredWindows.count
         )
         naturalLanguageQuery = isNaturalLanguageMode
             ? WorkspaceQuickSwitcherIntent.normalizedNaturalLanguageQuery(trimmed)
@@ -91,7 +165,9 @@ private struct QuickSwitcherView: View {
     let panelWidth: CGFloat
     let listHeight: CGFloat
     let panelHeight: CGFloat
-    let onSelect: (QuickSwitcherItem) -> Void
+    let onSelectWindow: (QuickSwitcherItem) -> Void
+    let onSelectTask: (SearchableTaskItem) -> Void
+    let onOpenMorningPlanner: () -> Void
     let onExecuteNaturalLanguage: (String) -> Void
     let onSubmitCurrent: () -> Void
     let onDismiss: () -> Void
@@ -100,22 +176,37 @@ private struct QuickSwitcherView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("快速切窗 / 双屏编排（↑↓ 选择，Enter 执行，Esc 关闭）")
-                    .font(.system(size: 12, weight: .semibold))
+                Text("快速切窗 / 任务搜回 / 双屏编排（↑↓ 选择，Enter 执行，Esc 关闭）")
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.secondary)
+                    .lineLimit(1)
                 Spacer()
-                Text("\(model.allItems.count) 个窗口")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+                Button {
+                    onOpenMorningPlanner()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "sun.max.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(.orange)
+                        Text("今日排期 (⌃⌥P)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14))
+                    .foregroundColor(.primary)
+                    .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
             }
 
             HStack(spacing: 8) {
                 Image(systemName: model.isNaturalLanguageMode ? "sparkles" : "magnifyingglass")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(model.isNaturalLanguageMode ? .accentColor : .secondary)
-                TextField("搜索窗口，或输入「> 左屏代码右屏文档」AI 双屏编排…", text: $model.query)
+                TextField("搜索窗口，输入「#」搜回沉底/归档任务，「排期」打开晨间规划，「>」AI 编排…", text: $model.query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(.system(size: 12.5))
                     .focused($searchFocused)
                     .onSubmit {
                         onSubmitCurrent()
@@ -195,11 +286,11 @@ private struct QuickSwitcherView: View {
                     Spacer(minLength: 0)
                 }
                 .frame(height: listHeight, alignment: .top)
-            } else if model.items.isEmpty {
+            } else if model.entries.isEmpty {
                 VStack(spacing: 6) {
                     Text(WorkspaceQuickSwitcherIntent.hasExplicitPrefix(model.query)
                          ? "继续输入双屏指令，例如：左屏代码右屏文档 / 写代码布局"
-                         : (model.query.isEmpty ? "当前没有可切换的标准窗口" : "未找到匹配窗口，输入「> 指令」可用 AI 双屏编排"))
+                         : (model.query.isEmpty ? "当前没有可切换的标准窗口（输入 # 可搜任务）" : "未找到匹配窗口或任务，输入「> 指令」可用 AI 双屏编排"))
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -209,48 +300,35 @@ private struct QuickSwitcherView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVStack(spacing: 4) {
-                            ForEach(Array(model.items.enumerated()), id: \.element.id) { idx, item in
-                                HStack(spacing: 10) {
-                                    Text("屏\(item.displayIndex + 1)")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(idx == model.selectedIndex ? Color.white.opacity(0.25) : Color.accentColor.opacity(0.18))
-                                        .cornerRadius(4)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.handle.appName)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .lineLimit(1)
-                                        if !item.handle.title.isEmpty {
-                                            Text(item.handle.title)
-                                                .font(.system(size: 11))
-                                                .opacity(0.8)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                }
-                                .id(item.id)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minHeight: 44)
-                                .background(idx == model.selectedIndex ? Color.accentColor : Color.clear)
-                                .foregroundColor(idx == model.selectedIndex ? .white : .primary)
-                                .cornerRadius(8)
-                                .contentShape(Rectangle())
-                                .onTapGesture { onSelect(item) }
+                            ForEach(Array(model.entries.enumerated()), id: \.element.id) { idx, entry in
+                                entryRow(entry: entry, isSelected: idx == model.selectedIndex)
+                                    .id(entry.id)
                             }
                         }
                     }
                     .frame(height: listHeight)
                     .onChange(of: model.selectedIndex) { newIndex in
-                        if model.items.indices.contains(newIndex) {
+                        if model.entries.indices.contains(newIndex) {
                             withAnimation(.easeOut(duration: 0.1)) {
-                                proxy.scrollTo(model.items[newIndex].id, anchor: .center)
+                                proxy.scrollTo(model.entries[newIndex].id, anchor: .center)
                             }
                         }
                     }
                 }
+            }
+
+            if !model.matchedTasks.isEmpty, let cond = model.suggestedRuleCondition {
+                HStack(spacing: 6) {
+                    Toggle(isOn: $model.rememberWorkspaceRule) {
+                        Text("切换/唤回任务时记住工作区映射（\(cond)）")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    .toggleStyle(.checkbox)
+                    Spacer()
+                }
+                .padding(.top, 2)
             }
         }
         .padding(14)
@@ -262,6 +340,113 @@ private struct QuickSwitcherView: View {
             DispatchQueue.main.async {
                 searchFocused = true
             }
+        }
+    }
+
+    @ViewBuilder
+    private func entryRow(entry: QuickSwitcherEntry, isSelected: Bool) -> some View {
+        switch entry {
+        case .window(let item):
+            HStack(spacing: 10) {
+                Text("屏\(item.displayIndex + 1)")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(isSelected ? Color.white.opacity(0.25) : Color.accentColor.opacity(0.18))
+                    .cornerRadius(4)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.handle.appName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    if !item.handle.title.isEmpty {
+                        Text(item.handle.title)
+                            .font(.system(size: 11))
+                            .opacity(0.8)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .background(isSelected ? Color.accentColor : Color.clear)
+            .foregroundColor(isSelected ? .white : .primary)
+            .cornerRadius(8)
+            .contentShape(Rectangle())
+            .onTapGesture { onSelectWindow(item) }
+
+        case .task(let task):
+            HStack(spacing: 10) {
+                Text(task.status == .active ? "任务" : "唤回")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        isSelected
+                            ? Color.white.opacity(0.25)
+                            : (task.status == .archivedTTL || task.status == .archivedManual
+                               ? Color.orange.opacity(0.18)
+                               : Color.green.opacity(0.18))
+                    )
+                    .foregroundColor(
+                        isSelected
+                            ? .white
+                            : (task.status == .archivedTTL || task.status == .archivedManual ? .orange : .green)
+                    )
+                    .cornerRadius(4)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(task.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                        Text(task.priority)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .opacity(0.85)
+                    }
+                    Text("\(task.status.badgeText)\(task.project.isEmpty ? "" : " · \(task.project)")")
+                        .font(.system(size: 11))
+                        .opacity(0.82)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text("↵")
+                    .font(.system(size: 11, weight: .bold))
+                    .opacity(0.75)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .background(isSelected ? Color.accentColor : Color.clear)
+            .foregroundColor(isSelected ? .white : .primary)
+            .cornerRadius(8)
+            .contentShape(Rectangle())
+            .onTapGesture { onSelectTask(task) }
+
+        case .openMorningPlanner:
+            HStack(spacing: 10) {
+                Image(systemName: "sun.max.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(isSelected ? .white : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("打开今日晨间排期与优先级排序")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("调整今日任务顺序、状态、新增/删除或管理确定性规则")
+                        .font(.system(size: 11))
+                        .opacity(0.82)
+                }
+                Spacer()
+                Text("↵")
+                    .font(.system(size: 12, weight: .bold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .background(isSelected ? Color.accentColor : Color.orange.opacity(0.10))
+            .foregroundColor(isSelected ? .white : .primary)
+            .cornerRadius(8)
+            .contentShape(Rectangle())
+            .onTapGesture { onOpenMorningPlanner() }
         }
     }
 }
@@ -288,12 +473,19 @@ final class QuickSwitcherController {
 
     var onOpened: ((Int) -> Void)?
     var onPicked: ((QuickSwitcherItem) -> Void)?
+    var onTaskSelected: ((SearchableTaskItem, Bool) -> Void)?
+    var onOpenMorningPlannerRequested: (() -> Void)?
     var onCancelled: ((Int) -> Void)?
     var onNaturalLanguageLayoutRequested: ((String) -> Void)?
 
     var isVisible: Bool { panel?.isVisible == true }
 
-    func toggle(items: [QuickSwitcherItem], focusedKey: String? = nil) {
+    func toggle(
+        items: [QuickSwitcherItem],
+        tasks: [SearchableTaskItem] = [],
+        suggestedRuleCondition: String? = nil,
+        focusedKey: String? = nil
+    ) {
         if isVisible {
             dismiss(reason: .hotkeyToggle)
             return
@@ -306,13 +498,17 @@ final class QuickSwitcherController {
         } else {
             initialSelected = items.count > 1 ? 1 : 0
         }
-        model.reset(with: items, initialSelectedIndex: initialSelected)
+        model.reset(
+            with: items,
+            tasks: tasks,
+            suggestedRuleCondition: suggestedRuleCondition,
+            initialSelectedIndex: initialSelected
+        )
         sessionTracker.beginSession(windowCount: items.count)
         showPanel()
         onOpened?(items.count)
     }
 
-    /// Updates lightweight status feedback inside the panel after natural-language layout finishes.
     func updateNaturalLanguageStatus(
         _ message: String,
         isError: Bool = false,
@@ -338,8 +534,8 @@ final class QuickSwitcherController {
 
     private func showPanel() {
         let layout = WindowGeometry.quickSwitcherLayout(itemCount: max(2, model.allItems.count))
-        let searchBarExtraHeight: CGFloat = 46
-        let panelWidth = CGFloat(layout.panelWidth)
+        let searchBarExtraHeight: CGFloat = 70
+        let panelWidth = max(560, CGFloat(layout.panelWidth))
         let listHeight = CGFloat(layout.listHeight)
         let panelHeight = CGFloat(layout.panelHeight) + searchBarExtraHeight
 
@@ -348,7 +544,9 @@ final class QuickSwitcherController {
             panelWidth: panelWidth,
             listHeight: listHeight,
             panelHeight: panelHeight,
-            onSelect: { [weak self] item in self?.pick(item) },
+            onSelectWindow: { [weak self] item in self?.pickWindow(item) },
+            onSelectTask: { [weak self] task in self?.pickTask(task) },
+            onOpenMorningPlanner: { [weak self] in self?.triggerMorningPlanner() },
             onExecuteNaturalLanguage: { [weak self] query in self?.triggerNaturalLanguageLayout(query) },
             onSubmitCurrent: { [weak self] in self?.submitCurrentSelection() },
             onDismiss: { [weak self] in self?.dismiss(reason: .userEscape) }
@@ -410,13 +608,13 @@ final class QuickSwitcherController {
                 self.dismiss(reason: .userEscape)
                 return nil
             case 125, 48: // Down / Tab
-                if !self.model.items.isEmpty {
-                    self.model.selectedIndex = (self.model.selectedIndex + 1) % self.model.items.count
+                if !self.model.entries.isEmpty {
+                    self.model.selectedIndex = (self.model.selectedIndex + 1) % self.model.entries.count
                 }
                 return nil
             case 126: // Up
-                if !self.model.items.isEmpty {
-                    self.model.selectedIndex = (self.model.selectedIndex - 1 + self.model.items.count) % self.model.items.count
+                if !self.model.entries.isEmpty {
+                    self.model.selectedIndex = (self.model.selectedIndex - 1 + self.model.entries.count) % self.model.entries.count
                 }
                 return nil
             case 36, 76: // Return / Enter
@@ -443,8 +641,15 @@ final class QuickSwitcherController {
             }
             return
         }
-        if model.items.indices.contains(model.selectedIndex) {
-            pick(model.items[model.selectedIndex])
+        if model.entries.indices.contains(model.selectedIndex) {
+            switch model.entries[model.selectedIndex] {
+            case .window(let item):
+                pickWindow(item)
+            case .task(let task):
+                pickTask(task)
+            case .openMorningPlanner:
+                triggerMorningPlanner()
+            }
         } else if WorkspaceQuickSwitcherIntent.hasExplicitPrefix(model.query) {
             return
         } else {
@@ -467,11 +672,24 @@ final class QuickSwitcherController {
         }
     }
 
-    private func pick(_ item: QuickSwitcherItem) {
+    private func pickWindow(_ item: QuickSwitcherItem) {
         guard sessionTracker.markPicked() else { return }
         dismiss(reason: .picked)
         item.handle.focusAndRaise()
         onPicked?(item)
+    }
+
+    private func pickTask(_ task: SearchableTaskItem) {
+        guard sessionTracker.markPicked() else { return }
+        let remember = model.rememberWorkspaceRule
+        dismiss(reason: .picked)
+        onTaskSelected?(task, remember)
+    }
+
+    private func triggerMorningPlanner() {
+        guard sessionTracker.markPicked() else { return }
+        dismiss(reason: .picked)
+        onOpenMorningPlannerRequested?()
     }
 
     func dismiss(cancelled: Bool = false) {

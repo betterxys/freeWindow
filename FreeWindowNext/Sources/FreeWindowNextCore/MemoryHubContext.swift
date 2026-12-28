@@ -1,7 +1,7 @@
 import Foundation
 
 /// Active task candidate read-only loaded from Memory Hub (`state/tasks.json` and `state/derived/YYYY-MM-DD.json`).
-public struct MemoryHubTaskCandidate: Codable, Equatable {
+public struct MemoryHubTaskCandidate: Codable, Equatable, Sendable {
     public let id: String
     public let title: String
     public let project: String

@@ -1205,7 +1205,7 @@ final class PetHUDController: NSObject {
     private func makeContextMenu() -> NSMenu {
         hideHoverPopover(animated: false)
         let menu = NSMenu()
-        let intentionItem = NSMenuItem(title: "选择本轮焦点任务…", action: #selector(handleOpenCycleIntention), keyEquivalent: "")
+        let intentionItem = NSMenuItem(title: "今日任务排期与优先级 (⌃⌥P)…", action: #selector(handleOpenCycleIntention), keyEquivalent: "")
         intentionItem.target = self
         menu.addItem(intentionItem)
 

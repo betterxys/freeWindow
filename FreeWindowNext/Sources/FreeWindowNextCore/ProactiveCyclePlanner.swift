@@ -1,0 +1,568 @@
+import Foundation
+
+/// Explicit reason why a subsequent Pomodoro cycle proactively surfaces a recommendation card
+/// instead of silently continuing the current active task.
+public enum CycleProactiveTriggerReason: Equatable, Sendable {
+    /// Foreground workspace / Git repo / deterministic rule / document switched away from current active task.
+    case workspaceChanged(workspaceLabel: String, suggestedTaskTitle: String?)
+    /// A new unacknowledged high-priority / urgent / blocker task appeared in MemoryHub or local queue.
+    case highPriorityInserted(taskID: String, taskTitle: String)
+    /// Current active task was completed, archived, snoozed, deleted, or never selected.
+    case activeTaskUnavailable
+
+    public var badgeTitle: String {
+        switch self {
+        case .workspaceChanged: return "工作区变化"
+        case .highPriorityInserted: return "高优插入"
+        case .activeTaskUnavailable: return "待选焦点"
+        }
+    }
+
+    public var detailText: String {
+        switch self {
+        case let .workspaceChanged(workspaceLabel, suggestedTaskTitle):
+            if let suggested = suggestedTaskTitle, !suggested.isEmpty {
+                return "当前工作区已切至「\(workspaceLabel)」，建议切到「\(suggested)」"
+            }
+            return "检测到工作区已切换至「\(workspaceLabel)」"
+        case let .highPriorityInserted(_, taskTitle):
+            return "发现新的高优/紧急任务：「\(taskTitle)」"
+        case .activeTaskUnavailable:
+            return "当前焦点任务已完成或未选定，请确认本轮焦点"
+        }
+    }
+
+    public var telemetryReasonKey: String {
+        switch self {
+        case .workspaceChanged: return "workspace_changed"
+        case .highPriorityInserted: return "high_priority_inserted"
+        case .activeTaskUnavailable: return "active_task_unavailable"
+        }
+    }
+}
+
+/// Overlay presentation mode for the unified planner & proactive recommendation card.
+public enum ProactiveOverlayMode: Equatable {
+    /// Daily first-cycle deep confirmation & priority/order planning (Top 5-8 candidates + morning rhythm tip).
+    case morningPlanner(rhythmTip: String?)
+    /// Subsequent Pomodoro start triggered by workspace change, high-priority insert, or missing active task.
+    case cycleChangePrompt(reasons: [CycleProactiveTriggerReason], currentActiveTask: IntentionCandidate?)
+}
+
+/// Outcome returned by `ProactiveCyclePlanner.evaluateCycleStart(...)`.
+public enum ProactiveCycleDecision: Equatable {
+    /// Show the Morning Priority & Order Planner (daily first cycle or manual open).
+    case presentMorningPlanner(
+        candidates: [IntentionCandidate],
+        rhythmTip: String?,
+        highPriorityIDs: [String]
+    )
+    /// Show the Smart Per-Cycle Proactive Recommendation Card with explicit trigger reason badges.
+    case presentCycleChangePrompt(
+        reasons: [CycleProactiveTriggerReason],
+        candidates: [IntentionCandidate],
+        currentActiveTask: IntentionCandidate?,
+        highPriorityIDs: [String]
+    )
+    /// No workspace change and no unacknowledged high-priority insert: silently continue current active task.
+    case autoContinueSilently(activeTask: IntentionCandidate)
+}
+
+/// Input context for evaluating what should happen when a new Pomodoro cycle starts.
+public struct ProactiveCycleEvaluationInput {
+    public var memoryHubTasks: [MemoryHubTaskCandidate]
+    public var triageState: TaskTriageState
+    public var deterministicRules: [DeterministicTaskRule]
+    public var workspaceSignal: WorkspaceRuleSignal
+    public var recentFocus: RecentFocusHistorySnapshot
+    public var feedbackProfile: IntentionFeedbackProfile
+    public var rhythmMemory: RhythmMemorySnapshot?
+    public var rhythmTip: String?
+    public var currentCycleLockedIntention: LockedCycleIntention?
+    public var manualMorningPlannerRequest: Bool
+    public var now: Date
+    public var timeZone: TimeZone
+    public var morningMaxCandidates: Int
+    public var cyclePromptMaxCandidates: Int
+
+    public init(
+        memoryHubTasks: [MemoryHubTaskCandidate],
+        triageState: TaskTriageState,
+        deterministicRules: [DeterministicTaskRule] = [],
+        workspaceSignal: WorkspaceRuleSignal = WorkspaceRuleSignal(),
+        recentFocus: RecentFocusHistorySnapshot = RecentFocusHistorySnapshot(),
+        feedbackProfile: IntentionFeedbackProfile = IntentionFeedbackProfile(),
+        rhythmMemory: RhythmMemorySnapshot? = nil,
+        rhythmTip: String? = nil,
+        currentCycleLockedIntention: LockedCycleIntention? = nil,
+        manualMorningPlannerRequest: Bool = false,
+        now: Date = Date(),
+        timeZone: TimeZone = .current,
+        morningMaxCandidates: Int = 8,
+        cyclePromptMaxCandidates: Int = 5
+    ) {
+        self.memoryHubTasks = memoryHubTasks
+        self.triageState = triageState
+        self.deterministicRules = deterministicRules
+        self.workspaceSignal = workspaceSignal
+        self.recentFocus = recentFocus
+        self.feedbackProfile = feedbackProfile
+        self.rhythmMemory = rhythmMemory
+        self.rhythmTip = rhythmTip
+        self.currentCycleLockedIntention = currentCycleLockedIntention
+        self.manualMorningPlannerRequest = manualMorningPlannerRequest
+        self.now = now
+        self.timeZone = timeZone
+        self.morningMaxCandidates = max(5, min(8, morningMaxCandidates))
+        self.cyclePromptMaxCandidates = max(3, min(6, cyclePromptMaxCandidates))
+    }
+}
+
+/// Core planner uniting:
+/// 1. Morning Priority & Order Planner (once on daily first cycle, or manually anytime)
+/// 2. Smart Per-Cycle Proactive Recommendation (only on workspace change, high-priority insert, or missing active task)
+/// 3. Silent auto-continuation when nothing changed (protecting deep flow)
+public enum ProactiveCyclePlanner {
+    public static func evaluateCycleStart(_ input: ProactiveCycleEvaluationInput) -> ProactiveCycleDecision {
+        let todayKey = MemoryHubFreshness.dayKey(for: input.now, timeZone: input.timeZone)
+        let ruleMatch = DeterministicTaskRuleMatcher.match(rules: input.deterministicRules, signal: input.workspaceSignal)
+        let matchedRuleTaskIDs: Set<String> = {
+            if let id = ruleMatch?.rule.targetTaskID, !id.isEmpty { return [id] }
+            return []
+        }()
+
+        // 1. Merge read-only MemoryHub + local custom tasks + overrides + triage + 5-workday/7-day TTL decay.
+        var activeWorkspaces = input.workspaceSignal.workspaceNames
+        for repo in input.workspaceSignal.gitRepoRoots {
+            let name = (repo as NSString).lastPathComponent
+            if !name.isEmpty && !activeWorkspaces.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                activeWorkspaces.append(name)
+            }
+        }
+        for recentWs in input.recentFocus.recentWorkspaces.map(\.name) {
+            if !activeWorkspaces.contains(where: { $0.caseInsensitiveCompare(recentWs) == .orderedSame }) {
+                activeWorkspaces.append(recentWs)
+            }
+        }
+
+        let merged = TaskTriageStore.mergeActiveCandidates(
+            memoryHubTasks: input.memoryHubTasks,
+            triageState: input.triageState,
+            activeWorkspaceNames: activeWorkspaces,
+            matchedRuleTaskIDs: matchedRuleTaskIDs,
+            recentlyAdoptedLabels: input.recentFocus.confirmedFocusItems.map(\.label),
+            applyTTLDecay: true,
+            referenceDate: input.now,
+            timeZone: input.timeZone
+        )
+
+        let activeTasks = merged.activeCandidates
+        let highPriorityIDs = identifyHighPriorityTaskIDs(activeTasks)
+
+        // 2. Check whether today's Morning Planner should run (first start of day or manual request).
+        let isTodayPlanShown = input.triageState.dailyPlan?.morningPlannerShownDayKey == todayKey
+            || (input.triageState.dailyPlan?.dayKey == todayKey && input.triageState.dailyPlan?.isConfirmedForDay == true)
+
+        if input.manualMorningPlannerRequest || !isTodayPlanShown {
+            let morningCandidates = buildCandidates(
+                activeTasks: activeTasks,
+                input: input,
+                ruleMatch: ruleMatch,
+                maxCount: input.morningMaxCandidates,
+                respectDailyOrder: true
+            )
+            return .presentMorningPlanner(
+                candidates: morningCandidates,
+                rhythmTip: input.rhythmTip,
+                highPriorityIDs: highPriorityIDs
+            )
+        }
+
+        // 3. Subsequent Pomodoro cycles today: resolve current active task from dailyPlan or previous locked intention.
+        let currentActiveTask = resolveCurrentActiveTask(
+            activeTasks: activeTasks,
+            triageState: input.triageState,
+            previousLocked: input.currentCycleLockedIntention,
+            todayKey: todayKey
+        )
+
+        // 4. Evaluate trigger reasons: workspace change, new high-priority insert, or missing active task.
+        var reasons: [CycleProactiveTriggerReason] = []
+
+        if currentActiveTask == nil {
+            reasons.append(.activeTaskUnavailable)
+        }
+
+        // 4a. Check unacknowledged high-priority / urgent / blocker task insertions.
+        let seenHighPriority = Set(
+            ((input.triageState.dailyPlan?.dayKey == todayKey ? input.triageState.dailyPlan?.seenHighPriorityIDs : nil) ?? [])
+                .map { TaskTriageState.normalizeKey($0) }
+        )
+
+        for task in activeTasks {
+            guard isHighPriorityTask(task) else { continue }
+            let normID = TaskTriageState.normalizeKey(task.id)
+            if !seenHighPriority.contains(normID) {
+                if let active = currentActiveTask,
+                   TaskTriageState.normalizeKey(active.taskID ?? active.id) == normID {
+                    continue
+                }
+                reasons.append(.highPriorityInserted(taskID: task.id, taskTitle: task.title))
+                break
+            }
+        }
+
+        // 4b. Check foreground workspace / deterministic rule change relative to current active task.
+        if let active = currentActiveTask {
+            if let wsChange = detectWorkspaceChange(
+                activeTask: active,
+                activeTasks: activeTasks,
+                signal: input.workspaceSignal,
+                ruleMatch: ruleMatch
+            ) {
+                reasons.append(wsChange)
+            }
+        }
+
+        // 5. No change and no high-priority insert -> silently continue current active task!
+        if reasons.isEmpty, let active = currentActiveTask {
+            return .autoContinueSilently(activeTask: active)
+        }
+
+        // 6. Change or high-priority insert detected -> present Smart Per-Cycle Proactive Recommendation Card.
+        let promptCandidates = buildCandidates(
+            activeTasks: activeTasks,
+            input: input,
+            ruleMatch: ruleMatch,
+            maxCount: input.cyclePromptMaxCandidates,
+            respectDailyOrder: true,
+            prioritizeChangeReasons: reasons,
+            currentActiveTask: currentActiveTask
+        )
+
+        return .presentCycleChangePrompt(
+            reasons: reasons,
+            candidates: promptCandidates,
+            currentActiveTask: currentActiveTask,
+            highPriorityIDs: highPriorityIDs
+        )
+    }
+
+    // MARK: - Helpers
+
+    public static func isHighPriorityTask(_ task: MemoryHubTaskCandidate) -> Bool {
+        let pri = (task.priority ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if pri == "p0" || pri == "urgent" || pri == "high" || pri == "critical" || pri.contains("紧急") || pri.contains("高优") {
+            return true
+        }
+        if task.derivedKind == "blocker" {
+            return true
+        }
+        return false
+    }
+
+    private static func identifyHighPriorityTaskIDs(_ tasks: [MemoryHubTaskCandidate]) -> [String] {
+        tasks.filter { isHighPriorityTask($0) }.map(\.id)
+    }
+
+    private static func resolveCurrentActiveTask(
+        activeTasks: [MemoryHubTaskCandidate],
+        triageState: TaskTriageState,
+        previousLocked: LockedCycleIntention?,
+        todayKey: String
+    ) -> IntentionCandidate? {
+        if let plan = triageState.dailyPlan, plan.dayKey == todayKey, let activeID = plan.activeTaskID, !activeID.isEmpty {
+            let normActive = TaskTriageState.normalizeKey(activeID)
+            if let matched = activeTasks.first(where: { TaskTriageState.normalizeKey($0.id) == normActive }) {
+                return makeCandidate(from: matched, score: 100.0, reason: "当前队列焦点")
+            }
+            if !triageState.isHiddenFromActivePool(activeID, onDayKey: todayKey),
+               let label = plan.activeTaskLabel, !label.isEmpty {
+                return IntentionCandidate(
+                    id: activeID,
+                    taskID: activeID,
+                    title: label,
+                    shortLabel: nil,
+                    reason: "延续当前焦点",
+                    nextStep: nil,
+                    project: nil,
+                    priority: nil,
+                    aliases: [label],
+                    source: .custom,
+                    score: 95.0
+                )
+            }
+        }
+
+        if let locked = previousLocked {
+            if let primary = locked.selectedCandidates.first {
+                let candidateID = primary.taskID ?? primary.id
+                if !triageState.isHiddenFromActivePool(candidateID, onDayKey: todayKey) {
+                    if let matched = activeTasks.first(where: {
+                        TaskTriageState.normalizeKey($0.id) == TaskTriageState.normalizeKey(candidateID)
+                            || $0.title.caseInsensitiveCompare(primary.title) == .orderedSame
+                    }) {
+                        return makeCandidate(from: matched, score: 98.0, reason: "延续上一轮")
+                    }
+                    return primary
+                }
+            } else if let customGoal = locked.customGoalText, !customGoal.isEmpty {
+                let customID = "custom:\(TaskTriageState.normalizeKey(customGoal))"
+                if !triageState.isHiddenFromActivePool(customID, onDayKey: todayKey) {
+                    return IntentionCandidate(
+                        id: customID,
+                        taskID: nil,
+                        title: customGoal,
+                        shortLabel: nil,
+                        reason: "延续上一轮",
+                        nextStep: nil,
+                        project: nil,
+                        priority: nil,
+                        aliases: [customGoal],
+                        source: .custom,
+                        score: 95.0
+                    )
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func detectWorkspaceChange(
+        activeTask: IntentionCandidate,
+        activeTasks: [MemoryHubTaskCandidate],
+        signal: WorkspaceRuleSignal,
+        ruleMatch: DeterministicTaskRuleMatch?
+    ) -> CycleProactiveTriggerReason? {
+        let activeIDNorm = TaskTriageState.normalizeKey(activeTask.taskID ?? activeTask.id)
+        let activeTitleLower = activeTask.title.lowercased()
+        let activeShortLower = activeTask.shortLabel.lowercased()
+
+        // 1. Deterministic rule match points to a DIFFERENT task than current active task.
+        if let match = ruleMatch {
+            let ruleTargetIDNorm = match.rule.targetTaskID.map { TaskTriageState.normalizeKey($0) }
+            let ruleTitleLower = match.rule.targetTaskTitle.lowercased()
+            let ruleTagLower = match.rule.targetTaskTag.lowercased()
+
+            let sameByID = ruleTargetIDNorm != nil && ruleTargetIDNorm == activeIDNorm
+            let sameByLabel = ruleTitleLower == activeTitleLower
+                || ruleTagLower == activeShortLower
+                || activeTitleLower.contains(ruleTagLower)
+                || ruleTitleLower.contains(activeShortLower)
+
+            if !sameByID && !sameByLabel {
+                let wsLabel = signal.primaryContextLabel ?? match.matchedSignal
+                return .workspaceChanged(workspaceLabel: wsLabel, suggestedTaskTitle: match.rule.targetTaskTitle)
+            }
+            return nil
+        }
+
+        // 2. Foreground Git repo / workspace name differs from current active task.
+        var foregroundTokens: [String] = []
+        for repo in signal.gitRepoRoots {
+            let name = (repo as NSString).lastPathComponent
+            if name.count >= 2 { foregroundTokens.append(name) }
+        }
+        for ws in signal.workspaceNames where ws.count >= 2 {
+            if !foregroundTokens.contains(where: { $0.caseInsensitiveCompare(ws) == .orderedSame }) {
+                foregroundTokens.append(ws)
+            }
+        }
+
+        guard let primaryWS = foregroundTokens.first else {
+            return nil
+        }
+
+        let activeTaskRecord = activeTasks.first {
+            TaskTriageState.normalizeKey($0.id) == activeIDNorm
+                || $0.title.caseInsensitiveCompare(activeTask.title) == .orderedSame
+        }
+        var activeHaystacks = [activeTask.title, activeTask.shortLabel, activeTask.project ?? ""] + activeTask.aliases
+        if let rec = activeTaskRecord {
+            activeHaystacks.append(rec.project)
+            activeHaystacks.append(rec.projectKey)
+            activeHaystacks.append(contentsOf: rec.aliases)
+        }
+        let normActiveHaystacks = activeHaystacks.map { $0.lowercased() }.filter { !$0.isEmpty }
+        let primaryLower = primaryWS.lowercased()
+        let matchesActive = normActiveHaystacks.contains { h in
+            h == primaryLower || h.contains(primaryLower) || (h.count >= 3 && primaryLower.contains(h))
+        }
+        if matchesActive {
+            return nil
+        }
+
+        let suggestedTask = activeTasks.first { cand in
+            guard TaskTriageState.normalizeKey(cand.id) != activeIDNorm else { return false }
+            let fields = ([cand.title, cand.project, cand.projectKey] + cand.aliases).map { $0.lowercased() }
+            return fields.contains { f in
+                !f.isEmpty && (f == primaryLower || f.contains(primaryLower) || (f.count >= 3 && primaryLower.contains(f)))
+            }
+        }
+
+        return .workspaceChanged(workspaceLabel: primaryWS, suggestedTaskTitle: suggestedTask?.title)
+    }
+
+    private static func buildCandidates(
+        activeTasks: [MemoryHubTaskCandidate],
+        input: ProactiveCycleEvaluationInput,
+        ruleMatch: DeterministicTaskRuleMatch?,
+        maxCount: Int,
+        respectDailyOrder: Bool,
+        prioritizeChangeReasons: [CycleProactiveTriggerReason] = [],
+        currentActiveTask: IntentionCandidate? = nil
+    ) -> [IntentionCandidate] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = input.timeZone
+        let currentHour = cal.component(.hour, from: input.now)
+        let todayKey = MemoryHubFreshness.dayKey(for: input.now, timeZone: input.timeZone)
+
+        let dailyOrder: [String] = respectDailyOrder
+            ? (input.triageState.dailyPlan?.dayKey == todayKey ? (input.triageState.dailyPlan?.orderedTaskIDs ?? []) : [])
+            : []
+
+        let context = CycleIntentionRecommendationContext(
+            memoryHubTasks: activeTasks,
+            recentHistory: input.recentFocus,
+            rhythmMemory: input.rhythmMemory,
+            feedbackProfile: input.feedbackProfile,
+            currentHour: currentHour,
+            activeWorkspaceName: input.workspaceSignal.workspaceNames.first
+                ?? input.workspaceSignal.gitRepoRoots.first.map { ($0 as NSString).lastPathComponent },
+            recentWorkspaceNames: input.recentFocus.recentWorkspaces.map(\.name),
+            currentTaskTag: nil,
+            referenceDate: input.now,
+            minCandidates: 3,
+            maxCandidates: maxCount,
+            maxTaskAgeDays: MemoryHubFreshness.defaultMaxAgeDays,
+            activeRuleSignal: input.workspaceSignal,
+            deterministicRules: input.deterministicRules,
+            dailyOrderedTaskIDs: dailyOrder
+        )
+
+        var candidates = CycleIntentionRecommender.recommend(context: context)
+
+        // Surface any newly inserted high-priority task near the top
+        for reason in prioritizeChangeReasons {
+            if case let .highPriorityInserted(taskID, _) = reason {
+                let normTarget = TaskTriageState.normalizeKey(taskID)
+                if let existingIdx = candidates.firstIndex(where: {
+                    TaskTriageState.normalizeKey($0.taskID ?? $0.id) == normTarget
+                }) {
+                    let item = candidates.remove(at: existingIdx)
+                    candidates.insert(item, at: 0)
+                } else if let task = activeTasks.first(where: { TaskTriageState.normalizeKey($0.id) == normTarget }) {
+                    candidates.insert(makeCandidate(from: task, score: 118.0, reason: "新发现高优任务"), at: 0)
+                }
+            }
+        }
+
+        // Surface workspace-change suggested task near the top
+        for reason in prioritizeChangeReasons {
+            if case let .workspaceChanged(_, suggestedTitle) = reason, let suggestedTitle, !suggestedTitle.isEmpty {
+                if let existingIdx = candidates.firstIndex(where: {
+                    $0.title.caseInsensitiveCompare(suggestedTitle) == .orderedSame
+                }) {
+                    let item = candidates.remove(at: existingIdx)
+                    candidates.insert(item, at: 0)
+                }
+            }
+        }
+
+        // Ensure deterministic rule target is near top when matched
+        if let match = ruleMatch {
+            let ruleTargetID = match.rule.targetTaskID ?? "rule:\(match.rule.id)"
+            let ruleTitle = match.rule.targetTaskTitle
+            if let existingIdx = candidates.firstIndex(where: {
+                ($0.taskID != nil && $0.taskID?.caseInsensitiveCompare(ruleTargetID) == .orderedSame)
+                    || $0.title.caseInsensitiveCompare(ruleTitle) == .orderedSame
+            }) {
+                let item = candidates.remove(at: existingIdx)
+                candidates.insert(item, at: 0)
+            } else {
+                candidates.insert(
+                    IntentionCandidate(
+                        id: ruleTargetID,
+                        taskID: match.rule.targetTaskID,
+                        title: ruleTitle,
+                        shortLabel: match.rule.targetTaskTag,
+                        reason: "命中规则 · \(match.rule.kind.displayLabel)",
+                        nextStep: nil,
+                        project: match.rule.targetProject,
+                        priority: nil,
+                        aliases: [match.rule.pattern],
+                        source: .activeWorkspace,
+                        score: 125.0
+                    ),
+                    at: 0
+                )
+            }
+        }
+
+        // Ensure all activeTasks up to maxCount are available for morning planning (Top 5-8)
+        if candidates.count < maxCount {
+            var seen = Set(candidates.map { TaskTriageState.normalizeKey($0.taskID ?? $0.id) })
+            var seenTitles = Set(candidates.map { $0.title.lowercased() })
+            for task in activeTasks {
+                guard candidates.count < maxCount else { break }
+                let key = TaskTriageState.normalizeKey(task.id)
+                let titleLower = task.title.lowercased()
+                if !seen.contains(key) && !seenTitles.contains(titleLower) {
+                    seen.insert(key)
+                    seenTitles.insert(titleLower)
+                    let reason = task.id.hasPrefix("local:")
+                        ? "自建任务"
+                        : (input.triageState.isPinned(task.id) ? "已置顶" : "候选任务")
+                    candidates.append(makeCandidate(from: task, score: 35.0, reason: reason))
+                }
+            }
+        }
+
+        // Keep current active task visible in change-prompt mode so user can one-click keep it
+        if let active = currentActiveTask,
+           !candidates.contains(where: {
+               TaskTriageState.normalizeKey($0.taskID ?? $0.id) == TaskTriageState.normalizeKey(active.taskID ?? active.id)
+                   || $0.title.caseInsensitiveCompare(active.title) == .orderedSame
+           }) {
+            candidates.append(active)
+        }
+
+        // Deduplicate & cap at maxCount
+        var deduped: [IntentionCandidate] = []
+        var seenIDs: Set<String> = []
+        for c in candidates {
+            let key = TaskTriageState.normalizeKey(c.taskID ?? c.id)
+            if seenIDs.insert(key).inserted {
+                deduped.append(c)
+            }
+            if deduped.count >= maxCount { break }
+        }
+        return deduped
+    }
+
+    private static func makeCandidate(
+        from task: MemoryHubTaskCandidate,
+        score: Double,
+        reason: String
+    ) -> IntentionCandidate {
+        let source: IntentionCandidateSource = {
+            if task.id.hasPrefix("local:") { return .custom }
+            if task.isFromDerived { return .memoryHubDerived }
+            return .memoryHub
+        }()
+        return IntentionCandidate(
+            id: task.id,
+            taskID: task.id,
+            title: task.title,
+            shortLabel: nil,
+            reason: reason,
+            nextStep: task.nextStep,
+            project: task.project.isEmpty ? nil : task.project,
+            priority: task.priority,
+            aliases: task.aliases,
+            source: source,
+            score: score
+        )
+    }
+}

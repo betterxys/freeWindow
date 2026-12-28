@@ -8,6 +8,10 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
     public let weightedTitleKeywords: [String: Int]
     public let workspaceNames: [String]
     public let memoryHubCandidates: [MemoryHubTaskCandidate]
+    public let gitRepoRoots: [String]
+    public let projectDirectories: [String]
+    public let urlDomains: [String]
+    public let deterministicRules: [DeterministicTaskRule]
     public let durationSeconds: Int
     public let fallbackTaskTag: String
 
@@ -17,6 +21,10 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
         weightedTitleKeywords: [String: Int] = [:],
         workspaceNames: [String] = [],
         memoryHubCandidates: [MemoryHubTaskCandidate] = [],
+        gitRepoRoots: [String] = [],
+        projectDirectories: [String] = [],
+        urlDomains: [String] = [],
+        deterministicRules: [DeterministicTaskRule] = [],
         durationSeconds: Int,
         fallbackTaskTag: String = "常规专注"
     ) {
@@ -52,8 +60,31 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
         }
         self.workspaceNames = cleanedWorkspaces
         self.memoryHubCandidates = Array(memoryHubCandidates.prefix(30))
+        self.gitRepoRoots = gitRepoRoots
+            .map { DeterministicTaskRule.normalizePathPattern($0) }
+            .filter { !$0.isEmpty }
+        self.projectDirectories = projectDirectories
+            .map { DeterministicTaskRule.normalizePathPattern($0) }
+            .filter { !$0.isEmpty }
+        self.urlDomains = urlDomains
+            .map { DeterministicTaskRule.normalizeURLDomainPattern($0) }
+            .filter { !$0.isEmpty }
+        self.deterministicRules = deterministicRules
         self.durationSeconds = max(0, durationSeconds)
         self.fallbackTaskTag = PhaseStats.sanitizeTaskTag(fallbackTaskTag)
+    }
+
+    public func workspaceRuleSignal() -> WorkspaceRuleSignal {
+        let topApps = topApps(limit: 5).map(\.name)
+        return WorkspaceRuleSignal(
+            gitRepoRoots: gitRepoRoots,
+            projectDirectories: projectDirectories,
+            urlDomains: urlDomains,
+            workspaceNames: workspaceNames,
+            appName: topApps.first,
+            appNames: topApps,
+            windowTitles: windowTitleKeywords
+        )
     }
 
     public static func fromRawWindowTitles(
@@ -76,7 +107,11 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
         workspaceNames: [String] = [],
         durationSeconds: Int,
         fallbackTaskTag: String = "常规专注",
-        memoryHubCandidates: [MemoryHubTaskCandidate] = []
+        memoryHubCandidates: [MemoryHubTaskCandidate] = [],
+        gitRepoRoots: [String] = [],
+        projectDirectories: [String] = [],
+        urlDomains: [String] = [],
+        deterministicRules: [DeterministicTaskRule] = []
     ) -> TaskSegmentSnapshot {
         TaskSegmentSnapshot(
             appSeconds: appSeconds,
@@ -84,6 +119,10 @@ public struct TaskSegmentSnapshot: Codable, Equatable {
             weightedTitleKeywords: titleWeights,
             workspaceNames: workspaceNames,
             memoryHubCandidates: memoryHubCandidates,
+            gitRepoRoots: gitRepoRoots,
+            projectDirectories: projectDirectories,
+            urlDomains: urlDomains,
+            deterministicRules: deterministicRules,
             durationSeconds: durationSeconds,
             fallbackTaskTag: fallbackTaskTag
         )
@@ -371,11 +410,18 @@ public struct HeuristicTagOutcome: Equatable {
     public let tag: String
     public let canonicalTask: MemoryHubTaskCandidate?
     public let matchSource: String
+    public let matchedRule: DeterministicTaskRule?
 
-    public init(tag: String, canonicalTask: MemoryHubTaskCandidate? = nil, matchSource: String = "heuristic") {
+    public init(
+        tag: String,
+        canonicalTask: MemoryHubTaskCandidate? = nil,
+        matchSource: String = "heuristic",
+        matchedRule: DeterministicTaskRule? = nil
+    ) {
         self.tag = tag
         self.canonicalTask = canonicalTask
         self.matchSource = matchSource
+        self.matchedRule = matchedRule
     }
 }
 
@@ -552,6 +598,26 @@ public enum AutoTaskTagger {
     }
 
     public static func heuristicTagOutcome(for snapshot: TaskSegmentSnapshot) -> HeuristicTagOutcome {
+        // -1. Highest priority: local deterministic task rules (outranks MemoryHub heuristics AND hy4 LLM inference).
+        if !snapshot.deterministicRules.isEmpty,
+           let ruleMatch = DeterministicTaskRuleMatcher.match(
+               rules: snapshot.deterministicRules,
+               signal: snapshot.workspaceRuleSignal()
+           ) {
+            let linkedCanonical: MemoryHubTaskCandidate? = {
+                if let targetID = ruleMatch.rule.targetTaskID {
+                    return MemoryHubTaskMatcher.findByID(targetID, in: snapshot.memoryHubCandidates)
+                }
+                return nil
+            }()
+            return HeuristicTagOutcome(
+                tag: clipToMaxLength(ruleMatch.rule.targetTaskTag),
+                canonicalTask: linkedCanonical,
+                matchSource: "deterministic_rule:\(ruleMatch.rule.kind.rawValue)",
+                matchedRule: ruleMatch.rule
+            )
+        }
+
         // 0. Priority: align to an active Memory Hub canonical task via workspace/aliases/weighted keywords
         if !snapshot.memoryHubCandidates.isEmpty,
            let matched = MemoryHubTaskMatcher.match(
@@ -710,6 +776,26 @@ public enum AutoTaskTagger {
         let clampedTimeout = min(defaultTimeoutSeconds, max(1.0, timeoutSeconds))
         let fallbackOutcome = heuristicTagOutcome(for: snapshot)
         let startedAt = Date()
+
+        // Deterministic rule short-circuit: strictly higher priority than LLM (`hy4`) inference.
+        if let rule = fallbackOutcome.matchedRule {
+            let result = AutoTaskTagResult(
+                tag: fallbackOutcome.tag,
+                usedAI: false,
+                source: "deterministic_rule",
+                latencyMs: 0,
+                httpStatus: nil,
+                errorKind: nil,
+                urlErrorCode: nil,
+                model: effectiveModel,
+                canonicalTaskID: rule.targetTaskID ?? fallbackOutcome.canonicalTask?.id,
+                canonicalTaskTitle: rule.targetTaskTitle,
+                canonicalProject: rule.targetProject ?? fallbackOutcome.canonicalTask?.project,
+                tagMatchSource: fallbackOutcome.matchSource
+            )
+            callbackQueue.async { completion(result) }
+            return
+        }
 
         func finishFallback(httpStatus: Int? = nil, errorKind: String, urlErrorCode: String? = nil) {
             let ms = max(0, Int(round(Date().timeIntervalSince(startedAt) * 1000)))

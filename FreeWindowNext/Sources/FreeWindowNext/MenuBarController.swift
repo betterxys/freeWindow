@@ -63,7 +63,7 @@ final class MenuBarController: NSObject {
         tagItem.target = self
         menu.addItem(tagItem)
 
-        let openIntentionItem = NSMenuItem(title: "选择本轮焦点任务…", action: #selector(actOpenCycleIntention), keyEquivalent: "")
+        let openIntentionItem = NSMenuItem(title: "今日任务排期与优先级 (⌃⌥P)…", action: #selector(actOpenCycleIntention), keyEquivalent: "")
         openIntentionItem.target = self
         menu.addItem(openIntentionItem)
 

@@ -631,6 +631,10 @@ def summarize_cycle_intention(records: list) -> dict:
     selected = 0
     rejected = 0
     skipped = 0
+    auto_continued = 0
+    morning_planner_confirmed = 0
+    triage_actions = collections.Counter()
+    rules_saved = 0
     drift_count = 0
     drift_total_seconds = 0
     custom_goal_rejections = 0
@@ -674,6 +678,15 @@ def summarize_cycle_intention(records: list) -> dict:
                         item_labels[cid] = safe
         elif ev == "cycle_intention_skipped":
             skipped += 1
+        elif ev == "cycle_intention_auto_continued":
+            auto_continued += 1
+        elif ev == "morning_planner_confirmed":
+            morning_planner_confirmed += 1
+        elif ev == "task_triage_action":
+            act = str(payload.get("action") or "unknown").strip().lower()
+            triage_actions[act] += 1
+        elif ev == "task_rule_saved":
+            rules_saved += 1
         elif ev == "cycle_intention_drift":
             drift_count += 1
             drift_total_seconds += max(0, _safe_int(payload.get("drift_seconds"), 0))
@@ -711,6 +724,10 @@ def summarize_cycle_intention(records: list) -> dict:
         "selected": selected,
         "rejected": rejected,
         "skipped": skipped,
+        "auto_continued": auto_continued,
+        "morning_planner_confirmed": morning_planner_confirmed,
+        "triage_actions": dict(triage_actions),
+        "rules_saved": rules_saved,
         "custom_goal_rejections": custom_goal_rejections,
         "adoption_rate": adoption_rate,
         "rejection_rate": rejection_rate,

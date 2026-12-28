@@ -518,6 +518,30 @@ class EvolutionReviewTests(unittest.TestCase):
             self.assertIn("休后清消息缓冲窗", md)
             self.assertIn("全天沟通协作态识别", md)
 
+    def test_p0_triage_morning_planner_and_rule_events_compatible(self):
+        records = [
+            {"event": "cycle_intention_shown", "payload": {"candidate_ids": "t1,t2", "candidate_labels": "任务A,任务B"}},
+            {"event": "morning_planner_confirmed", "payload": {"queue_count": "6", "active_task_id": "t1"}},
+            {"event": "cycle_intention_selected", "payload": {"selected_ids": "t1", "selected_labels": "任务A"}},
+            {"event": "cycle_intention_auto_continued", "payload": {"continued_id": "t1", "continued_label": "任务A"}},
+            {"event": "task_triage_action", "payload": {"action": "complete", "task_id": "t2"}},
+            {"event": "task_triage_action", "payload": {"action": "snooze_today", "task_id": "t3"}},
+            {"event": "task_triage_action", "payload": {"action": "archive", "task_id": "t4"}},
+            {"event": "task_rule_saved", "payload": {"rule_id": "r1", "kind": "git_repo_root"}},
+            {"event": "feature_exposed", "payload": {"feature": "morning_rhythm_tip", "trigger": "morning_priority_planner"}},
+            {"event": "feature_acted", "payload": {"feature": "morning_rhythm_tip", "action": "morning_planner_confirmed"}},
+            {"event": "feature_overridden", "payload": {"feature": "auto_task_tagger", "override": "triage_archive"}},
+        ]
+        ci = er.summarize_cycle_intention(records)
+        self.assertEqual(ci["morning_planner_confirmed"], 1)
+        self.assertEqual(ci["auto_continued"], 1)
+        self.assertEqual(ci["rules_saved"], 1)
+        self.assertEqual(ci["triage_actions"], {"complete": 1, "snooze_today": 1, "archive": 1})
+        ai = er.summarize_ai_features(records)
+        self.assertEqual(len(ai), 11)
+        self.assertEqual(ai["morning_rhythm_tip"]["acted"], 1)
+        self.assertEqual(ai["auto_task_tagger"]["overridden"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

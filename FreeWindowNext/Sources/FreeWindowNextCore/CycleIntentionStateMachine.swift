@@ -45,6 +45,7 @@ public struct CycleIntentionTickSignals: Equatable {
     public let isUserPresent: Bool
     public let idleSeconds: TimeInterval
     public let isBreakOverlayPresented: Bool
+    public let isCommsMode: Bool
     public let currentHour: Int
 
     public init(
@@ -57,6 +58,7 @@ public struct CycleIntentionTickSignals: Equatable {
         isUserPresent: Bool = true,
         idleSeconds: TimeInterval = 0,
         isBreakOverlayPresented: Bool = false,
+        isCommsMode: Bool = false,
         currentHour: Int = 10
     ) {
         self.now = now
@@ -68,12 +70,13 @@ public struct CycleIntentionTickSignals: Equatable {
         self.isUserPresent = isUserPresent
         self.idleSeconds = max(0, idleSeconds)
         self.isBreakOverlayPresented = isBreakOverlayPresented
+        self.isCommsMode = isCommsMode
         self.currentHour = ((currentHour % 24) + 24) % 24
     }
 
     public static let awayIdleThresholdSeconds: TimeInterval = 30.0
 
-    /// True only when user is actively at the desk (idle < 30s), awake, not in meeting/DND/break/post-break buffer,
+    /// True only when user is actively at the desk (idle < 30s), awake, not in meeting/DND/break/post-break buffer/comms mode,
     /// and ready to start a fresh deep-focus cycle.
     public var isEligibleToPresentOverlay: Bool {
         !isMeetingActive
@@ -82,6 +85,7 @@ public struct CycleIntentionTickSignals: Equatable {
             && isUserPresent
             && idleSeconds < Self.awayIdleThresholdSeconds
             && !isBreakOverlayPresented
+            && !isCommsMode
             && pomodoroPhase == .working
     }
 }
@@ -148,6 +152,8 @@ public struct CycleIntentionOutcomeSummary: Equatable {
 public final class CycleIntentionStateMachine {
     public private(set) var config: CycleIntentionGateConfig
     public private(set) var state: CycleIntentionGateState
+    public private(set) var currentOverlayMode: ProactiveOverlayMode?
+    public private(set) var lastLockedIntention: LockedCycleIntention?
     private var lastInteractionAt: TimeInterval = 0
     private var sawIdleAfterTimeoutDismiss: Bool = false
     private var pendingNewCycleTrigger: String = "fresh_cycle"
@@ -247,13 +253,181 @@ public final class CycleIntentionStateMachine {
 
     /// Marks the start of a fresh focus cycle (app launch, break completed, natural break reset, or break escape).
     public func beginNewCycle(trigger: String = "fresh_cycle") {
+        if case .locked(let existing) = state, existing.hasConcreteFocus {
+            lastLockedIntention = existing
+        }
         pendingNewCycleTrigger = trigger
         sawIdleAfterTimeoutDismiss = false
+        currentOverlayMode = nil
         guard config.enabled else {
             state = .disabled
             return
         }
         state = .idle
+    }
+
+    /// Updates active candidates in-place while overlay is presented (e.g. after inline triage, add, edit, reorder, or Undo).
+    public func updateActiveCandidates(_ candidates: [IntentionCandidate], at now: TimeInterval) {
+        if case .awaitingSelection(let presentedAt, _) = state {
+            state = .awaitingSelection(presentedAt: presentedAt, candidates: candidates)
+            lastInteractionAt = max(lastInteractionAt, now)
+        }
+    }
+
+    /// Directly locks a concrete active task for silent auto-continuation (no overlay interruption).
+    @discardableResult
+    public func autoContinueSilently(
+        candidate: IntentionCandidate,
+        at now: TimeInterval,
+        trigger: String = "auto_continue_no_change",
+        fallbackTaskTag: String = "常规专注"
+    ) -> [CycleIntentionAction] {
+        let locked = LockedCycleIntention(
+            decisionKind: .selected,
+            selectedCandidates: [candidate],
+            customGoalText: nil,
+            lockedAt: now
+        )
+        state = .locked(locked)
+        lastLockedIntention = locked
+        currentOverlayMode = nil
+        let taskTag = locked.primaryTaskTag ?? PhaseStats.sanitizeTaskTag(fallbackTaskTag)
+        return [
+            .startPomodoroWithIntention(locked),
+            .logEvent(
+                event: "cycle_intention_auto_continued",
+                taskTag: taskTag,
+                payload: [
+                    "trigger": trigger,
+                    "continued_id": candidate.id,
+                    "continued_label": candidate.shortLabel,
+                    "reason": "no_workspace_change_or_high_priority_insert",
+                ]
+            ),
+        ]
+    }
+
+    /// Smart Per-Cycle tick evaluation:
+    /// - Daily first cycle -> Morning Priority & Order Planner (Top 5-8 candidates + morning rhythm tip)
+    /// - Subsequent cycle with workspace change / high-priority insert / missing active task -> Proactive Change Card
+    /// - Subsequent cycle with no change -> Silent auto-continuation (no overlay, zero interruption)
+    /// Preserves all safety gates (meeting, away, DND, screen lock, break overlay) and 90s anti-deadlock timeout.
+    @discardableResult
+    public func evaluateProactiveTick(
+        signals: CycleIntentionTickSignals,
+        fallbackTaskTag: String = "常规专注",
+        decisionProvider: () -> ProactiveCycleDecision
+    ) -> [CycleIntentionAction] {
+        guard config.enabled else {
+            state = .disabled
+            return []
+        }
+
+        func applyDecision(_ decision: ProactiveCycleDecision, trigger: String) -> [CycleIntentionAction] {
+            switch decision {
+            case let .presentMorningPlanner(candidates, rhythmTip, _):
+                currentOverlayMode = .morningPlanner(rhythmTip: rhythmTip)
+                return presentSelectionOverlay(
+                    now: signals.now,
+                    hour: signals.currentHour,
+                    trigger: "morning_planner_\(trigger)",
+                    fallbackTaskTag: fallbackTaskTag,
+                    candidates: candidates
+                )
+            case let .presentCycleChangePrompt(reasons, candidates, currentActiveTask, _):
+                currentOverlayMode = .cycleChangePrompt(reasons: reasons, currentActiveTask: currentActiveTask)
+                let reasonKeys = reasons.map(\.telemetryReasonKey).joined(separator: ",")
+                return presentSelectionOverlay(
+                    now: signals.now,
+                    hour: signals.currentHour,
+                    trigger: "change_prompt:\(reasonKeys)",
+                    fallbackTaskTag: fallbackTaskTag,
+                    candidates: candidates
+                )
+            case let .autoContinueSilently(activeTask):
+                return autoContinueSilently(
+                    candidate: activeTask,
+                    at: signals.now,
+                    trigger: "auto_continue_\(trigger)",
+                    fallbackTaskTag: fallbackTaskTag
+                )
+            }
+        }
+
+        switch state {
+        case .disabled:
+            state = .idle
+            return []
+
+        case .locked:
+            return []
+
+        case .idle:
+            guard signals.workElapsed <= 0.001, signals.isEligibleToPresentOverlay else {
+                return []
+            }
+            return applyDecision(decisionProvider(), trigger: pendingNewCycleTrigger)
+
+        case .awaitingSelection(let presentedAt, _):
+            if let interruptReason = interruptReason(for: signals) {
+                state = .standbyDismissed(dismissedAt: signals.now, reason: interruptReason)
+                sawIdleAfterTimeoutDismiss = false
+                return [.dismissOverlay(reason: interruptReason.rawValue)]
+            }
+            let idleBase = max(presentedAt, lastInteractionAt)
+            if (signals.now - idleBase) >= config.inactivityTimeoutSeconds {
+                state = .standbyDismissed(dismissedAt: signals.now, reason: .inactivityTimeout)
+                sawIdleAfterTimeoutDismiss = signals.idleSeconds >= config.resumeIdleThresholdSeconds
+                return [.dismissOverlay(reason: StandbyDismissReason.inactivityTimeout.rawValue)]
+            }
+            return []
+
+        case .standbyDismissed(_, let reason):
+            guard signals.workElapsed <= 0.001 else {
+                return []
+            }
+            if !signals.isEligibleToPresentOverlay {
+                if reason == .inactivityTimeout && signals.idleSeconds >= config.resumeIdleThresholdSeconds {
+                    sawIdleAfterTimeoutDismiss = true
+                }
+                return []
+            }
+            switch reason {
+            case .meetingPaused, .awayPaused, .dndPaused, .screenAsleepOrLocked:
+                return applyDecision(decisionProvider(), trigger: "resumed_from_\(reason.rawValue)")
+            case .inactivityTimeout:
+                if signals.idleSeconds >= config.resumeIdleThresholdSeconds {
+                    sawIdleAfterTimeoutDismiss = true
+                    return []
+                }
+                if sawIdleAfterTimeoutDismiss && signals.idleSeconds < config.resumeIdleThresholdSeconds {
+                    sawIdleAfterTimeoutDismiss = false
+                    return applyDecision(decisionProvider(), trigger: "resumed_after_timeout")
+                }
+                return []
+            }
+        }
+    }
+
+    /// Manually opens the Morning Priority & Order Planner anytime (from PetHUD menu, MenuBar, QuickSwitcher, or hotkey).
+    @discardableResult
+    public func requestMorningPlannerManually(
+        signals: CycleIntentionTickSignals,
+        candidates: [IntentionCandidate],
+        rhythmTip: String?,
+        fallbackTaskTag: String = "常规专注"
+    ) -> [CycleIntentionAction] {
+        guard !signals.isBreakOverlayPresented && !signals.isScreenAsleepOrLocked else {
+            return []
+        }
+        currentOverlayMode = .morningPlanner(rhythmTip: rhythmTip)
+        return presentSelectionOverlay(
+            now: signals.now,
+            hour: signals.currentHour,
+            trigger: "manual_morning_planner",
+            fallbackTaskTag: fallbackTaskTag,
+            candidates: candidates
+        )
     }
 
     /// Resets the 90s inactivity timeout when user interacts with the overlay (clicks card, presses keys, types).
@@ -428,6 +602,7 @@ public final class CycleIntentionStateMachine {
             lockedAt: now
         )
         state = .locked(locked)
+        lastLockedIntention = locked
         feedbackStore?.recordSelection(selected: picked, shown: candidates, hour: hour, now: Date(timeIntervalSince1970: now))
 
         let taskTag = locked.primaryTaskTag ?? PhaseStats.sanitizeTaskTag(fallbackTaskTag)

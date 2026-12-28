@@ -15,6 +15,10 @@ final class WindowSwitchCoordinator {
     var onWindowAction: ((String, [String: String]) -> Void)?
     var onDisplayTopologyChanged: (() -> Void)?
     var onNaturalLanguageLayoutRequested: ((String) -> Void)?
+    var onOpenMorningPlannerRequested: (() -> Void)?
+    var searchableTasksProvider: (() -> [SearchableTaskItem])?
+    var suggestedRuleConditionProvider: (() -> String?)?
+    var onTaskSelectedFromQuickSwitcher: ((SearchableTaskItem, Bool) -> Void)?
 
     private var layoutURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -46,6 +50,12 @@ final class WindowSwitchCoordinator {
         }
         switcher.onNaturalLanguageLayoutRequested = { [weak self] query in
             self?.onNaturalLanguageLayoutRequested?(query)
+        }
+        switcher.onTaskSelected = { [weak self] task, rememberRule in
+            self?.onTaskSelectedFromQuickSwitcher?(task, rememberRule)
+        }
+        switcher.onOpenMorningPlannerRequested = { [weak self] in
+            self?.onOpenMorningPlannerRequested?()
         }
     }
 
@@ -126,6 +136,10 @@ final class WindowSwitchCoordinator {
         hotkeys.register(name: "恢复默认布局", shortcutDisplay: "⌃⌥R", keyCode: UInt32(kVK_ANSI_R), modifiers: ctrlOpt) { [weak self] in
             self?.restoreLayout()
         }
+        // 6. Morning Priority & Order Planner: Ctrl+Opt+P
+        hotkeys.register(name: "今日任务排期", shortcutDisplay: "⌃⌥P", keyCode: UInt32(kVK_ANSI_P), modifiers: ctrlOpt) { [weak self] in
+            self?.onOpenMorningPlannerRequested?()
+        }
 
         if !hotkeys.conflicts.isEmpty {
             let names = hotkeys.conflicts.map { "\($0.name)(\($0.shortcutDisplay))" }.joined(separator: "、")
@@ -187,7 +201,12 @@ final class WindowSwitchCoordinator {
             let dName = displays.indices.contains(idx) ? displays[idx].name : "主屏"
             return QuickSwitcherItem(handle: w, displayIndex: idx, displayName: dName)
         }
-        switcher.toggle(items: items, focusedKey: focusedKey)
+        switcher.toggle(
+            items: items,
+            tasks: searchableTasksProvider?() ?? [],
+            suggestedRuleCondition: suggestedRuleConditionProvider?(),
+            focusedKey: focusedKey
+        )
     }
 
     /// Actions 3 & 4: Move to other display or snap (left/right/maximize/center).
