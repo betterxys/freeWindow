@@ -10,6 +10,7 @@ public struct PhaseStats: Codable, Equatable {
     public var awayPauses: Int
     public var snoozeCount: Int
     public var postureAlerts: Int
+    public var commsSeconds: Int
 
     public init(
         taskTag: String = "常规专注",
@@ -20,7 +21,8 @@ public struct PhaseStats: Codable, Equatable {
         meetingPauses: Int = 0,
         awayPauses: Int = 0,
         snoozeCount: Int = 0,
-        postureAlerts: Int = 0
+        postureAlerts: Int = 0,
+        commsSeconds: Int = 0
     ) {
         self.taskTag = taskTag
         self.focusMinutes = focusMinutes
@@ -31,6 +33,41 @@ public struct PhaseStats: Codable, Equatable {
         self.awayPauses = awayPauses
         self.snoozeCount = snoozeCount
         self.postureAlerts = postureAlerts
+        self.commsSeconds = max(0, commsSeconds)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taskTag, focusMinutes, appSeconds, crossScreenSwitches, windowActions
+        case meetingPauses, awayPauses, snoozeCount, postureAlerts, commsSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskTag = try c.decodeIfPresent(String.self, forKey: .taskTag) ?? "常规专注"
+        self.focusMinutes = try c.decodeIfPresent(Int.self, forKey: .focusMinutes) ?? 45
+        self.appSeconds = try c.decodeIfPresent([String: Int].self, forKey: .appSeconds) ?? [:]
+        self.crossScreenSwitches = try c.decodeIfPresent(Int.self, forKey: .crossScreenSwitches) ?? 0
+        self.windowActions = try c.decodeIfPresent(Int.self, forKey: .windowActions) ?? 0
+        self.meetingPauses = try c.decodeIfPresent(Int.self, forKey: .meetingPauses) ?? 0
+        self.awayPauses = try c.decodeIfPresent(Int.self, forKey: .awayPauses) ?? 0
+        self.snoozeCount = try c.decodeIfPresent(Int.self, forKey: .snoozeCount) ?? 0
+        self.postureAlerts = try c.decodeIfPresent(Int.self, forKey: .postureAlerts) ?? 0
+        self.commsSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .commsSeconds) ?? 0)
+    }
+
+    /// Removes comms-mode app durations from `appSeconds` so main deep-focus tagging stays unpolluted.
+    public mutating func excludeCommsAppSeconds(_ commsApps: [String: Int]) {
+        for (rawApp, secs) in commsApps where secs > 0 {
+            let safeApp = Self.sanitizeAppName(rawApp)
+            if let existing = appSeconds[safeApp] {
+                let remaining = existing - secs
+                if remaining > 0 {
+                    appSeconds[safeApp] = remaining
+                } else {
+                    appSeconds.removeValue(forKey: safeApp)
+                }
+            }
+        }
     }
 
     /// Top apps sorted by duration descending. Only app names (NEVER window titles or content).

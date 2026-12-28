@@ -285,6 +285,73 @@ class NightlyReviewTests(unittest.TestCase):
                 mem_data = json.loads(mem_json.read_text(encoding="utf-8"))
                 self.assertEqual(mem_data["project_time_bill"][0]["tag"], "摄像头功耗优化")
 
+    def test_four_category_time_bill_in_nightly_summary_prompt_and_markdown(self):
+        records = [
+            {
+                "ts": "2026-12-26T10:20:00+08:00",
+                "event": "comms_mode_exited",
+                "task_tag": "编码",
+                "payload": {"app": "企业微信", "duration_s": "600", "reason": "returned_to_work"},
+            },
+            {
+                "ts": "2026-12-26T10:45:00+08:00",
+                "event": "break_started",
+                "task_tag": "编码",
+                "payload": {
+                    "work_elapsed_s": "2700",
+                    "deep_focus_seconds": "2100",
+                    "comms_seconds": "600",
+                    "app_seconds": json.dumps({"Cursor": 2100}),
+                },
+            },
+            {
+                "ts": "2026-12-26T10:45:03+08:00",
+                "event": "auto_task_tagged",
+                "task_tag": "沟通缓冲研发",
+                "payload": {"tag": "沟通缓冲研发", "duration_s": "2100", "source": "ai"},
+            },
+            {
+                "ts": "2026-12-26T10:50:00+08:00",
+                "event": "break_completed",
+                "task_tag": "沟通缓冲研发",
+                "payload": {"cycles": "1"},
+            },
+            {
+                "ts": "2026-12-26T11:00:00+08:00",
+                "event": "post_break_buffer_ended",
+                "task_tag": "沟通缓冲研发",
+                "payload": {"duration_s": "600", "reason": "timeout", "comms_seconds": "600"},
+            },
+            {
+                "ts": "2026-12-26T14:30:00+08:00",
+                "event": "post_meeting_capture",
+                "task_tag": "沟通缓冲研发",
+                "payload": {"meeting_app": "TencentMeeting", "duration_s": "1200"},
+            },
+        ]
+        summary = nr.summarize_records("2026-12-26", records)
+        four = summary["four_category_time_bill"]
+        self.assertEqual(four["by_key"]["deep_focus"]["minutes"], 35.0)
+        self.assertEqual(four["by_key"]["comms"]["minutes"], 20.0)
+        self.assertEqual(four["by_key"]["meeting"]["minutes"], 20.0)
+        self.assertEqual(four["by_key"]["break"]["minutes"], 5.0)
+        self.assertEqual(summary["task_time_bill"][0]["tag"], "沟通缓冲研发")
+        self.assertEqual(summary["task_time_bill"][0]["minutes"], 35.0)
+
+        md = nr.render_markdown(summary)
+        self.assertIn("## 四分类时间账单（深度专注 / 沟通协作 / 会议 / 休息）", md)
+        self.assertIn("| 深度专注 | 35.0 |", md)
+        self.assertIn("| 沟通协作 | 20.0 |", md)
+        self.assertIn("| 会议 | 20.0 |", md)
+        self.assertIn("| 休息 | 5.0 |", md)
+        self.assertIn("## 按自动任务标签拆解的时间账单", md)
+        self.assertIn("| 沟通缓冲研发 | 35.0 | 1 | 100.0% |", md)
+
+        payload = nr.build_openai_review_payload(summary, "hy4")
+        user_json = json.loads(payload["messages"][1]["content"])
+        self.assertIn("four_category_time_bill", user_json)
+        self.assertEqual(user_json["four_category_time_bill"]["by_key"]["comms"]["minutes"], 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()

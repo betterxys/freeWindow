@@ -19,6 +19,9 @@ public struct AppConfig: Codable, Equatable {
     public var hindsightBaseURL: String?
     public var hindsightBank: String?
     public var hindsightRecallEnabled: Bool?
+    /// Optional post-break adaptive inbox buffer overrides (nil preserves default enabled=true, 10 minutes).
+    public var enablePostBreakBuffer: Bool?
+    public var postBreakBufferMinutes: Int?
 
     public init(
         openAIBaseURL: String = "https://api.openai.com/v1",
@@ -36,7 +39,9 @@ public struct AppConfig: Codable, Equatable {
         petOriginY: Double? = nil,
         hindsightBaseURL: String? = nil,
         hindsightBank: String? = nil,
-        hindsightRecallEnabled: Bool? = nil
+        hindsightRecallEnabled: Bool? = nil,
+        enablePostBreakBuffer: Bool? = nil,
+        postBreakBufferMinutes: Int? = nil
     ) {
         self.openAIBaseURL = openAIBaseURL
         self.openAIModel = openAIModel
@@ -54,13 +59,17 @@ public struct AppConfig: Codable, Equatable {
         self.hindsightBaseURL = hindsightBaseURL
         self.hindsightBank = hindsightBank
         self.hindsightRecallEnabled = hindsightRecallEnabled
+        self.enablePostBreakBuffer = enablePostBreakBuffer
+        self.postBreakBufferMinutes = postBreakBufferMinutes
     }
 
     public func toPomodoroSettings() -> AutoPomodoroSettings {
         AutoPomodoroSettings(
             workSeconds: TimeInterval(max(1, workMinutes) * 60),
             shortBreakSeconds: TimeInterval(max(1, shortBreakMinutes) * 60),
-            longBreakSeconds: TimeInterval(max(1, longBreakMinutes) * 60)
+            longBreakSeconds: TimeInterval(max(1, longBreakMinutes) * 60),
+            enablePostBreakBuffer: enablePostBreakBuffer ?? true,
+            postBreakBufferSeconds: TimeInterval(max(1, postBreakBufferMinutes ?? 10) * 60)
         )
     }
 }

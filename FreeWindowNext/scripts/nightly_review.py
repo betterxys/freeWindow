@@ -136,6 +136,7 @@ def load_rhythm_memory_context(memory_file: pathlib.Path = RHYTHM_MEMORY_FILE) -
         "target_high_interrupt_hours": data.get("target_high_interrupt_hours") or [],
         "posture_risk_hours": data.get("posture_risk_hours") or [],
         "top_interrupt_sources": (data.get("top_interrupt_sources") or [])[:3],
+        "four_category_time_bill": data.get("four_category_time_bill"),
         "project_time_bill": (data.get("project_time_bill") or [])[:5],
         "morning_tip": data.get("morning_tip") or "",
     }
@@ -311,6 +312,7 @@ def summarize_records(
     task_index = memory_integrations.load_memory_hub_task_index(tasks_file=memory_hub_tasks_file)
     day_task_entries, day_auto_tag_stats = rhythm_memory.compute_day_task_segments(records)
     task_time_bill = rhythm_memory.aggregate_task_time_bill(day_task_entries, limit=10, task_index=task_index)
+    four_category_time_bill = rhythm_memory.compute_day_four_category_bill(records, task_entries=day_task_entries)
 
     return {
         "date": day_str,
@@ -324,6 +326,7 @@ def summarize_records(
         "event_counts": dict(event_counts),
         "meeting_reasons": dict(meeting_reasons),
         "top_task_tags": task_tags.most_common(5),
+        "four_category_time_bill": four_category_time_bill,
         "task_time_bill": task_time_bill,
         "auto_tag_stats": day_auto_tag_stats,
         "top_window_apps": apps_targeted.most_common(5),
@@ -486,9 +489,10 @@ def build_openai_review_payload(
                 "role": "system",
                 "content": (
                     "你是 FreeWindow 本地日报分析师。请结合以下脱敏统计 JSON（含今日完整 45 分钟专注次数 completed_full_focus_cycles、"
-                    "按权威任务/自动标签拆解的时间账单 task_time_bill、可选的跨天个人节律趋势 rhythm_memory_context，以及可选的近期业务进展摘要 hindsight_context），"
+                    "四分类时间账单 four_category_time_bill（深度专注、沟通协作、会议、休息）、"
+                    "按权威任务/自动标签拆解的深度专注账单 task_time_bill、可选的跨天个人节律趋势 rhythm_memory_context，以及可选的近期业务进展摘要 hindsight_context），"
                     "输出完整、深入、具体可执行的中文晚间复盘："
-                    "先简明概括当日专注节奏、完整 45 分钟专注次数、核心任务时间投入与业务进展/跨天趋势对比（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
+                    "先简明概括当日四类时间分配、专注节奏、完整 45 分钟专注次数、核心任务时间投入与业务进展/跨天趋势对比（直接引用统计数据），再给出 3 条左右高价值、可落地的明日优化建议"
                     "（供用户确认后再执行，绝不自动改动代码）。结构清晰、直击重点、自然收尾，避免空泛套话。"
                 ),
             },
@@ -661,6 +665,9 @@ def render_markdown(summary: dict, ai_text: str = None, rhythm_context: dict = N
     ]
     if summary.get("meeting_reasons"):
         md_lines.append(f"- **开会暂停触发源**：`{json.dumps(summary['meeting_reasons'], ensure_ascii=False)}`")
+
+    md_lines.extend(["", "## 四分类时间账单（深度专注 / 沟通协作 / 会议 / 休息）"])
+    md_lines.extend(rhythm_memory.render_four_category_markdown_lines(summary.get("four_category_time_bill")))
 
     md_lines.extend(["", "## 按自动任务标签拆解的时间账单"])
     bill = summary.get("task_time_bill") or []

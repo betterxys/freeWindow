@@ -315,13 +315,13 @@ func runFlowStateTests() {
           && bpEvents.contains(.startedBreakFromFlowGrace(reason: .naturalBreakpoint, graceUsedSeconds: 181))
           && DailyFocusStats.isFullFocusCycle(workElapsedSeconds: Int(flowEng.workElapsed)))
 
-    // Finish break and verify next cycle is cleanly reset and grace re-armed
+    // Finish break and verify next cycle is cleanly reset and grace re-armed (enters adaptive post-break buffer by default)
     pt += 299
     _ = flowEng.tick(nowWallTime: pt, signals: PresenceSnapshot(idleSeconds: 1))
     pt += 1
     let finishEvs = flowEng.tick(nowWallTime: pt, signals: PresenceSnapshot(idleSeconds: 1))
     check("Pomodoro: finishing flow-graced break resets cycle cleanly and increments completedCycles",
-          flowEng.phase == .working && !flowEng.isInFlowGrace && flowEng.workElapsed == 0 && flowEng.completedCycles == 1 && finishEvs.contains(.breakCompleted(completedCycles: 1)))
+          flowEng.phase == .postBreakBuffer && !flowEng.isInFlowGrace && flowEng.workElapsed == 0 && flowEng.completedCycles == 1 && finishEvs.contains(.breakCompleted(completedCycles: 1)) && finishEvs.contains(.enteredPostBreakBuffer(durationSeconds: 600)))
 
     // 8. 55m (+10m) hard cap enforcement even if user stays in nonstop deepFlow
     let capEng = AutoPomodoroEngine()

@@ -201,7 +201,7 @@ eng.updateSettings(customSettings)
 check("P1-1 updateSettings updates currentWorkTarget immediately", Int(eng.currentWorkTarget) == 1500 && eng.displayRemainingSeconds == 1500)
 
 // P1-1: 4th cycle triggers long break & midnight resets completedCycles
-let cycleEng = AutoPomodoroEngine(settings: AutoPomodoroSettings(workSeconds: 60, shortBreakSeconds: 10, longBreakSeconds: 30, cyclesBeforeLongBreak: 4))
+let cycleEng = AutoPomodoroEngine(settings: AutoPomodoroSettings(workSeconds: 60, shortBreakSeconds: 10, longBreakSeconds: 30, cyclesBeforeLongBreak: 4, enablePostBreakBuffer: false))
 var ct: TimeInterval = 2_000_000
 _ = cycleEng.tick(nowWallTime: ct, signals: PresenceSnapshot(idleSeconds: 1))
 _ = cycleEng.resetDailyCyclesIfNeeded(dayKey: "2026-12-25")
@@ -606,6 +606,7 @@ runBreakHandoffTests()
 runWorkspaceOrchestratorTests()
 runBusyIntentClassifierTests()
 runMemoryIntegrationTests()
+runCommsAndBufferTests()
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)
