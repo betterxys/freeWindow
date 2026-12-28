@@ -20,6 +20,9 @@ public struct PresenceSnapshot: Equatable {
     /// Optional per-tick flow override. When nil, AutoPomodoroEngine uses values set via `updateFlowSignals(...)`.
     public var isDeepFlow: Bool?
     public var hasNaturalBreakpoint: Bool?
+    /// True when the user is actively speaking into a voice dictation / IME process so long dictation
+    /// (>60s without HID events while camera is released) does not falsely trigger `paused_away`.
+    public var voiceDictationActive: Bool
 
     public init(
         idleSeconds: TimeInterval = 0,
@@ -30,7 +33,8 @@ public struct PresenceSnapshot: Equatable {
         frontmostMeetingApp: Bool = false,
         manualDND: Bool = false,
         isDeepFlow: Bool? = nil,
-        hasNaturalBreakpoint: Bool? = nil
+        hasNaturalBreakpoint: Bool? = nil,
+        voiceDictationActive: Bool = false
     ) {
         self.idleSeconds = idleSeconds
         self.cameraEnabled = cameraEnabled
@@ -41,6 +45,7 @@ public struct PresenceSnapshot: Equatable {
         self.manualDND = manualDND
         self.isDeepFlow = isDeepFlow
         self.hasNaturalBreakpoint = hasNaturalBreakpoint
+        self.voiceDictationActive = voiceDictationActive
     }
 
     /// Meeting detection strictly uses live active signals (NEVER background process presence).
@@ -48,10 +53,11 @@ public struct PresenceSnapshot: Equatable {
         audioInputInUse || screenShareActive || frontmostMeetingApp
     }
 
-    /// Keyboard/mouse is ALWAYS primary; camera only positively supplements presence when idle.
+    /// Keyboard/mouse is ALWAYS primary; active voice dictation & camera positively supplement presence when idle.
     public func isUserPresent(idlePauseThreshold: TimeInterval) -> Bool {
         let keyboardMouseActive = idleSeconds < idlePauseThreshold
         if keyboardMouseActive { return true }
+        if voiceDictationActive { return true }
         return cameraEnabled && cameraFacePresent
     }
 }

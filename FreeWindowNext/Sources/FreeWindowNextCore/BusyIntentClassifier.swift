@@ -20,6 +20,12 @@ public struct BusyIntentInput: Equatable, Sendable {
     public var frontAppBundleId: String
     public var frontWindowTitle: String?
     public var isHybridIMCallWindow: Bool
+    /// Optional process-level CoreAudio ownership snapshot (nil or `isAvailable == false` safely falls back).
+    public var audioOwnership: AudioOwnershipSnapshot?
+    /// True when an external app (other than FreeWindowNext's own posture sampler) is using a camera device.
+    public var externalCameraInUse: Bool
+    /// Optional user-configured extra dictation/IME whitelist entries from `AppConfig`.
+    public var extraDictationWhitelist: [String]
 
     public init(
         rawMicActive: Bool = false,
@@ -31,7 +37,10 @@ public struct BusyIntentInput: Equatable, Sendable {
         frontAppName: String = "Unknown",
         frontAppBundleId: String = "",
         frontWindowTitle: String? = nil,
-        isHybridIMCallWindow: Bool = false
+        isHybridIMCallWindow: Bool = false,
+        audioOwnership: AudioOwnershipSnapshot? = nil,
+        externalCameraInUse: Bool = false,
+        extraDictationWhitelist: [String] = []
     ) {
         self.rawMicActive = rawMicActive
         self.audioOutputActive = audioOutputActive
@@ -43,6 +52,9 @@ public struct BusyIntentInput: Equatable, Sendable {
         self.frontAppBundleId = frontAppBundleId
         self.frontWindowTitle = frontWindowTitle
         self.isHybridIMCallWindow = isHybridIMCallWindow
+        self.audioOwnership = audioOwnership
+        self.externalCameraInUse = externalCameraInUse
+        self.extraDictationWhitelist = extraDictationWhitelist
     }
 }
 
@@ -59,6 +71,10 @@ public struct BusyIntentDecision: Codable, Equatable, Sendable {
     public let confidence: Double
     public let micSustainedSeconds: TimeInterval
     public let bidirectionalAudioSeconds: TimeInterval
+    /// Sanitized comma-separated mic process identifiers (Bundle ID / executable name), "none", or "unavailable".
+    public let micOwnersSummary: String
+    /// Sanitized comma-separated audio output process identifiers (Bundle ID / executable name), "none", or "unavailable".
+    public let audioOutOwnersSummary: String
 
     public init(
         intent: BusyIntent,
@@ -68,7 +84,9 @@ public struct BusyIntentDecision: Codable, Equatable, Sendable {
         reason: String,
         confidence: Double,
         micSustainedSeconds: TimeInterval = 0,
-        bidirectionalAudioSeconds: TimeInterval = 0
+        bidirectionalAudioSeconds: TimeInterval = 0,
+        micOwnersSummary: String = "unavailable",
+        audioOutOwnersSummary: String = "unavailable"
     ) {
         self.intent = intent
         self.shouldPausePomodoro = shouldPausePomodoro
@@ -78,6 +96,8 @@ public struct BusyIntentDecision: Codable, Equatable, Sendable {
         self.confidence = max(0.0, min(1.0, confidence))
         self.micSustainedSeconds = max(0, micSustainedSeconds)
         self.bidirectionalAudioSeconds = max(0, bidirectionalAudioSeconds)
+        self.micOwnersSummary = micOwnersSummary
+        self.audioOutOwnersSummary = audioOutOwnersSummary
     }
 
     public static let idle = BusyIntentDecision(
@@ -105,7 +125,9 @@ public struct BusyIntentDecision: Codable, Equatable, Sendable {
             "should_hide_pet": "\(shouldHidePet)",
             "should_release_camera": "\(shouldReleaseCamera)",
             "mic_sustained_s": "\(Int(round(micSustainedSeconds)))",
-            "bidirectional_audio_s": "\(Int(round(bidirectionalAudioSeconds)))"
+            "bidirectional_audio_s": "\(Int(round(bidirectionalAudioSeconds)))",
+            "mic_owners": micOwnersSummary,
+            "audio_out_owners": audioOutOwnersSummary
         ]
     }
 }
@@ -149,10 +171,18 @@ public final class BusyIntentClassifier {
         frontAppName: String,
         frontAppBundleId: String = "",
         frontWindowTitle: String? = nil,
-        isHybridIMCallWindow: Bool = false
+        isHybridIMCallWindow: Bool = false,
+        audioOwnership: AudioOwnershipSnapshot? = nil,
+        externalCameraInUse: Bool = false,
+        extraDictationWhitelist: [String] = []
     ) -> BusyIntentDecision {
+        let effectiveMicActive = rawMicActive
+            || (audioOwnership?.isAvailable == true && !(audioOwnership?.inputOwners.isEmpty ?? true))
+        let effectiveOutputActive = audioOutputActive
+            || (audioOwnership?.isAvailable == true && !(audioOwnership?.outputOwners.isEmpty ?? true))
+
         let micSustained: TimeInterval
-        if rawMicActive {
+        if effectiveMicActive {
             if let start = micActiveSince, now >= start {
                 micSustained = now - start
             } else {
@@ -165,7 +195,7 @@ public final class BusyIntentClassifier {
         }
 
         let bidirectionalSustained: TimeInterval
-        if rawMicActive && audioOutputActive {
+        if effectiveMicActive && effectiveOutputActive {
             if let start = bidirectionalActiveSince, now >= start {
                 bidirectionalSustained = now - start
             } else {
@@ -178,8 +208,8 @@ public final class BusyIntentClassifier {
         }
 
         let input = BusyIntentInput(
-            rawMicActive: rawMicActive,
-            audioOutputActive: audioOutputActive,
+            rawMicActive: effectiveMicActive,
+            audioOutputActive: effectiveOutputActive,
             micSustainedSeconds: micSustained,
             bidirectionalAudioSeconds: bidirectionalSustained,
             hasDedicatedMeetingWindow: hasDedicatedMeetingWindow,
@@ -187,7 +217,10 @@ public final class BusyIntentClassifier {
             frontAppName: frontAppName,
             frontAppBundleId: frontAppBundleId,
             frontWindowTitle: frontWindowTitle,
-            isHybridIMCallWindow: isHybridIMCallWindow
+            isHybridIMCallWindow: isHybridIMCallWindow,
+            audioOwnership: audioOwnership,
+            externalCameraInUse: externalCameraInUse,
+            extraDictationWhitelist: extraDictationWhitelist
         )
         return classify(input)
     }
@@ -208,14 +241,45 @@ public final class BusyIntentClassifier {
         unknownAppMicThresholdSeconds: TimeInterval = defaultUnknownAppMicThresholdSeconds,
         voiceMessageMaxSeconds: TimeInterval = defaultVoiceMessageMaxSeconds
     ) -> BusyIntentDecision {
+        let ownership: AudioOwnershipSnapshot? = (input.audioOwnership?.isAvailable == true) ? input.audioOwnership : nil
+        let micOwnersSummary = input.audioOwnership?.micOwnersSummary ?? "unavailable"
+        let audioOutOwnersSummary = input.audioOwnership?.audioOutOwnersSummary ?? "unavailable"
+
+        let effectiveMicActive = input.rawMicActive || !(ownership?.inputOwners.isEmpty ?? true)
+        let effectiveOutputActive = input.audioOutputActive || !(ownership?.outputOwners.isEmpty ?? true)
+
         let micSeconds = max(0, input.micSustainedSeconds)
         let bidirectionalSeconds: TimeInterval = {
-            guard input.rawMicActive && input.audioOutputActive else { return 0 }
+            guard effectiveMicActive && effectiveOutputActive else { return 0 }
             if let explicit = input.bidirectionalAudioSeconds {
                 return max(0, explicit)
             }
             return micSeconds
         }()
+
+        func makeDecision(
+            intent: BusyIntent,
+            shouldPause: Bool,
+            shouldHidePet: Bool,
+            shouldReleaseCamera: Bool,
+            reason: String,
+            confidence: Double,
+            micS: TimeInterval = micSeconds,
+            bidiS: TimeInterval = bidirectionalSeconds
+        ) -> BusyIntentDecision {
+            BusyIntentDecision(
+                intent: intent,
+                shouldPausePomodoro: shouldPause,
+                shouldHidePet: shouldHidePet,
+                shouldReleaseCamera: shouldReleaseCamera,
+                reason: reason,
+                confidence: confidence,
+                micSustainedSeconds: micS,
+                bidirectionalAudioSeconds: bidiS,
+                micOwnersSummary: micOwnersSummary,
+                audioOutOwnersSummary: audioOutOwnersSummary
+            )
+        }
 
         let frontKind = MeetingSignalMatcher.classifyFrontmostApp(
             bundleId: input.frontAppBundleId,
@@ -226,10 +290,74 @@ public final class BusyIntentClassifier {
         let hasIMCallTitle = isIM && MeetingSignalMatcher.isHybridMeetingWindowTitle(input.frontWindowTitle)
         let isIMCall = input.isHybridIMCallWindow || hasIMCallTitle
 
+        // Partition process-level audio owners when CoreAudio process inspection is available
+        var dictationInputOwners: [AudioProcessOwner] = []
+        var dedicatedMeetingInputOwners: [AudioProcessOwner] = []
+        var imInputOwners: [AudioProcessOwner] = []
+        var otherInputOwners: [AudioProcessOwner] = []
+        var meetingOutputOwners: [AudioProcessOwner] = []
+
+        if let ownership {
+            for owner in ownership.inputOwners {
+                let category = AudioOwnerClassifier.classify(
+                    owner,
+                    frontAppBundleId: input.frontAppBundleId,
+                    frontWindowTitle: input.frontWindowTitle,
+                    extraDictationWhitelist: input.extraDictationWhitelist
+                )
+                switch category {
+                case .dictationOrIME:
+                    dictationInputOwners.append(owner)
+                case .meetingOrCall:
+                    if AudioOwnerClassifier.isVoiceMessageCapableIM(owner) {
+                        imInputOwners.append(owner)
+                    } else {
+                        dedicatedMeetingInputOwners.append(owner)
+                    }
+                case .other:
+                    otherInputOwners.append(owner)
+                }
+            }
+            for owner in ownership.outputOwners {
+                let category = AudioOwnerClassifier.classify(
+                    owner,
+                    frontAppBundleId: input.frontAppBundleId,
+                    frontWindowTitle: input.frontWindowTitle,
+                    extraDictationWhitelist: input.extraDictationWhitelist
+                )
+                if category == .meetingOrCall {
+                    meetingOutputOwners.append(owner)
+                }
+            }
+        }
+
+        let isFrontBrowserOnMeetingTab = isBrowserOnMeetingTab(
+            bundleId: input.frontAppBundleId,
+            appName: input.frontAppName,
+            windowTitle: input.frontWindowTitle
+        )
+        let cameraOccupiedByMeeting = input.externalCameraInUse && (
+            input.hasDedicatedMeetingWindow
+            || isFrontDedicatedMeeting
+            || isIMCall
+            || isIM
+            || isFrontBrowserOnMeetingTab
+            || !dedicatedMeetingInputOwners.isEmpty
+            || !imInputOwners.isEmpty
+            || !meetingOutputOwners.isEmpty
+        )
+
         // 1. Immediate hard meeting signals (0s trigger)
-        if input.isScreenSharing || input.hasDedicatedMeetingWindow || isFrontDedicatedMeeting || isIMCall {
+        if input.isScreenSharing
+            || input.hasDedicatedMeetingWindow
+            || isFrontDedicatedMeeting
+            || isIMCall
+            || cameraOccupiedByMeeting {
             var reasons: [String] = []
-            if input.rawMicActive && input.hasDedicatedMeetingWindow {
+            if cameraOccupiedByMeeting {
+                reasons.append("camera_meeting_active")
+            }
+            if effectiveMicActive && input.hasDedicatedMeetingWindow {
                 reasons.append("mic_with_meeting_window")
             } else if input.hasDedicatedMeetingWindow {
                 reasons.append("dedicated_meeting_window")
@@ -243,57 +371,172 @@ public final class BusyIntentClassifier {
             if isIMCall {
                 reasons.append("hybrid_im_call_window")
             }
-            let confidence: Double = (input.isScreenSharing || input.hasDedicatedMeetingWindow || isFrontDedicatedMeeting) ? 0.98 : 0.95
-            return BusyIntentDecision(
+            let confidence: Double = (input.isScreenSharing || input.hasDedicatedMeetingWindow || isFrontDedicatedMeeting || cameraOccupiedByMeeting) ? 0.98 : 0.95
+            return makeDecision(
                 intent: .liveCallOrMeeting,
-                shouldPausePomodoro: true,
+                shouldPause: true,
                 shouldHidePet: true,
                 shouldReleaseCamera: true,
                 reason: reasons.isEmpty ? "live_meeting" : reasons.joined(separator: "+"),
-                confidence: confidence,
-                micSustainedSeconds: micSeconds,
-                bidirectionalAudioSeconds: bidirectionalSeconds
+                confidence: confidence
             )
         }
 
         // 2. No mic & no hard meeting signal -> idle (playback-only music/video never triggers meeting)
-        guard input.rawMicActive else {
-            return BusyIntentDecision(
+        guard effectiveMicActive else {
+            return makeDecision(
                 intent: .idle,
-                shouldPausePomodoro: false,
+                shouldPause: false,
                 shouldHidePet: false,
-                shouldReleaseCamera: false,
+                shouldReleaseCamera: input.externalCameraInUse,
                 reason: "idle",
                 confidence: 1.0,
-                micSustainedSeconds: 0,
-                bidirectionalAudioSeconds: 0
+                micS: 0,
+                bidiS: 0
             )
         }
 
-        // From here on, rawMicActive == true -> SAFETY REDLINE: shouldReleaseCamera MUST ALWAYS be true!
+        // From here on, effectiveMicActive == true -> SAFETY REDLINE: shouldReleaseCamera MUST ALWAYS be true!
 
-        // 3. Bidirectional audio sustained >= threshold (mic + audio output simultaneously -> live web/app call)
-        if input.audioOutputActive && bidirectionalSeconds >= bidirectionalThresholdSeconds {
-            return BusyIntentDecision(
+        // 3. Process-level CoreAudio ownership classification (highest precision when available)
+        if let ownership, !ownership.inputOwners.isEmpty {
+            // 3a. Mixed or pure dedicated meeting/call process holding mic -> meeting ALWAYS wins immediately
+            if !dedicatedMeetingInputOwners.isEmpty {
+                let hasBidirectional = dedicatedMeetingInputOwners.contains {
+                    AudioOwnerClassifier.hasMatchingOutputOwner($0, in: ownership.outputOwners)
+                }
+                return makeDecision(
+                    intent: .liveCallOrMeeting,
+                    shouldPause: true,
+                    shouldHidePet: true,
+                    shouldReleaseCamera: true,
+                    reason: hasBidirectional ? "meeting_process_bidirectional" : "meeting_process_mic",
+                    confidence: 0.96
+                )
+            }
+
+            // 3b. IM process (WeCom / WeChat / Feishu / etc.) holding mic:
+            //     distinguish short voice message vs live bidirectional voice call (also wins over IME in mixed scenarios)
+            if !imInputOwners.isEmpty {
+                let hasBidirectionalIMCall = imInputOwners.contains {
+                    AudioOwnerClassifier.hasMatchingOutputOwner($0, in: ownership.outputOwners)
+                }
+                if hasBidirectionalIMCall {
+                    return makeDecision(
+                        intent: .liveCallOrMeeting,
+                        shouldPause: true,
+                        shouldHidePet: true,
+                        shouldReleaseCamera: true,
+                        reason: "im_bidirectional_audio_call",
+                        confidence: 0.94
+                    )
+                }
+                if micSeconds < voiceMessageMaxSeconds {
+                    return makeDecision(
+                        intent: .voiceMessage,
+                        shouldPause: false,
+                        shouldHidePet: false,
+                        shouldReleaseCamera: true,
+                        reason: "voice_message_im_short",
+                        confidence: 0.90
+                    )
+                }
+                return makeDecision(
+                    intent: .liveCallOrMeeting,
+                    shouldPause: true,
+                    shouldHidePet: true,
+                    shouldReleaseCamera: true,
+                    reason: "mic_sustained_im_long",
+                    confidence: 0.82
+                )
+            }
+
+            // 3c. ALL active mic owners belong to `.dictationOrIME` -> unconditional allow regardless of duration (60s/180s/600s+)
+            if !dictationInputOwners.isEmpty && otherInputOwners.isEmpty {
+                return makeDecision(
+                    intent: .voiceDictation,
+                    shouldPause: false,
+                    shouldHidePet: false,
+                    shouldReleaseCamera: true,
+                    reason: "voice_dictation_ime",
+                    confidence: 0.97
+                )
+            }
+
+            // 3d. `.other` process(es) holding mic: require same-app-family bidirectional audio when outputOwners is populated
+            let otherHasMatchingOutput = otherInputOwners.contains {
+                AudioOwnerClassifier.hasMatchingOutputOwner($0, in: ownership.outputOwners)
+            }
+            let canTrustBidirectional = otherHasMatchingOutput || (ownership.outputOwners.isEmpty && effectiveOutputActive)
+            if canTrustBidirectional && bidirectionalSeconds >= bidirectionalThresholdSeconds {
+                return makeDecision(
+                    intent: .liveCallOrMeeting,
+                    shouldPause: true,
+                    shouldHidePet: true,
+                    shouldReleaseCamera: true,
+                    reason: "bidirectional_audio_sustained",
+                    confidence: 0.90
+                )
+            }
+
+            return classifyFrontmostFallback(
+                input: input,
+                isIM: isIM,
+                audioOutputActiveForPrompt: canTrustBidirectional && effectiveOutputActive,
+                micSeconds: micSeconds,
+                bidirectionalSeconds: bidirectionalSeconds,
+                unknownAppMicThresholdSeconds: unknownAppMicThresholdSeconds,
+                voiceMessageMaxSeconds: voiceMessageMaxSeconds,
+                micOwnersSummary: micOwnersSummary,
+                audioOutOwnersSummary: audioOutOwnersSummary
+            )
+        }
+
+        // 4. Fallback when CoreAudio process ownership is unavailable (or inputOwners empty)
+        // 4a. Global bidirectional audio sustained >= threshold (mic + audio output simultaneously -> live web/app call)
+        if effectiveOutputActive && bidirectionalSeconds >= bidirectionalThresholdSeconds {
+            return makeDecision(
                 intent: .liveCallOrMeeting,
-                shouldPausePomodoro: true,
+                shouldPause: true,
                 shouldHidePet: true,
                 shouldReleaseCamera: true,
                 reason: "bidirectional_audio_sustained",
-                confidence: 0.88,
-                micSustainedSeconds: micSeconds,
-                bidirectionalAudioSeconds: bidirectionalSeconds
+                confidence: 0.88
             )
         }
 
-        // 4. Known AI / Editor / Writing / Input app without meeting window, screen share, or sustained bidirectional output
+        return classifyFrontmostFallback(
+            input: input,
+            isIM: isIM,
+            audioOutputActiveForPrompt: effectiveOutputActive,
+            micSeconds: micSeconds,
+            bidirectionalSeconds: bidirectionalSeconds,
+            unknownAppMicThresholdSeconds: unknownAppMicThresholdSeconds,
+            voiceMessageMaxSeconds: voiceMessageMaxSeconds,
+            micOwnersSummary: micOwnersSummary,
+            audioOutOwnersSummary: audioOutOwnersSummary
+        )
+    }
+
+    private static func classifyFrontmostFallback(
+        input: BusyIntentInput,
+        isIM: Bool,
+        audioOutputActiveForPrompt: Bool,
+        micSeconds: TimeInterval,
+        bidirectionalSeconds: TimeInterval,
+        unknownAppMicThresholdSeconds: TimeInterval,
+        voiceMessageMaxSeconds: TimeInterval,
+        micOwnersSummary: String,
+        audioOutOwnersSummary: String
+    ) -> BusyIntentDecision {
+        // Known AI / Editor / Writing / Input app without meeting window, screen share, or sustained bidirectional output
         if isKnownDictationApp(
             bundleId: input.frontAppBundleId,
             appName: input.frontAppName,
             windowTitle: input.frontWindowTitle
         ) {
-            let reason = input.audioOutputActive ? "voice_dictation_pending_bidirectional" : "voice_dictation_ai_or_editor"
-            let confidence = input.audioOutputActive ? 0.70 : 0.92
+            let reason = audioOutputActiveForPrompt ? "voice_dictation_pending_bidirectional" : "voice_dictation_ai_or_editor"
+            let confidence = audioOutputActiveForPrompt ? 0.70 : 0.92
             return BusyIntentDecision(
                 intent: .voiceDictation,
                 shouldPausePomodoro: false,
@@ -302,11 +545,13 @@ public final class BusyIntentClassifier {
                 reason: reason,
                 confidence: confidence,
                 micSustainedSeconds: micSeconds,
-                bidirectionalAudioSeconds: bidirectionalSeconds
+                bidirectionalAudioSeconds: bidirectionalSeconds,
+                micOwnersSummary: micOwnersSummary,
+                audioOutOwnersSummary: audioOutOwnersSummary
             )
         }
 
-        // 5. Known IM app (WeChat / WeCom / Feishu / Slack / DingTalk / Teams) non-call window
+        // Known IM app (WeChat / WeCom / Feishu / Slack / DingTalk / Teams) non-call window
         if isIM {
             if micSeconds < voiceMessageMaxSeconds {
                 return BusyIntentDecision(
@@ -317,7 +562,9 @@ public final class BusyIntentClassifier {
                     reason: "voice_message_im_short",
                     confidence: 0.88,
                     micSustainedSeconds: micSeconds,
-                    bidirectionalAudioSeconds: bidirectionalSeconds
+                    bidirectionalAudioSeconds: bidirectionalSeconds,
+                    micOwnersSummary: micOwnersSummary,
+                    audioOutOwnersSummary: audioOutOwnersSummary
                 )
             }
             return BusyIntentDecision(
@@ -328,11 +575,13 @@ public final class BusyIntentClassifier {
                 reason: "mic_sustained_im_long",
                 confidence: 0.80,
                 micSustainedSeconds: micSeconds,
-                bidirectionalAudioSeconds: bidirectionalSeconds
+                bidirectionalAudioSeconds: bidirectionalSeconds,
+                micOwnersSummary: micOwnersSummary,
+                audioOutOwnersSummary: audioOutOwnersSummary
             )
         }
 
-        // 6. Unknown / other app: sustained mic >= 60s -> live call/meeting; short mic -> transient voice dictation
+        // Unknown / other app: sustained mic >= 60s -> live call/meeting; short mic -> transient voice dictation
         if micSeconds >= unknownAppMicThresholdSeconds {
             return BusyIntentDecision(
                 intent: .liveCallOrMeeting,
@@ -342,7 +591,9 @@ public final class BusyIntentClassifier {
                 reason: "mic_sustained_unknown_app",
                 confidence: 0.78,
                 micSustainedSeconds: micSeconds,
-                bidirectionalAudioSeconds: bidirectionalSeconds
+                bidirectionalAudioSeconds: bidirectionalSeconds,
+                micOwnersSummary: micOwnersSummary,
+                audioOutOwnersSummary: audioOutOwnersSummary
             )
         }
 
@@ -354,8 +605,27 @@ public final class BusyIntentClassifier {
             reason: "short_voice_input",
             confidence: 0.65,
             micSustainedSeconds: micSeconds,
-            bidirectionalAudioSeconds: bidirectionalSeconds
+            bidirectionalAudioSeconds: bidirectionalSeconds,
+            micOwnersSummary: micOwnersSummary,
+            audioOutOwnersSummary: audioOutOwnersSummary
         )
+    }
+
+    private static func isBrowserOnMeetingTab(bundleId: String, appName: String, windowTitle: String?) -> Bool {
+        let b = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let n = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isBrowser = (!b.isEmpty && browserBundleKeywords.contains(where: { b.contains($0) }))
+            || (!n.isEmpty && browserNameKeywords.contains(where: { n == $0 || n.contains($0) }))
+        guard isBrowser,
+              let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !title.isEmpty else {
+            return false
+        }
+        return MeetingSignalMatcher.isHybridMeetingWindowTitle(title)
+            || title.contains("google meet")
+            || title.contains("zoom")
+            || title.contains("tencent meeting")
+            || title.contains("腾讯会议")
     }
 
     // MARK: - App & Title Classification Helpers
