@@ -16,23 +16,24 @@ final class CycleIntentionOverlayModel: ObservableObject {
     @Published var selectedIDs: [String] = []
     @Published var focusedCandidateID: String? = nil
     @Published var hoveredCandidateID: String? = nil
-    @Published var isRejectInputExpanded: Bool = false
-    @Published var customGoalText: String = ""
     @Published var hintMessage: String? = nil
 
-    // Inline add / edit state
-    @Published var isAddTaskExpanded: Bool = false
+    // Inline bottom light-add row state (Things 3 / Sunsama style, no modal form)
+    @Published var isAddingTask: Bool = false
     @Published var newTaskTitle: String = ""
-    @Published var newTaskPriority: String = "P1"
+    @Published var newTaskIsP0: Bool = false
+
+    // Inline row edit state (triggered via double-click or context menu)
     @Published var editingCandidateID: String? = nil
     @Published var editingTitleText: String = ""
     @Published var editingNextStepText: String = ""
 
-    // 5-second Undo bar state
+    // 5-second Undo state hosted inside the unified bottom bar (pauses on hover)
     @Published var undoBanner: UndoBannerState? = nil
     @Published var undoRemainingSeconds: Int = 5
+    @Published var isHoveringUndo: Bool = false
 
-    // Deterministic workspace rule learning & light management drawer
+    // Quiet deterministic workspace rule toggle & collapsible drawer
     @Published var suggestedRuleCondition: String? = nil
     @Published var rememberWorkspaceRule: Bool = true
     @Published var isRulesDrawerExpanded: Bool = false
@@ -58,6 +59,10 @@ final class CycleIntentionOverlayModel: ObservableObject {
         return nil
     }
 
+    var panelWidth: CGFloat {
+        OverlayDirectionBLayout.panelWidth(isMorningPlanner: isMorningPlanner)
+    }
+
     func reset(
         mode: ProactiveOverlayMode,
         candidates newCandidates: [IntentionCandidate],
@@ -71,17 +76,16 @@ final class CycleIntentionOverlayModel: ObservableObject {
         self.selectedIDs = newCandidates.first.map { [$0.id] } ?? []
         self.focusedCandidateID = newCandidates.first?.id
         self.hoveredCandidateID = nil
-        self.isRejectInputExpanded = newCandidates.isEmpty
-        self.customGoalText = ""
         self.hintMessage = nil
-        self.isAddTaskExpanded = false
+        self.isAddingTask = newCandidates.isEmpty
         self.newTaskTitle = ""
-        self.newTaskPriority = "P1"
+        self.newTaskIsP0 = false
         self.editingCandidateID = nil
         self.editingTitleText = ""
         self.editingNextStepText = ""
         self.undoBanner = nil
         self.undoRemainingSeconds = 5
+        self.isHoveringUndo = false
         self.suggestedRuleCondition = suggestedRuleCondition
         self.rememberWorkspaceRule = suggestedRuleCondition != nil
         self.isRulesDrawerExpanded = false
@@ -93,6 +97,7 @@ final class CycleIntentionOverlayModel: ObservableObject {
         pinnedIDs: Set<String>,
         savedRules: [DeterministicTaskRule]? = nil
     ) {
+        let prevFocusIndex = candidates.firstIndex(where: { $0.id == focusedCandidateID })
         self.candidates = updated
         self.pinnedIDs = pinnedIDs
         if let savedRules {
@@ -100,23 +105,27 @@ final class CycleIntentionOverlayModel: ObservableObject {
         }
         let validIDs = Set(updated.map(\.id))
         self.selectedIDs = self.selectedIDs.filter { validIDs.contains($0) }
-        if self.selectedIDs.isEmpty, let first = updated.first {
-            self.selectedIDs = [first.id]
-        }
-        if let currentFocus = focusedCandidateID, !validIDs.contains(currentFocus) {
+        if let currentFocus = focusedCandidateID, validIDs.contains(currentFocus) {
+            if self.selectedIDs.isEmpty {
+                self.selectedIDs = [currentFocus]
+            }
+        } else if let prevIdx = prevFocusIndex, !updated.isEmpty {
+            let clamped = max(0, min(updated.count - 1, prevIdx))
+            let nextID = updated[clamped].id
+            self.focusedCandidateID = nextID
+            if self.selectedIDs.isEmpty {
+                self.selectedIDs = [nextID]
+            }
+        } else {
             self.focusedCandidateID = updated.first?.id
-        } else if focusedCandidateID == nil {
-            self.focusedCandidateID = updated.first?.id
-        }
-        if updated.isEmpty {
-            self.isRejectInputExpanded = true
+            if self.selectedIDs.isEmpty, let first = updated.first {
+                self.selectedIDs = [first.id]
+            }
         }
     }
 
-    func effectiveFocusedCandidate() -> IntentionCandidate? {
-        if let hovered = hoveredCandidateID, let cand = candidates.first(where: { $0.id == hovered }) {
-            return cand
-        }
+    /// Keyboard actions strictly follow keyboard focus (mouse hover never steals keyboard selection).
+    func keyboardFocusedCandidate() -> IntentionCandidate? {
         if let focused = focusedCandidateID, let cand = candidates.first(where: { $0.id == focused }) {
             return cand
         }
@@ -130,29 +139,86 @@ final class CycleIntentionOverlayModel: ObservableObject {
         guard !candidates.isEmpty else { return }
         let curIdx = candidates.firstIndex(where: { $0.id == focusedCandidateID }) ?? 0
         let nextIdx = max(0, min(candidates.count - 1, curIdx + delta))
-        focusedCandidateID = candidates[nextIdx].id
+        let targetID = candidates[nextIdx].id
+        focusedCandidateID = targetID
+        selectedIDs = [targetID]
+    }
+
+    func isCurrentActiveTask(_ candidate: IntentionCandidate) -> Bool {
+        guard let active = currentActiveTaskInChangeMode else { return false }
+        let cKey = TaskTriageState.normalizeKey(candidate.taskID ?? candidate.id)
+        let aKey = TaskTriageState.normalizeKey(active.taskID ?? active.id)
+        return cKey == aKey
+    }
+
+    func calmMetaLabel(for candidate: IntentionCandidate) -> String? {
+        guard !isMorningPlanner else { return nil }
+        if isCurrentActiveTask(candidate) { return "当前" }
+        if candidate.priority?.uppercased() == "P0" { return "高优" }
+        return "建议"
     }
 }
 
-private struct VisualEffectBlurView: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
+// MARK: - Direction B Semantic Palette
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = .active
-        view.wantsLayer = true
-        return view
+private struct DirectionBPalette {
+    let isDark: Bool
+    let highContrast: Bool
+    let reduceTransparency: Bool
+
+    var warmSurfaceTint: Color {
+        if reduceTransparency { return .clear }
+        return isDark
+            ? Color(red: 0.188, green: 0.180, blue: 0.165).opacity(0.42)
+            : Color(red: 1.0, green: 0.988, blue: 0.969).opacity(0.60)
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = .active
+    var innerStroke: Color {
+        if isDark {
+            return Color.white.opacity(highContrast ? 0.24 : 0.13)
+        }
+        return Color.black.opacity(highContrast ? 0.22 : 0.09)
     }
+
+    var rowFocusedFill: Color {
+        if isDark {
+            return Color.white.opacity(highContrast ? 0.16 : 0.11)
+        }
+        return Color.black.opacity(highContrast ? 0.11 : 0.068)
+    }
+
+    var rowHoverFill: Color {
+        if isDark {
+            return Color.white.opacity(highContrast ? 0.10 : 0.06)
+        }
+        return Color.black.opacity(highContrast ? 0.07 : 0.04)
+    }
+
+    var iconButtonHoverFill: Color {
+        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.07)
+    }
+
+    var kbdFill: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+    }
+
+    var kbdStroke: Color {
+        isDark ? Color.white.opacity(highContrast ? 0.22 : 0.13) : Color.black.opacity(highContrast ? 0.20 : 0.10)
+    }
+
+    var separator: Color {
+        Color(nsColor: .separatorColor).opacity(highContrast ? 0.9 : 0.65)
+    }
+
+    var primaryText: Color { Color(nsColor: .labelColor) }
+    var secondaryText: Color { Color(nsColor: .secondaryLabelColor) }
+    var tertiaryText: Color { Color(nsColor: .tertiaryLabelColor) }
+    var placeholderText: Color { Color(nsColor: .placeholderTextColor) }
+    var accent: Color { Color(nsColor: .controlAccentColor) }
+    var destructiveHover: Color { Color(nsColor: .systemRed).opacity(0.85) }
 }
+
+// MARK: - Drag Reorder Delegate
 
 private struct CandidateDropDelegate: DropDelegate {
     let targetCandidate: IntentionCandidate
@@ -183,14 +249,13 @@ private struct CandidateDropDelegate: DropDelegate {
     }
 }
 
+// MARK: - Direction B Native Warm Card View
+
 private struct CycleIntentionOverlayView: View {
     @ObservedObject var model: CycleIntentionOverlayModel
-    let panelWidth: CGFloat
-    let onToggleCandidate: (String) -> Void
+    let onSelectCandidate: (String) -> Void
     let onConfirmSelection: () -> Void
     let onKeepCurrentTask: () -> Void
-    let onExpandRejectMode: (Bool) -> Void
-    let onSubmitRejection: () -> Void
     let onSkip: () -> Void
     let onTriageAction: (IntentionCandidate, TaskTriageActionKind) -> Void
     let onTogglePin: (IntentionCandidate) -> Void
@@ -201,440 +266,310 @@ private struct CycleIntentionOverlayView: View {
     let onUndo: () -> Void
     let onDeleteRule: (DeterministicTaskRule) -> Void
     let onUserInteraction: () -> Void
+    let onLayoutChange: () -> Void
 
-    @FocusState private var rejectInputFocused: Bool
-    @FocusState private var addTaskFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @FocusState private var addInputFocused: Bool
     @FocusState private var editTitleFocused: Bool
     @State private var draggedCandidateID: String? = nil
+    @State private var hoveredCircleID: String? = nil
+    @State private var hoveredActionKey: String? = nil
+
+    private var palette: DirectionBPalette {
+        DirectionBPalette(
+            isDark: colorScheme == .dark,
+            highContrast: colorSchemeContrast == .increased,
+            reduceTransparency: reduceTransparency
+        )
+    }
 
     var body: some View {
-        ZStack {
-            VisualEffectBlurView(material: .hudWindow, blendingMode: .behindWindow)
-
-            VStack(alignment: .leading, spacing: 10) {
-                headerSection
-                contextBannerSection
-                if model.isAddTaskExpanded {
-                    addTaskSection
-                }
-                candidateListSection
-                if let hint = model.hintMessage, !hint.isEmpty {
-                    HStack(spacing: 5) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.orange)
-                        Text(hint)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.orange)
-                    }
-                    .padding(.horizontal, 2)
-                }
-                if let undo = model.undoBanner {
-                    undoBannerView(undo)
-                }
-                if model.suggestedRuleCondition != nil {
-                    rememberRuleBar
-                }
-                if model.isRulesDrawerExpanded {
-                    rulesDrawerView
-                }
-                footerSection
+        VStack(alignment: .leading, spacing: 0) {
+            headerSection
+            listAndAddSection
+            if let hint = model.hintMessage, !hint.isEmpty {
+                Text(hint)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
+            if model.isRulesDrawerExpanded {
+                rulesDrawerSection
+            }
+            footerBarSection
         }
-        .frame(width: panelWidth)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(width: model.panelWidth)
+        .background(palette.warmSurfaceTint)
+        .clipShape(RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+            RoundedRectangle(cornerRadius: OverlayDirectionBLayout.outerCornerRadius, style: .continuous)
+                .strokeBorder(palette.innerStroke, lineWidth: 1)
         )
+        .onChange(of: model.isAddingTask) { adding in
+            if adding {
+                DispatchQueue.main.async { addInputFocused = true }
+            } else {
+                addInputFocused = false
+            }
+        }
+        .onChange(of: model.isRulesDrawerExpanded) { _ in
+            onLayoutChange()
+        }
     }
 
-    // MARK: - Header & Trigger Badges
+    // MARK: - Minimal Header (Direction B)
 
     private var headerSection: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: model.isMorningPlanner ? "sun.max.fill" : "sparkles")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(model.isMorningPlanner ? .orange : .accentColor)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(model.isMorningPlanner ? "今日顺序" : "开局确认")
+                    .font(.system(size: OverlayDirectionBLayout.titleFontSize, weight: .semibold))
+                    .foregroundColor(palette.primaryText)
 
-            if model.isMorningPlanner {
-                Text("今日晨间排期 · 调整优先级与顺序")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.primary)
-            } else {
-                Text("本轮专注 · 检测到新动态")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.primary)
-            }
+                Spacer(minLength: 8)
 
-            if !model.candidates.isEmpty {
                 Text("\(model.candidates.count) 项")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
+                    .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                    .foregroundColor(palette.tertiaryText)
+            }
+
+            if !model.isMorningPlanner,
+               let calmReason = OverlayDirectionBLayout.calmTriggerReasonText(for: model.triggerReasons) {
+                Text(calmReason)
+                    .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(model.triggerReasons.map(\.detailText).joined(separator: "；"))
+            } else if model.isMorningPlanner,
+                      let tip = model.rhythmTip?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tip.isEmpty {
+                Text(tip)
+                    .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(tip)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - Task List & Light Inline Add Row
+
+    private var listAndAddSection: some View {
+        let maxListH = OverlayDirectionBLayout.maxListHeight(isMorningPlanner: model.isMorningPlanner)
+        let showsScroll = model.candidates.count > (model.isMorningPlanner
+            ? OverlayDirectionBLayout.morningMaxVisibleRows
+            : OverlayDirectionBLayout.cyclePromptMaxVisibleRows)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if model.candidates.isEmpty {
+                HStack {
+                    Text("还没有今日事项")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(palette.secondaryText)
+                    Spacer()
+                }
+                .frame(height: OverlayDirectionBLayout.rowHeight)
+                .padding(.horizontal, 16)
+            } else {
+                ScrollView(.vertical, showsIndicators: showsScroll) {
+                    VStack(spacing: OverlayDirectionBLayout.rowSpacing) {
+                        ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, cand in
+                            taskRow(index: idx, candidate: cand)
+                                .if(model.isMorningPlanner && model.candidates.count > 1) { view in
+                                    view
+                                        .onDrag {
+                                            draggedCandidateID = cand.id
+                                            onUserInteraction()
+                                            return NSItemProvider(object: cand.id as NSString)
+                                        }
+                                        .onDrop(
+                                            of: [UTType.text],
+                                            delegate: CandidateDropDelegate(
+                                                targetCandidate: cand,
+                                                draggedID: $draggedCandidateID,
+                                                candidates: model.candidates,
+                                                onReorder: onReorderCandidates
+                                            )
+                                        )
+                                }
+                        }
+                    }
+                    .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
                     .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.15))
-                    .foregroundColor(.accentColor)
-                    .clipShape(Capsule())
+                }
+                .frame(maxHeight: maxListH)
             }
 
-            Spacer(minLength: 6)
-
-            Button {
-                onUserInteraction()
-                model.isAddTaskExpanded.toggle()
-                if model.isAddTaskExpanded {
-                    DispatchQueue.main.async { addTaskFocused = true }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: model.isAddTaskExpanded ? "minus.circle" : "plus.circle.fill")
-                        .font(.system(size: 11))
-                    Text("新增")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.accentColor.opacity(0.14))
-                .foregroundColor(.accentColor)
-                .cornerRadius(6)
-            }
-            .buttonStyle(.plain)
-
-            Text("E完成 · H延后 · X归档")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.secondary)
+            lightAddRow
+                .padding(.horizontal, OverlayDirectionBLayout.rowHorizontalInset)
+                .padding(.top, 2)
+                .padding(.bottom, 6)
         }
     }
 
-    @ViewBuilder
-    private var contextBannerSection: some View {
-        if let tip = model.rhythmTip, !tip.isEmpty {
-            HStack(alignment: .top, spacing: 7) {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.orange)
-                    .padding(.top, 1)
-                Text("今日节律建议：\(tip)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.primary.opacity(0.88))
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.orange.opacity(0.10))
-            .cornerRadius(8)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.orange.opacity(0.24), lineWidth: 0.8)
-            )
-        } else if !model.triggerReasons.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    ForEach(Array(model.triggerReasons.enumerated()), id: \.offset) { _, reason in
-                        let badgeColor: Color = {
-                            switch reason {
-                            case .workspaceChanged: return .blue
-                            case .highPriorityInserted: return .red
-                            case .activeTaskUnavailable: return .orange
-                            }
-                        }()
-                        Text(reason.badgeTitle)
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(badgeColor.opacity(0.18))
-                            .foregroundColor(badgeColor)
-                            .clipShape(Capsule())
-                    }
-                    if let first = model.triggerReasons.first {
-                        Text(first.detailText)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(.primary.opacity(0.88))
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.accentColor.opacity(0.08))
-            .cornerRadius(8)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.accentColor.opacity(0.22), lineWidth: 0.8)
-            )
-        }
-    }
-
-    // MARK: - Inline Add Task
-
-    private var addTaskSection: some View {
-        HStack(spacing: 7) {
-            TextField("输入新任务标题（回车添加到首位）…", text: $model.newTaskTitle)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-                .focused($addTaskFocused)
-                .onChange(of: model.newTaskTitle) { _ in onUserInteraction() }
-                .onSubmit {
-                    submitNewTask()
-                }
-
-            Picker("", selection: $model.newTaskPriority) {
-                Text("P0").tag("P0")
-                Text("P1").tag("P1")
-                Text("P2").tag("P2")
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 96)
-
-            Button("添加") {
-                submitNewTask()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11.5, weight: .semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.accentColor)
-            .foregroundColor(.white)
-            .cornerRadius(6)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.primary.opacity(0.06))
-        .cornerRadius(8)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
-        )
-    }
-
-    private func submitNewTask() {
-        let title = model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
-        onAddCustomTask(title, model.newTaskPriority)
-        model.newTaskTitle = ""
-        model.isAddTaskExpanded = false
-    }
-
-    // MARK: - Candidate List (Top 5-8 with Reorder, Pin, Inline Edit, E/H/X/Delete)
-
-    @ViewBuilder
-    private var candidateListSection: some View {
-        if !model.candidates.isEmpty {
-            let maxListHeight: CGFloat = model.isMorningPlanner ? 330 : 250
-            ScrollView(.vertical, showsIndicators: model.candidates.count > 5) {
-                VStack(spacing: 6) {
-                    ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, cand in
-                        candidateRow(index: idx, candidate: cand)
-                            .onDrag {
-                                draggedCandidateID = cand.id
-                                onUserInteraction()
-                                return NSItemProvider(object: cand.id as NSString)
-                            }
-                            .onDrop(
-                                of: [UTType.text],
-                                delegate: CandidateDropDelegate(
-                                    targetCandidate: cand,
-                                    draggedID: $draggedCandidateID,
-                                    candidates: model.candidates,
-                                    onReorder: onReorderCandidates
-                                )
-                            )
-                    }
-                }
-                .padding(.vertical, 1)
-            }
-            .frame(maxHeight: maxListHeight)
-        }
-    }
-
-    private func candidateRow(index: Int, candidate: IntentionCandidate) -> some View {
-        let isSelected = model.selectedIDs.contains(candidate.id)
+    private func taskRow(index: Int, candidate: IntentionCandidate) -> some View {
         let isFocused = model.focusedCandidateID == candidate.id
         let isHovered = model.hoveredCandidateID == candidate.id
+        let showActions = isFocused || isHovered
         let isPinned = model.pinnedIDs.contains(TaskTriageState.normalizeKey(candidate.taskID ?? candidate.id))
         let isEditing = model.editingCandidateID == candidate.id
         let isFirst = index == 0
         let isLast = index == model.candidates.count - 1
+        let isCircleHovered = hoveredCircleID == candidate.id
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return Group {
             if isEditing {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        TextField("任务标题", text: $model.editingTitleText)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12.5))
-                            .focused($editTitleFocused)
-                            .onSubmit { saveInlineEdit(for: candidate) }
-                        Button("保存") {
-                            saveInlineEdit(for: candidate)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        Button("取消") {
-                            model.editingCandidateID = nil
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    TextField("可选：下一步动作", text: $model.editingNextStepText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5))
-                        .onSubmit { saveInlineEdit(for: candidate) }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.08))
-                .cornerRadius(9)
+                inlineEditRow(candidate: candidate)
             } else {
-                HStack(alignment: .center, spacing: 8) {
-                    // Rank / drag indicator
-                    VStack(spacing: 1) {
-                        Text("\(index + 1)")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .frame(width: 21, height: 21)
-                            .background(isSelected ? Color.accentColor : Color.primary.opacity(0.09))
-                            .foregroundColor(isSelected ? .white : .secondary)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(
+                        cornerRadius: OverlayDirectionBLayout.rowHighlightCornerRadius,
+                        style: .continuous
+                    )
+                    .fill(
+                        isFocused
+                            ? palette.rowFocusedFill
+                            : (isHovered ? palette.rowHoverFill : Color.clear)
+                    )
+
+                    if isFocused {
+                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                            .fill(palette.accent)
+                            .frame(width: 2)
+                            .padding(.vertical, 9)
+                            .padding(.leading, 2)
                     }
 
-                    // Main title & metadata
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        HStack(alignment: .center, spacing: 5) {
-                            if isPinned {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 9.5))
-                                    .foregroundColor(.orange)
-                            }
+                    HStack(alignment: .center, spacing: 10) {
+                        // Things 3 light circular check control (click to complete + 5s Undo)
+                        Button {
+                            onUserInteraction()
+                            onTriageAction(candidate, .complete)
+                        } label: {
+                            Image(systemName: isCircleHovered ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: OverlayDirectionBLayout.circleDiameter, weight: .light))
+                                .foregroundColor(isCircleHovered ? palette.accent : palette.tertiaryText)
+                                .frame(width: 18, height: 18)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            hoveredCircleID = hovering ? candidate.id : (hoveredCircleID == candidate.id ? nil : hoveredCircleID)
+                        }
+                        .help("标为已完成 (E)")
+                        .accessibilityLabel("完成「\(candidate.title)」")
+
+                        // Single-line clean Chinese/English system typography
+                        HStack(spacing: 5) {
                             Text(candidate.title)
-                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                .foregroundColor(.primary)
+                                .font(.system(
+                                    size: OverlayDirectionBLayout.rowFontSize,
+                                    weight: isFocused ? .medium : .regular
+                                ))
+                                .foregroundColor(palette.primaryText)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
-                            if let pri = candidate.priority, !pri.isEmpty {
-                                Text(pri)
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(pri == "P0" ? Color.red.opacity(0.18) : Color.secondary.opacity(0.14))
-                                    .foregroundColor(pri == "P0" ? .red : .secondary)
-                                    .clipShape(Capsule())
-                            }
-
-                            if isFirst && model.isMorningPlanner {
-                                Text("首位开工")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.green.opacity(0.15))
-                                    .foregroundColor(.green)
-                                    .clipShape(Capsule())
+                            if isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9.5, weight: .regular))
+                                    .foregroundColor(palette.tertiaryText)
+                                    .help("已置顶（豁免 TTL 自动沉底）")
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                        HStack(spacing: 6) {
-                            Text(candidate.reason)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundColor(isSelected ? .accentColor : .secondary)
-                                .lineLimit(1)
+                        // Right trailing slot: zero button wall at rest; monochrome SF Symbols on hover/focus
+                        if showActions {
+                            HStack(spacing: 2) {
+                                rowSymbolButton(
+                                    key: "\(candidate.id)-complete",
+                                    systemName: "checkmark.circle",
+                                    hoverSymbolName: "checkmark.circle.fill",
+                                    help: "已完成 (E)",
+                                    isDestructive: false
+                                ) {
+                                    onTriageAction(candidate, .complete)
+                                }
 
-                            if let proj = candidate.project, !proj.isEmpty {
-                                Text("· \(proj)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(.secondary.opacity(0.9))
-                                    .lineLimit(1)
-                            }
+                                rowSymbolButton(
+                                    key: "\(candidate.id)-snooze",
+                                    systemName: "clock",
+                                    hoverSymbolName: nil,
+                                    help: "今日不做 (H)",
+                                    isDestructive: false
+                                ) {
+                                    onTriageAction(candidate, .snoozeToday)
+                                }
 
-                            if let nextStep = candidate.nextStep, !nextStep.isEmpty {
-                                Text("· \(nextStep)")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(.secondary.opacity(0.85))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                            }
-                        }
-                    }
+                                rowSymbolButton(
+                                    key: "\(candidate.id)-archive",
+                                    systemName: "archivebox",
+                                    hoverSymbolName: nil,
+                                    help: "归档不再推荐 (X)",
+                                    isDestructive: true
+                                ) {
+                                    onTriageAction(candidate, .archive)
+                                }
 
-                    Spacer(minLength: 4)
+                                if model.isMorningPlanner && model.candidates.count > 1 {
+                                    rowSymbolButton(
+                                        key: "\(candidate.id)-up",
+                                        systemName: "chevron.up",
+                                        hoverSymbolName: nil,
+                                        help: "上移优先级 (⌥↑)",
+                                        isDestructive: false,
+                                        disabled: isFirst,
+                                        compactWidth: 18
+                                    ) {
+                                        onMoveCandidate(candidate, -1)
+                                    }
 
-                    // Inline hover / focused micro-actions: reorder, pin, edit, E(complete), H(snooze), X(archive), delete
-                    HStack(spacing: 3) {
-                        if isHovered || isFocused || model.isMorningPlanner {
-                            iconActionButton(
-                                systemName: "arrow.up",
-                                help: "上移优先级",
-                                tint: .secondary,
-                                disabled: isFirst
-                            ) {
-                                onMoveCandidate(candidate, -1)
+                                    rowSymbolButton(
+                                        key: "\(candidate.id)-down",
+                                        systemName: "chevron.down",
+                                        hoverSymbolName: nil,
+                                        help: "下移优先级 (⌥↓)",
+                                        isDestructive: false,
+                                        disabled: isLast,
+                                        compactWidth: 18
+                                    ) {
+                                        onMoveCandidate(candidate, 1)
+                                    }
+                                }
                             }
-                            iconActionButton(
-                                systemName: "arrow.down",
-                                help: "下移优先级",
-                                tint: .secondary,
-                                disabled: isLast
-                            ) {
-                                onMoveCandidate(candidate, 1)
-                            }
-                            iconActionButton(
-                                systemName: isPinned ? "pin.slash.fill" : "pin",
-                                help: isPinned ? "取消置顶" : "置顶（豁免 TTL 自动沉底）",
-                                tint: isPinned ? .orange : .secondary
-                            ) {
-                                onTogglePin(candidate)
-                            }
-                            iconActionButton(
-                                systemName: "pencil",
-                                help: "编辑标题/下一步",
-                                tint: .secondary
-                            ) {
-                                onUserInteraction()
-                                model.editingCandidateID = candidate.id
-                                model.editingTitleText = candidate.title
-                                model.editingNextStepText = candidate.nextStep ?? ""
-                                DispatchQueue.main.async { editTitleFocused = true }
-                            }
-                        }
-
-                        // Three-key triage micro-actions (always accessible cleanly)
-                        pillActionButton(label: "E", help: "标为已完成 (E)", tint: .green) {
-                            onTriageAction(candidate, .complete)
-                        }
-                        pillActionButton(label: "H", help: "今日先不做 (H)", tint: .orange) {
-                            onTriageAction(candidate, .snoozeToday)
-                        }
-                        pillActionButton(label: "X", help: "归档不再推荐 (X)", tint: .red) {
-                            onTriageAction(candidate, .archive)
+                        } else if let calmMeta = model.calmMetaLabel(for: candidate) {
+                            Text(calmMeta)
+                                .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                                .foregroundColor(palette.tertiaryText)
+                        } else if model.isMorningPlanner && model.candidates.count > 1 {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundColor(palette.tertiaryText.opacity(0.72))
+                                .frame(width: 18, height: 18)
+                                .help("拖拽或按 ⌥↑ / ⌥↓ 调整顺序")
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .frame(height: OverlayDirectionBLayout.rowHeight)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(
-                            isSelected
-                                ? Color.accentColor.opacity(0.15)
-                                : (isFocused || isHovered ? Color.primary.opacity(0.07) : Color.primary.opacity(0.04))
-                        )
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(
-                            isSelected
-                                ? Color.accentColor.opacity(0.6)
-                                : (isFocused ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.08)),
-                            lineWidth: isSelected ? 1.2 : 0.8
-                        )
-                )
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    model.focusedCandidateID = candidate.id
-                    onToggleCandidate(candidate.id)
+                .help(rowTooltip(for: candidate))
+                .onTapGesture(count: 2) {
+                    beginInlineEdit(for: candidate)
+                }
+                .onTapGesture(count: 1) {
+                    onSelectCandidate(candidate.id)
                 }
                 .onHover { hovering in
                     if hovering {
@@ -643,7 +578,102 @@ private struct CycleIntentionOverlayView: View {
                         model.hoveredCandidateID = nil
                     }
                 }
+                .contextMenu {
+                    Button("编辑标题与下一步…") {
+                        beginInlineEdit(for: candidate)
+                    }
+                    Button(isPinned ? "取消置顶" : "置顶（豁免 TTL 自动沉底）") {
+                        onTogglePin(candidate)
+                    }
+                    if model.isMorningPlanner && model.candidates.count > 1 {
+                        Divider()
+                        Button("上移优先级 (⌥↑)") {
+                            onMoveCandidate(candidate, -1)
+                        }
+                        .disabled(isFirst)
+                        Button("下移优先级 (⌥↓)") {
+                            onMoveCandidate(candidate, 1)
+                        }
+                        .disabled(isLast)
+                    }
+                    Divider()
+                    Button("标为已完成 (E)") {
+                        onTriageAction(candidate, .complete)
+                    }
+                    Button("今日先不做 (H)") {
+                        onTriageAction(candidate, .snoozeToday)
+                    }
+                    Button("归档不再推荐 (X)") {
+                        onTriageAction(candidate, .archive)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(candidate.title)
+                .accessibilityHint("回车开始，E 完成，H 今日不做，X 归档")
             }
+        }
+    }
+
+    private func inlineEditRow(candidate: IntentionCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TextField("任务标题", text: $model.editingTitleText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: OverlayDirectionBLayout.rowFontSize, weight: .medium))
+                    .foregroundColor(palette.primaryText)
+                    .focused($editTitleFocused)
+                    .onChange(of: model.editingTitleText) { _ in onUserInteraction() }
+                    .onSubmit { saveInlineEdit(for: candidate) }
+
+                Button("保存") {
+                    saveInlineEdit(for: candidate)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(palette.accent)
+
+                Button("取消") {
+                    model.editingCandidateID = nil
+                    onLayoutChange()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundColor(palette.secondaryText)
+            }
+
+            TextField("下一步动作（可选）", text: $model.editingNextStepText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundColor(palette.secondaryText)
+                .onChange(of: model.editingNextStepText) { _ in onUserInteraction() }
+                .onSubmit { saveInlineEdit(for: candidate) }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(
+                cornerRadius: OverlayDirectionBLayout.rowHighlightCornerRadius,
+                style: .continuous
+            )
+            .fill(palette.rowFocusedFill)
+        )
+        .onAppear {
+            DispatchQueue.main.async {
+                editTitleFocused = true
+                onLayoutChange()
+            }
+        }
+    }
+
+    private func beginInlineEdit(for candidate: IntentionCandidate) {
+        onUserInteraction()
+        model.isAddingTask = false
+        model.editingCandidateID = candidate.id
+        model.editingTitleText = candidate.title
+        model.editingNextStepText = candidate.nextStep ?? ""
+        DispatchQueue.main.async {
+            editTitleFocused = true
+            onLayoutChange()
         }
     }
 
@@ -652,135 +682,177 @@ private struct CycleIntentionOverlayView: View {
         guard !trimmed.isEmpty else { return }
         onSaveEditTask(candidate, trimmed, model.editingNextStepText)
         model.editingCandidateID = nil
+        onLayoutChange()
     }
 
-    private func iconActionButton(
+    private func rowTooltip(for candidate: IntentionCandidate) -> String {
+        var parts: [String] = [candidate.title]
+        if let project = candidate.project, !project.isEmpty {
+            parts.append("项目：\(project)")
+        }
+        if let nextStep = candidate.nextStep, !nextStep.isEmpty {
+            parts.append("下一步：\(nextStep)")
+        }
+        if !candidate.reason.isEmpty {
+            parts.append("来源：\(candidate.reason)")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private func rowSymbolButton(
+        key: String,
         systemName: String,
+        hoverSymbolName: String?,
         help: String,
-        tint: Color,
+        isDestructive: Bool,
         disabled: Bool = false,
+        compactWidth: CGFloat = OverlayDirectionBLayout.hoverButtonSize,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 10.5, weight: .semibold))
-                .frame(width: 20, height: 20)
-                .background(Color.primary.opacity(0.06))
-                .foregroundColor(disabled ? .secondary.opacity(0.35) : tint)
-                .cornerRadius(5)
+        let isBtnHovered = hoveredActionKey == key && !disabled
+        let symbol = (isBtnHovered ? (hoverSymbolName ?? systemName) : systemName)
+        let fgColor: Color = {
+            if disabled { return palette.tertiaryText.opacity(0.45) }
+            if isBtnHovered && isDestructive { return palette.destructiveHover }
+            if isBtnHovered { return palette.primaryText }
+            return palette.secondaryText
+        }()
+
+        return Button {
+            onUserInteraction()
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: OverlayDirectionBLayout.symbolSize, weight: .regular))
+                .foregroundColor(fgColor)
+                .frame(width: compactWidth, height: OverlayDirectionBLayout.hoverButtonSize)
+                .background(
+                    RoundedRectangle(
+                        cornerRadius: OverlayDirectionBLayout.iconButtonCornerRadius,
+                        style: .continuous
+                    )
+                    .fill(isBtnHovered ? palette.iconButtonHoverFill : Color.clear)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .help(help)
-    }
-
-    private func pillActionButton(
-        label: String,
-        help: String,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .frame(width: 20, height: 20)
-                .background(tint.opacity(0.14))
-                .foregroundColor(tint)
-                .cornerRadius(5)
+        .onHover { hovering in
+            hoveredActionKey = hovering ? key : (hoveredActionKey == key ? nil : hoveredActionKey)
         }
-        .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
     }
 
-    // MARK: - 5-Second Undo Banner
+    // MARK: - Light Inline Add Row (No Secondary Popup)
 
-    private func undoBannerView(_ undo: UndoBannerState) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.uturn.backward.circle.fill")
-                .font(.system(size: 12.5))
-                .foregroundColor(.accentColor)
-            Text(undo.message)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(.primary)
-                .lineLimit(1)
-            Spacer()
-            Button {
-                onUndo()
-            } label: {
-                Text("撤销 Undo (\(max(1, model.undoRemainingSeconds))s · ⌘Z)")
-                    .font(.system(size: 11, weight: .bold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor)
-                    .foregroundColor(.white)
-                    .cornerRadius(6)
+    private var lightAddRow: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "plus")
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundColor(model.isAddingTask ? palette.secondaryText : palette.tertiaryText)
+                .frame(width: 18, height: 18)
+
+            if model.isAddingTask {
+                TextField("添加今日事项", text: $model.newTaskTitle)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundColor(palette.primaryText)
+                    .focused($addInputFocused)
+                    .onChange(of: model.newTaskTitle) { _ in onUserInteraction() }
+                    .onSubmit {
+                        submitInlineAdd()
+                    }
+
+                if !model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        onUserInteraction()
+                        model.newTaskIsP0.toggle()
+                    } label: {
+                        Text("高优")
+                            .font(.system(size: 10.5, weight: model.newTaskIsP0 ? .medium : .regular))
+                            .foregroundColor(model.newTaskIsP0 ? palette.accent : palette.tertiaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(model.newTaskIsP0 ? palette.accent.opacity(0.12) : palette.kbdFill)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("设为高优并置顶")
+                }
+            } else {
+                Button {
+                    onUserInteraction()
+                    model.editingCandidateID = nil
+                    model.isAddingTask = true
+                    DispatchQueue.main.async { addInputFocused = true }
+                } label: {
+                    Text("添加今日事项")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundColor(palette.tertiaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.accentColor.opacity(0.12))
-        .cornerRadius(8)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
+        .frame(height: OverlayDirectionBLayout.addRowHeight)
+        .background(
+            RoundedRectangle(
+                cornerRadius: OverlayDirectionBLayout.rowHighlightCornerRadius,
+                style: .continuous
+            )
+            .fill(model.isAddingTask ? palette.rowHoverFill : Color.clear)
         )
     }
 
-    // MARK: - Deterministic Rule Checkbox & Light Drawer
-
-    private var rememberRuleBar: some View {
-        HStack(spacing: 8) {
-            Toggle(isOn: $model.rememberWorkspaceRule) {
-                Text("记住此工作区映射（\(model.suggestedRuleCondition ?? "")）")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-            .toggleStyle(.checkbox)
-            .onChange(of: model.rememberWorkspaceRule) { _ in onUserInteraction() }
-
-            Spacer(minLength: 4)
-
-            Button {
-                onUserInteraction()
-                model.isRulesDrawerExpanded.toggle()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 10.5))
-                    Text("规则 (\(model.savedRules.count))")
-                        .font(.system(size: 10.5, weight: .medium))
-                }
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.primary.opacity(0.06))
-                .cornerRadius(5)
-            }
-            .buttonStyle(.plain)
+    private func submitInlineAdd() {
+        var raw = model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        var priority = model.newTaskIsP0 ? "P0" : "P1"
+        if raw.lowercased().hasPrefix("p0 ") {
+            priority = "P0"
+            raw = String(raw.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if raw.hasPrefix("!") && raw.count > 1 {
+            priority = "P0"
+            raw = String(raw.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        .padding(.horizontal, 2)
+        guard !raw.isEmpty else { return }
+        onAddCustomTask(raw, priority)
+        model.newTaskTitle = ""
+        model.newTaskIsP0 = false
+        DispatchQueue.main.async { addInputFocused = true }
     }
 
-    private var rulesDrawerView: some View {
-        VStack(alignment: .leading, spacing: 5) {
+    // MARK: - Quiet Collapsible Rules Drawer
+
+    private var rulesDrawerSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Rectangle()
+                .fill(palette.separator)
+                .frame(height: 1)
+
             HStack {
-                Text("本地确定性规则（~/.freewindow/task-rules.json · 优先级高于 LLM）")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(.secondary)
+                Text("本地工作区映射规则（优先于自动推理）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(palette.secondaryText)
                 Spacer()
                 Button("收起") {
+                    onUserInteraction()
                     model.isRulesDrawerExpanded = false
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 10.5))
-                .foregroundColor(.accentColor)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundColor(palette.tertiaryText)
             }
+
             if model.savedRules.isEmpty {
-                Text("暂无已保存规则；勾选上方复选框并确认/改标即可自动沉淀。")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.secondary)
+                Text("暂无已保存规则；确认焦点时保持「记住映射」开启即可自动沉淀。")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundColor(palette.tertiaryText)
                     .padding(.vertical, 2)
             } else {
                 ScrollView(.vertical, showsIndicators: model.savedRules.count > 3) {
@@ -788,243 +860,212 @@ private struct CycleIntentionOverlayView: View {
                         ForEach(model.savedRules) { rule in
                             HStack(spacing: 6) {
                                 Text(rule.kind.displayLabel)
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color.accentColor.opacity(0.14))
-                                    .foregroundColor(.accentColor)
-                                    .cornerRadius(4)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(palette.secondaryText)
                                 Text(rule.ruleConditionDescription)
-                                    .font(.system(size: 10.5))
+                                    .font(.system(size: 11, weight: .regular))
+                                    .foregroundColor(palette.secondaryText)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Image(systemName: "arrow.right")
                                     .font(.system(size: 9))
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(palette.tertiaryText)
                                 Text(rule.targetTaskTitle)
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(palette.primaryText)
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
                                 Spacer(minLength: 4)
-                                if rule.hitCount > 0 {
-                                    Text("\(rule.hitCount)次")
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                }
                                 Button {
                                     onDeleteRule(rule)
                                 } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.red.opacity(0.8))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundColor(palette.tertiaryText)
+                                        .frame(width: 18, height: 18)
                                 }
                                 .buttonStyle(.plain)
                                 .help("删除此规则")
+                                .accessibilityLabel("删除规则 \(rule.ruleConditionDescription)")
                             }
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.05))
-                            .cornerRadius(6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(palette.rowHoverFill)
+                            )
                         }
                     }
                 }
-                .frame(maxHeight: 105)
+                .frame(maxHeight: 96)
             }
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.04))
-        .cornerRadius(8)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
     }
 
-    // MARK: - Footer Actions
+    // MARK: - Unified Minimal Footer Bar (kbd Badges + 5s Undo + Quiet Controls)
 
-    @ViewBuilder
-    private var footerSection: some View {
-        if model.isRejectInputExpanded {
-            let isMinimalEmptyMode = model.candidates.isEmpty
-            let hasGoalText = !model.customGoalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "pencil.line")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(isMinimalEmptyMode ? .accentColor : .orange)
-                    TextField(
-                        isMinimalEmptyMode
-                            ? "直接输入本轮焦点（回车开始）"
-                            : "可选：简短填 1 个当前实际目标（留空直接记「都不准」并开工）",
-                        text: $model.customGoalText
-                    )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .focused($rejectInputFocused)
-                    .onChange(of: model.customGoalText) { _ in onUserInteraction() }
-                    .onSubmit {
-                        if isMinimalEmptyMode && !hasGoalText {
-                            onSkip()
-                        } else {
-                            onSubmitRejection()
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.primary.opacity(0.07))
-                .cornerRadius(8)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke((isMinimalEmptyMode ? Color.accentColor : Color.orange).opacity(0.45), lineWidth: 1)
-                )
+    private var footerBarSection: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(palette.separator)
+                .frame(height: 1)
 
-                HStack(spacing: 8) {
-                    if !isMinimalEmptyMode {
-                        Button("返回推荐") {
-                            onExpandRejectMode(false)
+            HStack(alignment: .center, spacing: 8) {
+                if let undo = model.undoBanner {
+                    HStack(spacing: 7) {
+                        Text(undo.message)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundColor(palette.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Button {
+                            onUndo()
+                        } label: {
+                            Text("撤销")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(palette.accent)
                         }
                         .buttonStyle(.plain)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button("跳过 (Esc)") {
-                        onSkip()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.primary.opacity(0.06))
-                    .cornerRadius(7)
 
-                    Button {
-                        if isMinimalEmptyMode && !hasGoalText {
-                            onSkip()
-                        } else {
-                            onSubmitRejection()
+                        kbdBadge("⌘Z")
+                    }
+                    .onHover { hovering in
+                        model.isHoveringUndo = hovering
+                    }
+                    .transition(.opacity)
+                } else {
+                    HStack(spacing: 6) {
+                        kbdPair("↑↓", "选择")
+                        kbdPair("↵", primaryEnterHintLabel)
+                        kbdPair("E", "完成")
+                        if model.isMorningPlanner && model.candidates.count > 1 {
+                            kbdPair("⌥↑↓", "排序")
                         }
-                    } label: {
-                        Text(
-                            isMinimalEmptyMode
-                                ? (hasGoalText ? "开始专注 ↵" : "直接开始 ↵")
-                                : (hasGoalText ? "按此目标开工 ↵" : "记都不准并开工 ↵")
-                        )
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(isMinimalEmptyMode ? Color.accentColor : Color.orange)
-                        .foregroundColor(.white)
-                        .cornerRadius(7)
                     }
-                    .buttonStyle(.plain)
                 }
-            }
-            .padding(.top, 2)
-            .onAppear {
-                DispatchQueue.main.async { rejectInputFocused = true }
-            }
-        } else {
-            HStack(spacing: 8) {
-                Button {
-                    onExpandRejectMode(true)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "hand.thumbsdown")
-                            .font(.system(size: 11, weight: .medium))
-                        Text("都不准 / 做别的")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundColor(.orange)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.12))
-                    .cornerRadius(7)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(Color.orange.opacity(0.28), lineWidth: 0.8)
-                    )
-                }
-                .buttonStyle(.plain)
 
-                if model.suggestedRuleCondition == nil {
+                Spacer(minLength: 6)
+
+                HStack(spacing: 10) {
+                    if let cond = model.suggestedRuleCondition, !cond.isEmpty {
+                        Button {
+                            onUserInteraction()
+                            model.rememberWorkspaceRule.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: model.rememberWorkspaceRule ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 11, weight: .regular))
+                                    .foregroundColor(model.rememberWorkspaceRule ? palette.accent : palette.tertiaryText)
+                                Text("记住映射")
+                                    .font(.system(size: 11, weight: .regular))
+                                    .foregroundColor(palette.tertiaryText)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("记住此工作区映射：\(cond)")
+                    }
+
                     Button {
                         onUserInteraction()
                         model.isRulesDrawerExpanded.toggle()
                     } label: {
-                        Text("规则(\(model.savedRules.count))")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.06))
-                            .cornerRadius(7)
+                        Text(model.savedRules.isEmpty ? "规则" : "规则 \(model.savedRules.count)")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundColor(model.isRulesDrawerExpanded ? palette.primaryText : palette.tertiaryText)
                     }
                     .buttonStyle(.plain)
-                }
+                    .help("查看或管理本地确定性规则")
 
-                Spacer()
-
-                if let activeTask = model.currentActiveTaskInChangeMode, !model.isMorningPlanner {
-                    Button {
-                        onKeepCurrentTask()
-                    } label: {
-                        Text("保持「\(activeTask.shortLabel)」")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(.primary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.08))
-                            .cornerRadius(7)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    onSkip()
-                } label: {
-                    Text("跳过 (Esc)")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.06))
-                        .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    onConfirmSelection()
-                } label: {
-                    let title: String = {
-                        if model.isMorningPlanner {
-                            return "确认今日排期并开工 ↵"
+                    if !model.isMorningPlanner, model.currentActiveTaskInChangeMode != nil {
+                        Button("保持") {
+                            onKeepCurrentTask()
                         }
-                        return "确认切换并开工 ↵"
-                    }()
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(model.selectedIDs.isEmpty && model.candidates.isEmpty ? Color.secondary.opacity(0.35) : Color.accentColor)
-                        .foregroundColor(.white)
-                        .cornerRadius(7)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(palette.secondaryText)
+                    }
+
+                    Button(model.isMorningPlanner ? "开始" : "确认") {
+                        onConfirmSelection()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(model.candidates.isEmpty ? palette.tertiaryText : palette.accent)
+                    .disabled(model.candidates.isEmpty)
                 }
-                .buttonStyle(.plain)
-                .disabled(model.selectedIDs.isEmpty && model.candidates.isEmpty)
             }
+            .padding(.horizontal, 14)
+            .frame(height: OverlayDirectionBLayout.footerHeight)
+        }
+    }
+
+    private var primaryEnterHintLabel: String {
+        if model.isMorningPlanner { return "确认" }
+        if let focused = model.keyboardFocusedCandidate(), model.isCurrentActiveTask(focused) {
+            return "保持"
+        }
+        return "切换"
+    }
+
+    private func kbdPair(_ key: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            kbdBadge(key)
+            Text(label)
+                .font(.system(size: OverlayDirectionBLayout.metaFontSize, weight: .regular))
+                .foregroundColor(palette.tertiaryText)
+        }
+    }
+
+    private func kbdBadge(_ label: String) -> some View {
+        Text(label)
+            .font(.system(size: OverlayDirectionBLayout.kbdFontSize, weight: .medium))
+            .foregroundColor(palette.secondaryText)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(
+                RoundedRectangle(cornerRadius: OverlayDirectionBLayout.kbdCornerRadius, style: .continuous)
+                    .fill(palette.kbdFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: OverlayDirectionBLayout.kbdCornerRadius, style: .continuous)
+                    .strokeBorder(palette.kbdStroke, lineWidth: 1)
+            )
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+        if condition {
+            transform(self)
+        } else {
+            self
         }
     }
 }
+
+// MARK: - Borderless Keyable Floating Panel
 
 private final class KeyableIntentionPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
 
+// MARK: - Overlay Controller (Native NSVisualEffectView .popover Host)
+
 final class CycleIntentionOverlayController {
     private var panel: KeyableIntentionPanel?
+    private var effectView: NSVisualEffectView?
+    private var hostingView: NSHostingView<CycleIntentionOverlayView>?
     private let model = CycleIntentionOverlayModel()
     private var keyMonitor: Any?
     private var undoCountdownTimer: Timer?
-    private let panelWidth: CGFloat = 620
+    private var undoRemainingTime: TimeInterval = 0
+    private var lastUndoTickDate: Date?
+    private weak var previouslyActiveApp: NSRunningApplication?
 
     var onSelectionConfirmed: (([String], [String], Bool) -> Void)?
     var onKeepCurrentTask: ((IntentionCandidate) -> Void)?
@@ -1054,6 +1095,12 @@ final class CycleIntentionOverlayController {
         suggestedRuleCondition: String? = nil,
         savedRules: [DeterministicTaskRule] = []
     ) {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previouslyActiveApp = front
+        }
+
+        clearUndoBanner(shouldResize: false)
         model.reset(
             mode: mode,
             candidates: candidates,
@@ -1061,22 +1108,164 @@ final class CycleIntentionOverlayController {
             suggestedRuleCondition: suggestedRuleCondition,
             savedRules: savedRules
         )
-        let targetScreen = preferredDisplayScreen()
 
-        let rootView = CycleIntentionOverlayView(
+        let targetScreen = preferredDisplayScreen()
+        let rootView = makeRootView()
+
+        let wasVisible = panel?.isVisible ?? false
+        if let existing = panel, let hosting = hostingView {
+            hosting.rootView = rootView
+            presentPanel(existing, on: targetScreen, animateEntrance: !wasVisible)
+            return
+        }
+
+        let visualEffect = NSVisualEffectView()
+        visualEffect.material = .popover
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
+        visualEffect.isEmphasized = true
+        visualEffect.wantsLayer = true
+        visualEffect.layer?.cornerRadius = OverlayDirectionBLayout.outerCornerRadius
+        visualEffect.layer?.cornerCurve = .continuous
+        visualEffect.layer?.masksToBounds = true
+
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+
+        visualEffect.addSubview(hosting)
+        NSLayoutConstraint.activate([
+            hosting.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            hosting.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor),
+            hosting.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            hosting.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
+        ])
+
+        let initialWidth = model.panelWidth
+        let p = KeyableIntentionPanel(
+            contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: 240),
+            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        p.isMovableByWindowBackground = true
+        p.hidesOnDeactivate = false
+        p.animationBehavior = .none
+        p.contentView = visualEffect
+
+        self.panel = p
+        self.effectView = visualEffect
+        self.hostingView = hosting
+
+        presentPanel(p, on: targetScreen, animateEntrance: true)
+    }
+
+    func updateLiveState(
+        candidates: [IntentionCandidate],
+        pinnedIDs: Set<String>,
+        savedRules: [DeterministicTaskRule]? = nil
+    ) {
+        model.refreshCandidates(candidates, pinnedIDs: pinnedIDs, savedRules: savedRules)
+        resizeAndPositionPanel(on: preferredDisplayScreen(), animated: true)
+    }
+
+    func showUndoBanner(_ entry: TaskTriageUndoEntry) {
+        let calmMessage: String = {
+            switch entry.action {
+            case .complete: return "已完成"
+            case .snoozeToday: return "已移出今日"
+            case .archive: return "已归档"
+            case .restore: return "已恢复"
+            case .pin: return "已置顶"
+            case .unpin: return "已取消置顶"
+            }
+        }()
+        let duration = max(1.0, entry.remainingSeconds(at: Date()))
+        undoRemainingTime = duration
+        lastUndoTickDate = Date()
+        model.isHoveringUndo = false
+        model.undoBanner = UndoBannerState(id: entry.id, message: calmMessage, expiresAt: entry.expiresAt)
+        model.undoRemainingSeconds = max(1, Int(ceil(duration)))
+
+        undoCountdownTimer?.invalidate()
+        undoCountdownTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            guard self.model.undoBanner != nil else {
+                timer.invalidate()
+                return
+            }
+            let now = Date()
+            let delta = self.lastUndoTickDate.map { now.timeIntervalSince($0) } ?? 0.15
+            self.lastUndoTickDate = now
+            // Pause 5s countdown while user hovers over the Undo area (HIG / Direction B polish)
+            if !self.model.isHoveringUndo {
+                self.undoRemainingTime -= max(0, delta)
+            }
+            if self.undoRemainingTime <= 0 {
+                self.clearUndoBanner(shouldResize: false)
+                timer.invalidate()
+            } else {
+                self.model.undoRemainingSeconds = max(1, Int(ceil(self.undoRemainingTime)))
+            }
+        }
+    }
+
+    func clearUndoBanner(shouldResize: Bool = false) {
+        undoCountdownTimer?.invalidate()
+        undoCountdownTimer = nil
+        undoRemainingTime = 0
+        lastUndoTickDate = nil
+        model.isHoveringUndo = false
+        if model.undoBanner != nil {
+            model.undoBanner = nil
+            if shouldResize {
+                resizeAndPositionPanel(on: preferredDisplayScreen(), animated: false)
+            }
+        }
+    }
+
+    func dismiss() {
+        clearUndoBanner(shouldResize: false)
+        removeKeyMonitor()
+        guard let panel, panel.isVisible else { return }
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let duration: TimeInterval = reduceMotion ? 0.10 : 0.12
+        let returnApp = previouslyActiveApp
+        previouslyActiveApp = nil
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            panel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak panel] in
+            panel?.orderOut(nil)
+            panel?.alphaValue = 1.0
+            if let app = returnApp, !app.isTerminated {
+                app.activate(options: [])
+            }
+        })
+    }
+
+    // MARK: - Root View Factory
+
+    private func makeRootView() -> CycleIntentionOverlayView {
+        CycleIntentionOverlayView(
             model: model,
-            panelWidth: panelWidth,
-            onToggleCandidate: { [weak self] id in self?.handleToggleCandidate(id) },
+            onSelectCandidate: { [weak self] id in self?.handleSelectCandidate(id) },
             onConfirmSelection: { [weak self] in self?.handleConfirmSelection() },
             onKeepCurrentTask: { [weak self] in self?.handleKeepCurrentTask() },
-            onExpandRejectMode: { [weak self] expanded in
-                guard let self else { return }
-                self.onUserInteraction?()
-                self.model.isRejectInputExpanded = expanded
-                self.model.hintMessage = nil
-                self.resizeAndPositionPanel(on: self.preferredDisplayScreen())
-            },
-            onSubmitRejection: { [weak self] in self?.handleSubmitRejection() },
             onSkip: { [weak self] in self?.onSkipped?() },
             onTriageAction: { [weak self] cand, action in
                 self?.onUserInteraction?()
@@ -1111,117 +1300,94 @@ final class CycleIntentionOverlayController {
             },
             onUserInteraction: { [weak self] in
                 self?.onUserInteraction?()
+            },
+            onLayoutChange: { [weak self] in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    self.resizeAndPositionPanel(on: self.preferredDisplayScreen(), animated: true)
+                }
             }
         )
+    }
 
-        if let existing = panel, let hosting = existing.contentViewController as? NSHostingController<CycleIntentionOverlayView> {
-            hosting.rootView = rootView
-            resizeAndPositionPanel(on: targetScreen)
-            existing.orderFrontRegardless()
-            existing.makeKey()
-            NSApp.activate(ignoringOtherApps: true)
-            installKeyMonitorIfNeeded()
-            return
-        }
+    // MARK: - Presentation & Motion
 
-        let hosting = NSHostingController(rootView: rootView)
-        let fitting = hosting.view.fittingSize
-        let height = max(210, min(640, fitting.height))
+    private func presentPanel(_ panel: KeyableIntentionPanel, on screen: NSScreen, animateEntrance: Bool) {
+        let targetFrame = computeTargetFrame(on: screen)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
-        let p = KeyableIntentionPanel(
-            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: height),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = true
-        p.level = .floating
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        p.isMovableByWindowBackground = true
-        p.hidesOnDeactivate = false
-        p.contentViewController = hosting
-
-        panel = p
-        resizeAndPositionPanel(on: targetScreen)
-        p.orderFrontRegardless()
-        p.makeKey()
-        NSApp.activate(ignoringOtherApps: true)
+        // Install key monitor & make key immediately so keypresses work even during entrance motion
         installKeyMonitorIfNeeded()
-    }
 
-    func updateLiveState(
-        candidates: [IntentionCandidate],
-        pinnedIDs: Set<String>,
-        savedRules: [DeterministicTaskRule]? = nil
-    ) {
-        model.refreshCandidates(candidates, pinnedIDs: pinnedIDs, savedRules: savedRules)
-        resizeAndPositionPanel(on: preferredDisplayScreen())
-    }
+        if animateEntrance {
+            panel.alphaValue = 0.0
+            let startFrame = reduceMotion
+                ? targetFrame
+                : targetFrame.offsetBy(dx: 0, dy: -6)
+            panel.setFrame(startFrame, display: true)
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            NSApp.activate(ignoringOtherApps: true)
 
-    func showUndoBanner(_ entry: TaskTriageUndoEntry) {
-        model.undoBanner = UndoBannerState(id: entry.id, message: entry.message, expiresAt: entry.expiresAt)
-        model.undoRemainingSeconds = max(1, Int(ceil(entry.remainingSeconds(at: Date()))))
-        undoCountdownTimer?.invalidate()
-        undoCountdownTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = reduceMotion ? 0.12 : 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1.0
+                if !reduceMotion {
+                    panel.animator().setFrame(targetFrame, display: true)
+                }
             }
-            guard let banner = self.model.undoBanner else {
-                timer.invalidate()
-                return
-            }
-            let remaining = banner.expiresAt.timeIntervalSinceNow
-            if remaining <= 0 {
-                self.clearUndoBanner()
-                timer.invalidate()
-            } else {
-                self.model.undoRemainingSeconds = max(1, Int(ceil(remaining)))
-            }
-        }
-        resizeAndPositionPanel(on: preferredDisplayScreen())
-    }
-
-    func clearUndoBanner() {
-        undoCountdownTimer?.invalidate()
-        undoCountdownTimer = nil
-        if model.undoBanner != nil {
-            model.undoBanner = nil
-            resizeAndPositionPanel(on: preferredDisplayScreen())
+        } else {
+            panel.alphaValue = 1.0
+            panel.setFrame(targetFrame, display: true)
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
-    func dismiss() {
-        clearUndoBanner()
-        removeKeyMonitor()
-        panel?.orderOut(nil)
+    private func computeTargetFrame(on screen: NSScreen) -> NSRect {
+        let width = model.panelWidth
+        var fittingHeight: CGFloat = 240
+        if let hosting = hostingView {
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: 10)
+            hosting.layoutSubtreeIfNeeded()
+            fittingHeight = hosting.fittingSize.height
+        }
+        return OverlayDirectionBLayout.centeredUpperFrame(
+            panelWidth: width,
+            fittingHeight: fittingHeight,
+            visibleScreenFrame: screen.visibleFrame
+        )
+    }
+
+    private func resizeAndPositionPanel(on screen: NSScreen, animated: Bool) {
+        guard let panel else { return }
+        let targetFrame = computeTargetFrame(on: screen)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animated && !reduceMotion && panel.isVisible {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
     }
 
     // MARK: - Interaction Handlers
 
-    private func handleToggleCandidate(_ id: String) {
+    private func handleSelectCandidate(_ id: String) {
         onUserInteraction?()
         model.hintMessage = nil
-        if model.isMorningPlanner {
-            // In Morning Planner mode, clicking selects the primary focus task cleanly while keeping full queue order.
-            model.selectedIDs = [id]
-            model.focusedCandidateID = id
-            return
-        }
-        if let idx = model.selectedIDs.firstIndex(of: id) {
-            model.selectedIDs.remove(at: idx)
-            return
-        }
-        if model.selectedIDs.count >= 2 {
-            model.hintMessage = "每轮最多锁定 2 件焦点任务（再点已选项可取消）"
-            return
-        }
-        model.selectedIDs.append(id)
+        model.isAddingTask = false
+        model.focusedCandidateID = id
+        model.selectedIDs = [id]
     }
 
     private func handleMoveCandidate(_ candidate: IntentionCandidate, delta: Int) {
+        guard model.isMorningPlanner else { return }
         guard let idx = model.candidates.firstIndex(where: { $0.id == candidate.id }) else { return }
         let target = idx + delta
         guard model.candidates.indices.contains(target) else { return }
@@ -1230,41 +1396,53 @@ final class CycleIntentionOverlayController {
         reordered.insert(item, at: target)
         model.candidates = reordered
         model.focusedCandidateID = candidate.id
-        if model.isMorningPlanner && target == 0 {
-            model.selectedIDs = [candidate.id]
-        }
+        model.selectedIDs = [candidate.id]
         onUserInteraction?()
         onReorderCandidates?(reordered.map { $0.taskID ?? $0.id })
     }
 
     private func handleReorderCandidates(_ orderedIDs: [String]) {
+        guard model.isMorningPlanner else { return }
         let lookup = Dictionary(uniqueKeysWithValues: model.candidates.map { ($0.id, $0) })
         let reordered = orderedIDs.compactMap { lookup[$0] }
         guard reordered.count == model.candidates.count else { return }
         model.candidates = reordered
-        if model.isMorningPlanner, let first = reordered.first {
+        if let first = reordered.first, model.focusedCandidateID == nil {
+            model.focusedCandidateID = first.id
             model.selectedIDs = [first.id]
         }
         onUserInteraction?()
         onReorderCandidates?(reordered.map { $0.taskID ?? $0.id })
     }
 
-    private func handleConfirmSelection() {
+    private func handleConfirmSelection(preferSuggestedInChangeMode: Bool = false) {
         onUserInteraction?()
-        if model.isRejectInputExpanded {
-            handleSubmitRejection()
+        if model.candidates.isEmpty {
+            onSkipped?()
             return
         }
+
+        if !model.isMorningPlanner {
+            if preferSuggestedInChangeMode,
+               let suggested = model.candidates.first(where: { !model.isCurrentActiveTask($0) }) {
+                let orderedTaskIDs = model.candidates.map { $0.taskID ?? $0.id }
+                onSelectionConfirmed?([suggested.id], orderedTaskIDs, model.rememberWorkspaceRule)
+                return
+            }
+            if let focused = model.keyboardFocusedCandidate(),
+               model.isCurrentActiveTask(focused) {
+                handleKeepCurrentTask()
+                return
+            }
+        }
+
         let orderedTaskIDs = model.candidates.map { $0.taskID ?? $0.id }
-        var chosenIDs = model.selectedIDs
-        if chosenIDs.isEmpty, let first = model.candidates.first {
-            chosenIDs = [first.id]
-        }
-        guard !chosenIDs.isEmpty else {
-            model.hintMessage = "请先选定至少 1 项焦点，或点击「跳过」"
+        let primaryID = model.focusedCandidateID ?? model.selectedIDs.first ?? model.candidates.first?.id
+        guard let chosen = primaryID else {
+            onSkipped?()
             return
         }
-        onSelectionConfirmed?(chosenIDs, orderedTaskIDs, model.rememberWorkspaceRule)
+        onSelectionConfirmed?([chosen], orderedTaskIDs, model.rememberWorkspaceRule)
     }
 
     private func handleKeepCurrentTask() {
@@ -1276,15 +1454,7 @@ final class CycleIntentionOverlayController {
         onKeepCurrentTask?(active)
     }
 
-    private func handleSubmitRejection() {
-        onUserInteraction?()
-        let trimmed = model.customGoalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if model.candidates.isEmpty && trimmed.isEmpty {
-            onSkipped?()
-            return
-        }
-        onRejectionSubmitted?(trimmed.isEmpty ? nil : trimmed, model.rememberWorkspaceRule)
-    }
+    // MARK: - Keyboard Navigation (Direction B / HIG Complete Matrix)
 
     private func installKeyMonitorIfNeeded() {
         guard keyMonitor == nil else { return }
@@ -1293,31 +1463,77 @@ final class CycleIntentionOverlayController {
             if event.window !== panel { return event }
 
             let isEditingText = self.isFirstResponderTextInput(in: panel)
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-            // Cmd+Z triggers 5-second Undo whenever banner is visible
-            if event.modifierFlags.contains(.command),
+            // Cmd+Z: 5-second Undo whenever Undo is active (even if focus moved)
+            if mods.contains(.command),
+               !mods.contains(.shift),
                event.charactersIgnoringModifiers?.lowercased() == "z",
                self.model.undoBanner != nil {
                 self.onUndoRequested?()
                 return nil
             }
 
+            // Cmd+Enter: Morning -> confirm & start #1; Change prompt -> switch to top suggested/high-pri item
+            if mods.contains(.command), (event.keyCode == 36 || event.keyCode == 76) {
+                if !isEditingText {
+                    if self.model.isMorningPlanner, let first = self.model.candidates.first {
+                        self.model.focusedCandidateID = first.id
+                        self.model.selectedIDs = [first.id]
+                    }
+                    self.handleConfirmSelection(preferSuggestedInChangeMode: true)
+                    return nil
+                }
+            }
+
+            // Option+Up / Option+Down: Morning Planner priority reorder
+            if mods.contains(.option), !isEditingText, self.model.isMorningPlanner {
+                if event.keyCode == 126, let target = self.model.keyboardFocusedCandidate() {
+                    self.handleMoveCandidate(target, delta: -1)
+                    return nil
+                }
+                if event.keyCode == 125, let target = self.model.keyboardFocusedCandidate() {
+                    self.handleMoveCandidate(target, delta: 1)
+                    return nil
+                }
+            }
+
             switch event.keyCode {
             case 53: // Esc
                 if self.model.editingCandidateID != nil {
                     self.model.editingCandidateID = nil
+                    self.resizeAndPositionPanel(on: self.preferredDisplayScreen(), animated: true)
                     return nil
                 }
-                if self.model.isAddTaskExpanded {
-                    self.model.isAddTaskExpanded = false
+                if self.model.isAddingTask {
+                    if !self.model.newTaskTitle.isEmpty {
+                        self.model.newTaskTitle = ""
+                        return nil
+                    }
+                    self.model.isAddingTask = false
+                    panel.makeFirstResponder(nil)
                     return nil
                 }
-                if self.model.isRejectInputExpanded && !self.model.candidates.isEmpty {
-                    self.model.isRejectInputExpanded = false
-                    self.resizeAndPositionPanel(on: self.preferredDisplayScreen())
+                if self.model.isRulesDrawerExpanded {
+                    self.model.isRulesDrawerExpanded = false
                     return nil
                 }
-                self.onSkipped?()
+                if !self.model.isMorningPlanner, self.model.currentActiveTaskInChangeMode != nil {
+                    self.handleKeepCurrentTask()
+                } else {
+                    self.onSkipped?()
+                }
+                return nil
+
+            case 48: // Tab: toggle smoothly between task list and bottom "+ 添加今日事项" light input
+                if self.model.editingCandidateID != nil { return event }
+                self.onUserInteraction?()
+                if self.model.isAddingTask {
+                    self.model.isAddingTask = false
+                    panel.makeFirstResponder(nil)
+                } else {
+                    self.model.isAddingTask = true
+                }
                 return nil
 
             case 36, 76: // Return / Enter
@@ -1339,21 +1555,26 @@ final class CycleIntentionOverlayController {
 
             default:
                 if isEditingText { return event }
-                // Single-key micro-actions & quick number selection when not typing in a text field
+                if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) {
+                    return event
+                }
                 if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {
                     switch chars {
                     case "e":
-                        if let target = self.model.effectiveFocusedCandidate() {
+                        if let target = self.model.keyboardFocusedCandidate() {
+                            self.onUserInteraction?()
                             self.onTriageAction?(target, .complete)
                             return nil
                         }
                     case "h":
-                        if let target = self.model.effectiveFocusedCandidate() {
+                        if let target = self.model.keyboardFocusedCandidate() {
+                            self.onUserInteraction?()
                             self.onTriageAction?(target, .snoozeToday)
                             return nil
                         }
                     case "x":
-                        if let target = self.model.effectiveFocusedCandidate() {
+                        if let target = self.model.keyboardFocusedCandidate() {
+                            self.onUserInteraction?()
                             self.onTriageAction?(target, .archive)
                             return nil
                         }
@@ -1362,8 +1583,7 @@ final class CycleIntentionOverlayController {
                             let idx = digit - 1
                             if idx < self.model.candidates.count {
                                 let cand = self.model.candidates[idx]
-                                self.model.focusedCandidateID = cand.id
-                                self.handleToggleCandidate(cand.id)
+                                self.handleSelectCandidate(cand.id)
                                 return nil
                             }
                         }
@@ -1377,10 +1597,8 @@ final class CycleIntentionOverlayController {
     }
 
     private func isFirstResponderTextInput(in panel: NSPanel) -> Bool {
-        if model.editingCandidateID != nil || model.isAddTaskExpanded || model.isRejectInputExpanded {
-            if let responder = panel.firstResponder, responder is NSTextView || responder is NSTextField {
-                return true
-            }
+        if let responder = panel.firstResponder, responder is NSTextView || responder is NSTextField {
+            return true
         }
         return false
     }
@@ -1398,17 +1616,5 @@ final class CycleIntentionOverlayController {
             return screen
         }
         return NSScreen.main ?? NSScreen.screens.first!
-    }
-
-    private func resizeAndPositionPanel(on screen: NSScreen) {
-        guard let panel, let hosting = panel.contentViewController as? NSHostingController<CycleIntentionOverlayView> else { return }
-        hosting.view.layoutSubtreeIfNeeded()
-        let fitting = hosting.view.fittingSize
-        let height = max(210, min(680, fitting.height))
-        let visible = screen.visibleFrame
-        let x = round(visible.midX - panelWidth / 2.0)
-        let y = round(visible.maxY - height - min(72, visible.height * 0.08))
-        let clampedY = max(visible.minY + 24, y)
-        panel.setFrame(NSRect(x: x, y: clampedY, width: panelWidth, height: height), display: true)
     }
 }

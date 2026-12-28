@@ -541,4 +541,49 @@ func runProactiveTriageAndRulesTests() {
     )
     check("P0-5 Recalling TTL-archived task from QuickSwitcher restores it into active pool",
           afterRecall.activeCandidates.contains(where: { $0.id == "stale-1" }))
+
+    // =========================================================================
+    // 6. Direction B Native Warm Card Layout Tokens & Positioning
+    // =========================================================================
+    check("Direction B locks morning width 560pt, cycle prompt width 480pt, and concentric radii 14pt -> 8pt",
+          OverlayDirectionBLayout.panelWidth(isMorningPlanner: true) == 560
+          && OverlayDirectionBLayout.panelWidth(isMorningPlanner: false) == 480
+          && OverlayDirectionBLayout.outerCornerRadius == 14
+          && OverlayDirectionBLayout.rowHighlightCornerRadius == 8
+          && OverlayDirectionBLayout.outerCornerRadius - OverlayDirectionBLayout.rowHorizontalInset
+              == OverlayDirectionBLayout.rowHighlightCornerRadius)
+
+    let screenRect = CGRect(x: 0, y: 0, width: 1728, height: 1080)
+    let upperFrame = OverlayDirectionBLayout.centeredUpperFrame(
+        panelWidth: OverlayDirectionBLayout.morningPanelWidth,
+        fittingHeight: 420,
+        visibleScreenFrame: screenRect
+    )
+    check("Direction B places overlay horizontally centered in upper-middle band within screen bounds",
+          abs(upperFrame.midX - screenRect.midX) <= 1.0
+          && upperFrame.width == 560
+          && upperFrame.height == 420
+          && upperFrame.maxY < screenRect.maxY - 100
+          && upperFrame.minY >= 24)
+
+    let smallScreen = CGRect(x: -1280, y: 0, width: 500, height: 420)
+    let clampedFrame = OverlayDirectionBLayout.centeredUpperFrame(
+        panelWidth: OverlayDirectionBLayout.morningPanelWidth,
+        fittingHeight: 620,
+        visibleScreenFrame: smallScreen
+    )
+    check("Direction B clamps gracefully on compact or negative-coord external displays",
+          clampedFrame.minX >= smallScreen.minX + 24
+          && clampedFrame.maxX <= smallScreen.maxX - 24
+          && clampedFrame.minY >= smallScreen.minY + 24
+          && clampedFrame.maxY <= smallScreen.maxY - 24)
+
+    let calmReason = OverlayDirectionBLayout.calmTriggerReasonText(for: [
+        .workspaceChanged(workspaceLabel: "freewindow-next", suggestedTaskTitle: "新任务"),
+        .highPriorityInserted(taskID: "p0-1", taskTitle: "线上告警核对"),
+    ])
+    check("Direction B calm trigger reason formats cleanly without exclamation marks or emoji",
+          calmReason == "工作区变化 · 高优插入"
+          && !(calmReason?.contains("!") ?? true)
+          && !(calmReason?.contains("！") ?? true))
 }
