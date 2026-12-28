@@ -44,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastTitleSampleAt: TimeInterval = 0
     private var preBreakCachedSnapshot: PreBreakContextSnapshot?
     private var lastMatchedTask: MemoryHubTaskCandidate?
+    private var lastMetadataSyncedTag: String?
     private var lastBreakStartedFromFlowGraceAt: TimeInterval?
     private var lastLoggedBusyIntent: BusyIntent = .idle
     private var lastAutoTagInfo: (tag: String, taggedAt: TimeInterval)?
@@ -186,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupPet() {
         pet.model.taskTag = config.currentTaskTag
         pet.model.todayFullFocusCycles = todayFullFocusCycles
+        syncPetTaskMetadata(for: config.currentTaskTag)
         pet.onSnooze15m = { [weak self] in
             guard let self else { return }
             let wasInGrace = self.engine.isInFlowGrace
@@ -1067,16 +1069,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.config.currentTaskTag = result.tag
                 }
                 self.stats.taskTag = result.tag
-                self.pet.model.taskTag = result.tag
+                self.pet.update(taskTag: result.tag)
+                self.syncPetTaskMetadata(for: result.tag, candidates: activeCandidates)
                 self.menuBar.currentTag = result.tag
                 self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
             } else if MidFocusAutoTagScheduler.canRefreshAutoTag(
                 currentTag: currentTag,
                 lastAutoAdoptedTag: lastAutoTag
             ) && result.tag == currentTag {
+                self.syncPetTaskMetadata(for: currentTag, candidates: activeCandidates)
                 self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
             }
         }
+    }
+
+    private func syncPetTaskMetadata(
+        for taskTag: String,
+        candidates: [MemoryHubTaskCandidate]? = nil
+    ) {
+        let activeCandidates = candidates ?? memoryHubLoader.loadActiveTasks()
+        let metadata = PetHUDTaskMetadataResolver.resolve(
+            taskTag: taskTag,
+            candidates: activeCandidates,
+            preferredCandidate: lastMatchedTask
+        )
+        lastMetadataSyncedTag = taskTag
+        pet.setTaskMetadata(metadata)
     }
 
     private func deliverMorningRhythmTipIfAvailable(date: Date) {
@@ -1094,7 +1112,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshUI(meetingActive: Bool, nowWall: TimeInterval) {
         let clock = formatClock(engine.displayRemainingSeconds)
-        if pet.model.countdownText != clock { pet.model.countdownText = clock }
         let totalSecs: Double = {
             if engine.phase == .breaking {
                 return max(1.0, engine.isCurrentBreakLong ? engine.settings.longBreakSeconds : engine.settings.shortBreakSeconds)
@@ -1102,19 +1119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return max(1.0, engine.activeWorkTarget)
         }()
         let frac = max(0.0, min(1.0, Double(engine.displayRemainingSeconds) / totalSecs))
-        if abs(pet.model.remainingFraction - frac) > 0.0005 {
-            pet.model.remainingFraction = frac
-        }
-        if pet.model.taskTag != config.currentTaskTag { pet.model.taskTag = config.currentTaskTag }
-        if pet.model.manualDND != manualDND { pet.model.manualDND = manualDND }
-        if pet.model.todayFullFocusCycles != todayFullFocusCycles {
-            pet.model.todayFullFocusCycles = todayFullFocusCycles
-        }
         let showWarning = (engine.phase == .preBreakWarning)
-        if pet.model.showWarningSnooze != showWarning {
-            pet.model.showWarningSnooze = showWarning
-            pet.syncPanelLayoutIfNeeded()
-        }
 
         menuBar.isAXTrusted = lastKnownAXTrusted
         menuBar.isDND = manualDND
@@ -1161,8 +1166,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             nextMenuTitle = "🔕 \(clock)"
         }
 
-        if pet.model.mood != nextMood { pet.model.mood = nextMood }
-        if pet.model.statusLabel != nextLabel { pet.model.statusLabel = nextLabel }
+        if lastMetadataSyncedTag != config.currentTaskTag {
+            syncPetTaskMetadata(for: config.currentTaskTag)
+        }
+        pet.update(
+            mood: nextMood,
+            countdownText: clock,
+            remainingFraction: frac,
+            statusLabel: nextLabel,
+            taskTag: config.currentTaskTag,
+            todayFullFocusCycles: todayFullFocusCycles,
+            manualDND: manualDND,
+            showWarningSnooze: showWarning,
+            isElapsedTime: false
+        )
         menuBar.updateTitle(nextMenuTitle)
 
         // Auto-hide pet during meetings or user toggle to avoid covering shared screens (no-op when unchanged)
@@ -1179,6 +1196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func promptTaskTag() {
+        pet.hideHoverPopover(animated: false)
         let alert = NSAlert()
         alert.messageText = "设置当前任务标签"
         alert.informativeText = "用于阶段复盘统计与后续 MemoryHub 对接（不阻塞计时）："
@@ -1212,13 +1230,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 config.currentTaskTag = newTag
             }
             stats.taskTag = newTag
-            pet.model.taskTag = newTag
+            pet.update(taskTag: newTag)
+            syncPetTaskMetadata(for: newTag)
             menuBar.currentTag = newTag
             logger.log(event: "task_tag_changed", taskTag: newTag)
         }
     }
 
     private func openPreferences() {
+        pet.hideHoverPopover(animated: false)
         config = AppConfigStore.load()
         postureEval.baseline = config.postureBaseline
         let currentTrusted = AccessibilityService.shared.isTrusted
@@ -1260,8 +1280,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if updated.currentTaskTag != MidFocusAutoTagScheduler.defaultTaskTag {
                         self.lastAutoTagInfo = nil
                     }
-                    self.stats.taskTag = updated.currentTaskTag
                 }
+                self.stats.taskTag = updated.currentTaskTag
+                self.pet.update(taskTag: updated.currentTaskTag)
+                self.syncPetTaskMetadata(for: updated.currentTaskTag)
+                self.menuBar.currentTag = updated.currentTaskTag
                 self.postureEval.baseline = updated.postureBaseline
                 self.engine.updateSettings(updated.toPomodoroSettings())
                 if updated.cameraPostureEnabled {

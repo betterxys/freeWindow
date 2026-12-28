@@ -17,12 +17,60 @@ final class PetHUDModel: ObservableObject {
     @Published var remainingFraction: Double = 1.0
     @Published var statusLabel: String = "专注中"
     @Published var taskTag: String = "常规专注"
+    @Published var isElapsedTime: Bool = false
+    @Published var taskMetadata: PetHUDTaskMetadata? = nil
     @Published var bubbleText: String? = nil
     @Published var showWarningSnooze: Bool = false
     @Published var resumeHandoffCard: ResumeHandoffCard? = nil
     @Published var sceneNudge: WorkspaceSceneNudge? = nil
     @Published var manualDND: Bool = false
     @Published var todayFullFocusCycles: Int = 0
+
+    var accentColor: Color {
+        switch mood {
+        case .focused: return Color(red: 0.24, green: 0.86, blue: 0.65)
+        case .warning15s: return Color(red: 0.99, green: 0.54, blue: 0.20)
+        case .breaking: return Color(red: 0.36, green: 0.70, blue: 1.0)
+        case .meetingPaused: return Color(red: 0.68, green: 0.56, blue: 0.98)
+        case .awayPaused: return Color(red: 0.56, green: 0.64, blue: 0.75)
+        case .postureAlert: return Color(red: 0.98, green: 0.40, blue: 0.42)
+        }
+    }
+
+    var secondaryAccentColor: Color {
+        switch mood {
+        case .focused: return Color(red: 0.09, green: 0.62, blue: 0.48)
+        case .warning15s: return Color(red: 0.88, green: 0.26, blue: 0.18)
+        case .breaking: return Color(red: 0.18, green: 0.46, blue: 0.88)
+        case .meetingPaused: return Color(red: 0.48, green: 0.36, blue: 0.82)
+        case .awayPaused: return Color(red: 0.38, green: 0.46, blue: 0.58)
+        case .postureAlert: return Color(red: 0.80, green: 0.22, blue: 0.28)
+        }
+    }
+
+    func makeHoverContent() -> PetHUDHoverContent {
+        PetHUDHoverLayout.buildContent(
+            from: PetHUDHoverInput(
+                statusLabel: statusLabel,
+                countdownText: countdownText,
+                isElapsedTime: isElapsedTime,
+                taskTag: taskTag,
+                todayFullFocusCycles: todayFullFocusCycles,
+                taskMetadata: taskMetadata
+            )
+        )
+    }
+
+    func currentMetrics() -> PetHUDCapsuleMetrics {
+        PetHUDAdaptiveLayout.panelMetrics(
+            statusLabel: statusLabel,
+            taskTag: taskTag,
+            hasBubble: bubbleText != nil,
+            hasSnooze: showWarningSnooze,
+            hasHandoff: resumeHandoffCard != nil,
+            hasSceneNudge: sceneNudge != nil
+        )
+    }
 }
 
 /// Time Timer style solid pie sector starting at 12 o'clock (-90°) and sweeping clockwise by `sweepDegrees`.
@@ -74,7 +122,6 @@ private struct AnalogClockDialView: View {
 
     var body: some View {
         ZStack {
-            // Recessed dark clock base (exposed gradually as time elapses)
             Circle()
                 .fill(
                     RadialGradient(
@@ -89,7 +136,6 @@ private struct AnalogClockDialView: View {
                 )
                 .frame(width: 46, height: 46)
 
-            // Solid Time Timer pie sector representing remaining time
             PieSector(sweepDegrees: sweepDegrees)
                 .fill(
                     RadialGradient(
@@ -101,12 +147,10 @@ private struct AnalogClockDialView: View {
                 )
                 .frame(width: 42, height: 42)
 
-            // Subtle inner glow rim around the dial
             Circle()
                 .stroke(Color.white.opacity(0.22), lineWidth: 1.1)
                 .frame(width: 45, height: 45)
 
-            // 12 crisp clock ticks overlaid so both filled & elapsed regions read as a real clock dial
             ForEach(0..<12, id: \.self) { i in
                 let major = (i % 3 == 0)
                 Rectangle()
@@ -116,7 +160,6 @@ private struct AnalogClockDialView: View {
                     .rotationEffect(.degrees(Double(i) * 30.0))
             }
 
-            // Static 12 o'clock origin hairline when partially elapsed so start boundary is crisp
             if sweepDegrees > 0.5 && sweepDegrees < 359.5 {
                 Rectangle()
                     .fill(Color.white.opacity(0.38))
@@ -124,7 +167,6 @@ private struct AnalogClockDialView: View {
                     .offset(y: -10.25)
             }
 
-            // Crisp bright receding edge pointer at current remaining angle
             if sweepDegrees > 0.5 {
                 RoundedRectangle(cornerRadius: 1)
                     .fill(Color.white)
@@ -134,14 +176,12 @@ private struct AnalogClockDialView: View {
                     .shadow(color: Color.black.opacity(0.45), radius: 1.5)
             }
 
-            // Center pivot pin
             Circle()
                 .fill(Color.white)
                 .frame(width: 5.5, height: 5.5)
                 .overlay(Circle().stroke(Color(red: 0.08, green: 0.10, blue: 0.15), lineWidth: 1.2))
                 .shadow(color: Color.black.opacity(0.35), radius: 1.5)
 
-            // Compact vector pet / state badge tucked neatly at outer bottom-right
             ZStack {
                 Circle()
                     .fill(Color(red: 0.09, green: 0.12, blue: 0.18))
@@ -167,27 +207,8 @@ private struct PetHUDView: View {
     let onSceneNudgeAccepted: (WorkspaceSceneNudge) -> Void
     let onSceneNudgeDismissed: (WorkspaceSceneNudge) -> Void
 
-    private var petColor: Color {
-        switch model.mood {
-        case .focused: return Color(red: 0.24, green: 0.86, blue: 0.65)
-        case .warning15s: return Color(red: 0.99, green: 0.54, blue: 0.20)
-        case .breaking: return Color(red: 0.36, green: 0.70, blue: 1.0)
-        case .meetingPaused: return Color(red: 0.68, green: 0.56, blue: 0.98)
-        case .awayPaused: return Color(red: 0.56, green: 0.64, blue: 0.75)
-        case .postureAlert: return Color(red: 0.98, green: 0.40, blue: 0.42)
-        }
-    }
-
-    private var petSecondaryColor: Color {
-        switch model.mood {
-        case .focused: return Color(red: 0.09, green: 0.62, blue: 0.48)
-        case .warning15s: return Color(red: 0.88, green: 0.26, blue: 0.18)
-        case .breaking: return Color(red: 0.18, green: 0.46, blue: 0.88)
-        case .meetingPaused: return Color(red: 0.48, green: 0.36, blue: 0.82)
-        case .awayPaused: return Color(red: 0.38, green: 0.46, blue: 0.58)
-        case .postureAlert: return Color(red: 0.80, green: 0.22, blue: 0.28)
-        }
-    }
+    private var petColor: Color { model.accentColor }
+    private var petSecondaryColor: Color { model.secondaryAccentColor }
 
     private var petSymbol: String {
         switch model.mood {
@@ -200,7 +221,15 @@ private struct PetHUDView: View {
         }
     }
 
+    private var capsuleMetrics: PetHUDCapsuleMetrics {
+        model.currentMetrics()
+    }
+
     var body: some View {
+        let metrics = capsuleMetrics
+        let capsuleWidth = CGFloat(metrics.capsuleWidth)
+        let textColumnWidth = CGFloat(metrics.textColumnWidth)
+
         VStack(alignment: .trailing, spacing: 6) {
             Spacer(minLength: 0)
 
@@ -372,7 +401,7 @@ private struct PetHUDView: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // High-contrast clock-style Pomodoro pet capsule (guaranteed fixed width & height)
+            // High-contrast adaptive-width clock-style Pomodoro pet capsule
             HStack(spacing: 11) {
                 AnalogClockDialView(
                     remainingFraction: model.remainingFraction,
@@ -392,18 +421,18 @@ private struct PetHUDView: View {
                         Circle()
                             .fill(petColor)
                             .frame(width: 6, height: 6)
-                        Text("\(model.statusLabel) · \(model.taskTag)")
+                        Text(PetHUDAdaptiveLayout.subtitleText(statusLabel: model.statusLabel, taskTag: model.taskTag))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(Color(red: 0.80, green: 0.85, blue: 0.92))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
                 }
-                .frame(minWidth: 118, maxWidth: 136, alignment: .leading)
+                .frame(width: textColumnWidth, alignment: .leading)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .frame(width: 212, height: 64, alignment: .leading)
+            .frame(width: capsuleWidth, height: CGFloat(PetHUDAdaptiveLayout.capsuleHeight), alignment: .leading)
             .background(
                 LinearGradient(
                     colors: [
@@ -428,7 +457,7 @@ private struct PetHUDView: View {
             )
             .shadow(color: Color.black.opacity(0.32), radius: 7, y: 3)
 
-            // Compact daily full-45m focus cycles badge tucked cleanly below the clock dial
+            // Compact daily full-45m focus cycles badge aligned cleanly beneath the clock dial
             HStack(spacing: 0) {
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark.circle.fill")
@@ -452,11 +481,143 @@ private struct PetHUDView: View {
                 Spacer(minLength: 0)
             }
             .padding(.leading, 8)
-            .frame(width: 212, alignment: .leading)
+            .frame(width: capsuleWidth, alignment: .leading)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .frame(width: panelWidth, height: panelHeight, alignment: .bottomTrailing)
+    }
+}
+
+private final class PetHUDHoverModel: ObservableObject {
+    @Published var content: PetHUDHoverContent
+    @Published var accentColor: Color
+    @Published var targetWidth: CGFloat
+
+    init(content: PetHUDHoverContent, accentColor: Color, targetWidth: CGFloat) {
+        self.content = content
+        self.accentColor = accentColor
+        self.targetWidth = targetWidth
+    }
+}
+
+/// Untruncated, focus-free hover detail card displaying full task tag, timing, Memory Hub metadata, and daily cycles.
+private struct PetHUDHoverDetailView: View {
+    @ObservedObject var hoverModel: PetHUDHoverModel
+    static let shadowInset: CGFloat = 6
+
+    var body: some View {
+        let content = hoverModel.content
+        let accent = hoverModel.accentColor
+
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 6.5, height: 6.5)
+                Text(content.statusTimeLine)
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundColor(Color(red: 0.80, green: 0.87, blue: 0.96))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(content.fullTaskTag)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white)
+                .lineSpacing(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let canonicalTitle = content.canonicalTitle {
+                Text(canonicalTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Color(red: 0.72, green: 0.80, blue: 0.91))
+                    .lineSpacing(1.5)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if content.projectName != nil || content.nextStep != nil {
+                Rectangle()
+                    .fill(Color.white.opacity(0.11))
+                    .frame(height: 0.8)
+                    .padding(.vertical, 1)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let projectName = content.projectName {
+                        HStack(alignment: .top, spacing: 5) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(accent.opacity(0.92))
+                                .padding(.top, 2)
+                            Text("项目：\(projectName)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(Color(red: 0.84, green: 0.90, blue: 0.97))
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if let nextStep = content.nextStep {
+                        HStack(alignment: .top, spacing: 5) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(Color(red: 0.56, green: 0.82, blue: 1.0))
+                                .padding(.top, 2)
+                            Text("下一步：\(nextStep)")
+                                .font(.system(size: 11, weight: .regular))
+                                .foregroundColor(Color(red: 0.77, green: 0.84, blue: 0.93))
+                                .lineSpacing(1.5)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.09))
+                .frame(height: 0.8)
+                .padding(.top, 1)
+
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(accent)
+                Text(content.cyclesLine)
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(Color(red: 0.82, green: 0.87, blue: 0.95))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(width: hoverModel.targetWidth, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.08, green: 0.11, blue: 0.17).opacity(0.96),
+                    Color(red: 0.12, green: 0.16, blue: 0.24).opacity(0.96)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [accent.opacity(0.55), Color.white.opacity(0.16)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
+        )
+        .shadow(color: Color.black.opacity(0.36), radius: 7, y: 3)
+        .padding(Self.shadowInset)
     }
 }
 
@@ -466,27 +627,106 @@ private final class NonActivatingPetPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Click-through, non-activating hover popover panel so mouse events never flicker or steal focus.
+private final class NonActivatingHoverPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 /// Custom NSHostingView that allows effortless dragging from anywhere on the clock capsule
-/// even inside a non-activating borderless NSPanel, plus reliable AppKit right-click menu.
+/// even inside a non-activating borderless NSPanel, plus reliable AppKit right-click menu
+/// and activeAlways NSTrackingArea hover detection over the main card.
 private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
     var shouldPassClickToSwiftUI: ((NSPoint) -> Bool)?
     var buildContextMenu: (() -> NSMenu)?
+    var onMainCardHoverChanged: ((Bool) -> Void)?
+    var onInteractionStarted: (() -> Void)?
+    var onDragStateChanged: ((Bool) -> Void)?
+    var mainCardWidth: CGFloat = CGFloat(PetHUDAdaptiveLayout.minCapsuleWidth)
+
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isHoveringMainCard: Bool = false
 
     override var mouseDownCanMoveWindow: Bool { true }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    func mainCardLocalRect() -> NSRect {
+        let rightInset: CGFloat = 8
+        let bottomInset: CGFloat = 6
+        let mainCardHeight: CGFloat = 88 // 64pt clock capsule + 6pt gap + 18pt cycle badge
+        let width = min(bounds.width - rightInset * 2, mainCardWidth)
+        let x = max(rightInset, bounds.width - rightInset - width)
+        return NSRect(x: x, y: bottomInset, width: max(0, width), height: mainCardHeight)
+    }
+
+    private func updateHoverState(for event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let inside = mainCardLocalRect().contains(pt)
+        if inside != isHoveringMainCard {
+            isHoveringMainCard = inside
+            onMainCardHoverChanged?(inside)
+        }
+    }
+
+    func resetHoverState() {
+        isHoveringMainCard = false
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        updateHoverState(for: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updateHoverState(for: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        if isHoveringMainCard {
+            isHoveringMainCard = false
+            onMainCardHoverChanged?(false)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        isHoveringMainCard = false
+        onInteractionStarted?()
+
         let pt = convert(event.locationInWindow, from: nil)
         if shouldPassClickToSwiftUI?(pt) == true {
             super.mouseDown(with: event)
             return
         }
+        onDragStateChanged?(true)
+        defer { onDragStateChanged?(false) }
         window?.performDrag(with: event)
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        isHoveringMainCard = false
+        onInteractionStarted?()
+
         if let menu = buildContextMenu?() {
+            onDragStateChanged?(true)
+            defer { onDragStateChanged?(false) }
             NSMenu.popUpContextMenu(menu, with: event, for: self)
         } else {
             super.rightMouseDown(with: event)
@@ -498,6 +738,14 @@ final class PetHUDController: NSObject {
     let model = PetHUDModel()
     private var panel: NonActivatingPetPanel?
     private var hostingView: DraggablePetHostingView?
+    private var hoverPanel: NonActivatingHoverPanel?
+    private var hoverHostingView: NSHostingView<PetHUDHoverDetailView>?
+    private var hoverModel: PetHUDHoverModel?
+    private var hoverShowWorkItem: DispatchWorkItem?
+    private var hoverAnimationToken: UInt64 = 0
+    private var isHoverPopoverVisible: Bool = false
+    private var isDraggingPanel: Bool = false
+    private var isProgrammaticFrameUpdate: Bool = false
     private var bubbleTimer: Timer?
     private var handoffTimer: Timer?
     private var sceneNudgeTimer: Timer?
@@ -506,36 +754,13 @@ final class PetHUDController: NSObject {
     private var isHiddenState: Bool = false
     private var lastPanelSize: CGSize = .zero
 
-    private var compactSize: CGSize {
-        let m = WindowGeometry.petHUDLayout(expanded: false)
-        return CGSize(width: m.width, height: m.height)
-    }
-
-    private var expandedSize: CGSize {
-        let m = WindowGeometry.petHUDLayout(expanded: true)
-        return CGSize(width: m.width, height: m.height)
+    private var currentPanelMetrics: PetHUDCapsuleMetrics {
+        model.currentMetrics()
     }
 
     private var currentPanelSize: CGSize {
-        let hasBubble = (model.bubbleText != nil)
-        let hasSnooze = model.showWarningSnooze
-        let hasHandoff = (model.resumeHandoffCard != nil && !hasSnooze)
-        let hasSceneNudge = (model.sceneNudge != nil && !hasSnooze && !hasHandoff)
-
-        if hasHandoff {
-            let width = max(expandedSize.width, 268)
-            let height = max(expandedSize.height, hasBubble ? 264 : 216)
-            return CGSize(width: width, height: height)
-        }
-        if hasSceneNudge {
-            let width = max(expandedSize.width, 264)
-            let height = max(expandedSize.height, hasBubble ? 248 : 202)
-            return CGSize(width: width, height: height)
-        }
-        if hasBubble || hasSnooze {
-            return expandedSize
-        }
-        return compactSize
+        let m = currentPanelMetrics
+        return CGSize(width: m.panelWidth, height: m.panelHeight)
     }
 
     var onSnooze15m: (() -> Void)?
@@ -548,6 +773,100 @@ final class PetHUDController: NSObject {
     var onOpenPreferences: (() -> Void)?
     var onPositionChanged: ((CGPoint) -> Void)?
 
+    deinit {
+        bubbleTimer?.invalidate()
+        handoffTimer?.invalidate()
+        sceneNudgeTimer?.invalidate()
+        hoverShowWorkItem?.cancel()
+        moveSaveWorkItem?.cancel()
+        if let moveObserver {
+            NotificationCenter.default.removeObserver(moveObserver)
+        }
+        hoverPanel?.orderOut(nil)
+    }
+
+    /// Lightweight optional metadata setter for Memory Hub authoritative task context.
+    func setTaskMetadata(_ metadata: PetHUDTaskMetadata?) {
+        let normalized = (metadata?.isEmpty == true) ? nil : metadata
+        guard model.taskMetadata != normalized else { return }
+        model.taskMetadata = normalized
+        refreshHoverPopoverIfVisible()
+    }
+
+    /// Convenience overload accepting a Memory Hub active task candidate directly.
+    func setTaskMetadata(from candidate: MemoryHubTaskCandidate?) {
+        setTaskMetadata(candidate.map { PetHUDTaskMetadata(from: $0) })
+    }
+
+    /// Backward-compatible unified state updater; all parameters are optional with defaults.
+    func update(
+        mood: PetMood? = nil,
+        countdownText: String? = nil,
+        remainingFraction: Double? = nil,
+        statusLabel: String? = nil,
+        taskTag: String? = nil,
+        todayFullFocusCycles: Int? = nil,
+        manualDND: Bool? = nil,
+        showWarningSnooze: Bool? = nil,
+        isElapsedTime: Bool? = nil,
+        taskMetadata: PetHUDTaskMetadata? = nil,
+        updateTaskMetadata: Bool = false
+    ) {
+        var needsLayoutSync = false
+        var needsHoverRefresh = false
+
+        if let mood, model.mood != mood {
+            model.mood = mood
+            needsHoverRefresh = true
+        }
+        if let countdownText, model.countdownText != countdownText {
+            model.countdownText = countdownText
+            needsHoverRefresh = true
+        }
+        if let remainingFraction, abs(model.remainingFraction - remainingFraction) > 0.0005 {
+            model.remainingFraction = remainingFraction
+        }
+        if let statusLabel, model.statusLabel != statusLabel {
+            model.statusLabel = statusLabel
+            needsLayoutSync = true
+            needsHoverRefresh = true
+        }
+        if let taskTag, model.taskTag != taskTag {
+            model.taskTag = taskTag
+            needsLayoutSync = true
+            needsHoverRefresh = true
+        }
+        if let todayFullFocusCycles, model.todayFullFocusCycles != todayFullFocusCycles {
+            model.todayFullFocusCycles = todayFullFocusCycles
+            needsHoverRefresh = true
+        }
+        if let manualDND, model.manualDND != manualDND {
+            model.manualDND = manualDND
+        }
+        if let showWarningSnooze, model.showWarningSnooze != showWarningSnooze {
+            model.showWarningSnooze = showWarningSnooze
+            needsLayoutSync = true
+        }
+        if let isElapsedTime, model.isElapsedTime != isElapsedTime {
+            model.isElapsedTime = isElapsedTime
+            needsHoverRefresh = true
+        }
+        if updateTaskMetadata {
+            let normalized = (taskMetadata?.isEmpty == true) ? nil : taskMetadata
+            if model.taskMetadata != normalized {
+                model.taskMetadata = normalized
+                needsHoverRefresh = true
+            }
+        }
+
+        if needsLayoutSync {
+            syncPanelLayoutIfNeeded()
+        }
+        if needsHoverRefresh {
+            refreshHoverPopoverIfVisible()
+        }
+    }
+
     func show(savedOrigin: CGPoint?) {
         if let panel {
             if !panel.isVisible && !isHiddenState {
@@ -555,17 +874,17 @@ final class PetHUDController: NSObject {
             }
             return
         }
-        let size = currentPanelSize
+        let metrics = currentPanelMetrics
+        let size = CGSize(width: metrics.panelWidth, height: metrics.panelHeight)
         lastPanelSize = size
         let view = makeView(size: size)
         let hosting = DraggablePetHostingView(rootView: view)
         hosting.sizingOptions = []
+        hosting.mainCardWidth = CGFloat(metrics.capsuleWidth)
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]
         hosting.shouldPassClickToSwiftUI = { [weak self] localPoint in
             guard let self else { return false }
-            // Bottom 96pt is the clock capsule + cycle badge (always draggable);
-            // upper area contains interactive Snooze, Resume Handoff, or Scene Nudge card actions.
             let hasInteractiveUpperCard = self.model.showWarningSnooze
                 || self.model.resumeHandoffCard != nil
                 || self.model.sceneNudge != nil
@@ -573,6 +892,18 @@ final class PetHUDController: NSObject {
         }
         hosting.buildContextMenu = { [weak self] in
             self?.makeContextMenu() ?? NSMenu()
+        }
+        hosting.onMainCardHoverChanged = { [weak self] hovering in
+            self?.handleMainCardHoverChanged(hovering)
+        }
+        hosting.onInteractionStarted = { [weak self] in
+            self?.hideHoverPopover(animated: false)
+        }
+        hosting.onDragStateChanged = { [weak self] active in
+            self?.isDraggingPanel = active
+            if active {
+                self?.hideHoverPopover(animated: false)
+            }
         }
 
         let p = NonActivatingPetPanel(
@@ -592,7 +923,9 @@ final class PetHUDController: NSObject {
         p.setContentSize(size)
 
         let safeOrigin = computeSafeOrigin(savedOrigin, panelSize: size)
+        isProgrammaticFrameUpdate = true
         p.setFrame(NSRect(origin: safeOrigin, size: size), display: true)
+        isProgrammaticFrameUpdate = false
 
         moveObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification,
@@ -600,6 +933,10 @@ final class PetHUDController: NSObject {
             queue: .main
         ) { [weak self, weak p] _ in
             guard let self, let origin = p?.frame.origin else { return }
+            if self.isProgrammaticFrameUpdate {
+                return
+            }
+            self.hideHoverPopover(animated: false)
             self.moveSaveWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 self?.onPositionChanged?(origin)
@@ -614,24 +951,47 @@ final class PetHUDController: NSObject {
         self.panel = p
     }
 
-    /// Keep panel tight around the clock capsule when idle, and expand upward seamlessly when showing bubble/snooze/handoff.
+    /// Keep panel tight around the adaptive clock capsule when idle, and expand smoothly for wider tags or upper cards.
     func syncPanelLayoutIfNeeded() {
         guard let panel, let hostingView else { return }
-        let newSize = currentPanelSize
+        let metrics = currentPanelMetrics
+        let newSize = CGSize(width: metrics.panelWidth, height: metrics.panelHeight)
+        hostingView.mainCardWidth = CGFloat(metrics.capsuleWidth)
+
         guard abs(newSize.width - lastPanelSize.width) > 0.5 || abs(newSize.height - lastPanelSize.height) > 0.5 else {
             return
         }
         lastPanelSize = newSize
         let oldFrame = panel.frame
-        // Anchor bottom-right corner so the clock capsule never jumps when cards appear/disappear
-        let newOrigin = CGPoint(
-            x: oldFrame.maxX - newSize.width,
-            y: oldFrame.minY
+        let oldRect = WMRect(
+            x: Int(round(oldFrame.origin.x)),
+            y: Int(round(oldFrame.origin.y)),
+            w: Int(round(oldFrame.size.width)),
+            h: Int(round(oldFrame.size.height))
         )
-        let clampedOrigin = computeSafeOrigin(newOrigin, panelSize: newSize)
+        let (vfs, primaryRect) = currentScreenVisibleFrames()
+        let clamped: CGPoint
+        if let primaryRect {
+            let safe = PetHUDAdaptiveLayout.resizedPanelOrigin(
+                oldFrame: oldRect,
+                newSize: (w: Int(round(newSize.width)), h: Int(round(newSize.height))),
+                visibleFrames: vfs,
+                primaryFrame: primaryRect
+            )
+            clamped = CGPoint(x: safe.x, y: safe.y)
+        } else {
+            clamped = CGPoint(x: oldFrame.maxX - newSize.width, y: oldFrame.minY)
+        }
+
+        isProgrammaticFrameUpdate = true
         hostingView.rootView = makeView(size: newSize)
         hostingView.frame = NSRect(origin: .zero, size: newSize)
-        panel.setFrame(NSRect(origin: clampedOrigin, size: newSize), display: true)
+        panel.setFrame(NSRect(origin: clamped, size: newSize), display: true)
+        isProgrammaticFrameUpdate = false
+
+        if isHoverPopoverVisible {
+            refreshHoverPopoverIfVisible()
+        }
     }
 
     private func makeView(size: CGSize) -> PetHUDView {
@@ -639,17 +999,24 @@ final class PetHUDController: NSObject {
             model: model,
             panelWidth: size.width,
             panelHeight: size.height,
-            onSnooze15m: { [weak self] in self?.onSnooze15m?() },
+            onSnooze15m: { [weak self] in
+                self?.hideHoverPopover(animated: false)
+                self?.onSnooze15m?()
+            },
             onResumeHandoffTapped: { [weak self] card in
+                self?.hideHoverPopover(animated: false)
                 self?.handleResumeHandoffTapped(card)
             },
             onResumeHandoffDismissed: { [weak self] card in
+                self?.hideHoverPopover(animated: false)
                 self?.dismissResumeHandoff(reason: "dismissed", notify: true, expectedCard: card)
             },
             onSceneNudgeAccepted: { [weak self] nudge in
+                self?.hideHoverPopover(animated: false)
                 self?.handleSceneNudgeAccepted(nudge)
             },
             onSceneNudgeDismissed: { [weak self] nudge in
+                self?.hideHoverPopover(animated: false)
                 self?.dismissSceneNudge(reason: "dismissed", notify: true, expectedNudge: nudge)
             }
         )
@@ -676,6 +1043,7 @@ final class PetHUDController: NSObject {
     }
 
     private func makeContextMenu() -> NSMenu {
+        hideHoverPopover(animated: false)
         let menu = NSMenu()
         let tagItem = NSMenuItem(title: "切换任务标签…", action: #selector(handleOpenTagEditor), keyEquivalent: "")
         tagItem.target = self
@@ -694,24 +1062,38 @@ final class PetHUDController: NSObject {
         return menu
     }
 
-    @objc private func handleOpenTagEditor() { onOpenTagEditor?() }
-    @objc private func handleToggleDND() { onToggleDND?() }
-    @objc private func handleOpenPreferences() { onOpenPreferences?() }
+    @objc private func handleOpenTagEditor() {
+        hideHoverPopover(animated: false)
+        onOpenTagEditor?()
+    }
+
+    @objc private func handleToggleDND() {
+        hideHoverPopover(animated: false)
+        onToggleDND?()
+    }
+
+    @objc private func handleOpenPreferences() {
+        hideHoverPopover(animated: false)
+        onOpenPreferences?()
+    }
 
     /// Re-clamp pet position onto a connected display when monitors are plugged/unplugged.
     func reconcileScreenBounds() {
         guard let panel else { return }
+        hideHoverPopover(animated: false)
         let cur = panel.frame.origin
         let safe = computeSafeOrigin(cur, panelSize: currentPanelSize)
         if abs(safe.x - cur.x) > 1 || abs(safe.y - cur.y) > 1 {
+            isProgrammaticFrameUpdate = true
             panel.setFrameOrigin(safe)
+            isProgrammaticFrameUpdate = false
         }
     }
 
-    private func computeSafeOrigin(_ origin: CGPoint?, panelSize: CGSize) -> CGPoint {
+    private func currentScreenVisibleFrames() -> (frames: [WMRect], primary: WMRect?) {
         let screens = NSScreen.screens
         guard let primary = screens.first else {
-            return origin ?? CGPoint(x: 100, y: 100)
+            return ([], nil)
         }
         let vfs = screens.map { s -> WMRect in
             let vf = s.visibleFrame
@@ -729,6 +1111,14 @@ final class PetHUDController: NSObject {
             w: Int(round(pvf.size.width)),
             h: Int(round(pvf.size.height))
         )
+        return (vfs, primaryRect)
+    }
+
+    private func computeSafeOrigin(_ origin: CGPoint?, panelSize: CGSize) -> CGPoint {
+        let (vfs, primaryRect) = currentScreenVisibleFrames()
+        guard let primaryRect else {
+            return origin ?? CGPoint(x: 100, y: 100)
+        }
         let candidate = origin.map { (x: Int(round($0.x)), y: Int(round($0.y))) }
         let safe = WindowGeometry.safePanelOrigin(
             origin: candidate,
@@ -744,6 +1134,8 @@ final class PetHUDController: NSObject {
         guard let panel else { return }
         if hidden {
             isHiddenState = true
+            hideHoverPopover(animated: false)
+            hostingView?.resetHoverState()
             if panel.isVisible {
                 panel.orderOut(nil)
             }
@@ -772,6 +1164,7 @@ final class PetHUDController: NSObject {
     ) {
         handoffTimer?.invalidate()
         handoffTimer = nil
+        hideHoverPopover(animated: false)
         withAnimation(.easeInOut(duration: 0.22)) {
             model.resumeHandoffCard = card
         }
@@ -808,6 +1201,7 @@ final class PetHUDController: NSObject {
     func showSceneNudge(_ nudge: WorkspaceSceneNudge, duration: TimeInterval = 16.0) {
         sceneNudgeTimer?.invalidate()
         sceneNudgeTimer = nil
+        hideHoverPopover(animated: false)
         withAnimation(.easeInOut(duration: 0.22)) {
             model.sceneNudge = nudge
         }
@@ -839,5 +1233,224 @@ final class PetHUDController: NSObject {
         if notify {
             onSceneNudgeDismissed?(active, reason)
         }
+    }
+
+    // MARK: - Focus-Free Hover Detail Popover Panel
+
+    /// Refreshes hover popover text and position when live countdown/metadata updates during hover.
+    func refreshHoverPopoverIfVisible() {
+        guard isHoverPopoverVisible,
+              let panel,
+              panel.isVisible,
+              !isHiddenState,
+              !isDraggingPanel else {
+            return
+        }
+        guard isMouseCurrentlyOverMainCard() else {
+            hideHoverPopover(animated: true)
+            return
+        }
+        updateHoverPopoverContentAndFrame(reposition: true)
+    }
+
+    private func handleMainCardHoverChanged(_ hovering: Bool) {
+        hoverShowWorkItem?.cancel()
+        hoverShowWorkItem = nil
+
+        guard hovering else {
+            hideHoverPopover(animated: true)
+            return
+        }
+        guard !isHiddenState, !isDraggingPanel, panel?.isVisible == true else {
+            return
+        }
+        if isHoverPopoverVisible {
+            refreshHoverPopoverIfVisible()
+            return
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.presentHoverPopoverIfStillHovering()
+        }
+        hoverShowWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + PetHUDHoverLayout.hoverShowDelaySeconds,
+            execute: work
+        )
+    }
+
+    private func isMouseCurrentlyOverMainCard() -> Bool {
+        guard let panel, let hostingView, panel.isVisible else { return false }
+        let localRect = hostingView.mainCardLocalRect()
+        let screenRect = NSRect(
+            x: panel.frame.origin.x + localRect.origin.x,
+            y: panel.frame.origin.y + localRect.origin.y,
+            width: localRect.size.width,
+            height: localRect.size.height
+        )
+        return screenRect.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
+    }
+
+    private func ensureHoverPanel(content: PetHUDHoverContent, targetWidth: CGFloat) -> NonActivatingHoverPanel {
+        if let hoverPanel, let hoverModel {
+            hoverModel.content = content
+            hoverModel.accentColor = model.accentColor
+            hoverModel.targetWidth = targetWidth
+            return hoverPanel
+        }
+
+        let hm = PetHUDHoverModel(
+            content: content,
+            accentColor: model.accentColor,
+            targetWidth: targetWidth
+        )
+        let hv = NSHostingView(rootView: PetHUDHoverDetailView(hoverModel: hm))
+        hv.sizingOptions = []
+
+        let p = NonActivatingHoverPanel(
+            contentRect: NSRect(x: 0, y: 0, width: targetWidth + PetHUDHoverDetailView.shadowInset * 2, height: 120),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.contentView = hv
+        p.alphaValue = 0
+
+        self.hoverModel = hm
+        self.hoverHostingView = hv
+        self.hoverPanel = p
+        return p
+    }
+
+    private func computeHoverAnchorRect() -> WMRect? {
+        guard let panel, let hostingView else { return nil }
+        let mainRect = hostingView.mainCardLocalRect()
+        let hasUpperOverlay = (model.bubbleText != nil)
+            || model.showWarningSnooze
+            || (model.resumeHandoffCard != nil)
+            || (model.sceneNudge != nil)
+
+        if hasUpperOverlay {
+            // Avoid overlapping visible upper bubble/handoff/snooze/nudge cards.
+            return WMRect(
+                x: Int(round(panel.frame.origin.x + 8)),
+                y: Int(round(panel.frame.origin.y + mainRect.origin.y)),
+                w: max(120, Int(round(panel.frame.size.width - 16))),
+                h: max(88, Int(round(panel.frame.size.height - 12)))
+            )
+        }
+        return WMRect(
+            x: Int(round(panel.frame.origin.x + mainRect.origin.x)),
+            y: Int(round(panel.frame.origin.y + mainRect.origin.y)),
+            w: max(120, Int(round(mainRect.size.width))),
+            h: max(80, Int(round(mainRect.size.height)))
+        )
+    }
+
+    @discardableResult
+    private func updateHoverPopoverContentAndFrame(reposition: Bool) -> NonActivatingHoverPanel? {
+        guard let anchorRect = computeHoverAnchorRect() else { return nil }
+        let content = model.makeHoverContent()
+        let estimated = PetHUDHoverLayout.estimatedPopoverSize(for: content)
+        let cardWidth = CGFloat(estimated.w)
+        let hp = ensureHoverPanel(content: content, targetWidth: cardWidth)
+
+        if let hoverHostingView {
+            hoverHostingView.layoutSubtreeIfNeeded()
+        }
+        let inset = PetHUDHoverDetailView.shadowInset
+        let measuredHeight = hoverHostingView?.fittingSize.height ?? 0
+        let totalWidth = Int(ceil(cardWidth + inset * 2))
+        let totalHeight = max(
+            estimated.h + Int(ceil(inset * 2)),
+            Int(ceil(measuredHeight))
+        )
+
+        if reposition {
+            let (vfs, primaryRect) = currentScreenVisibleFrames()
+            let placement: PetHUDHoverPlacement
+            if let primaryRect {
+                placement = PetHUDHoverLayout.computePlacement(
+                    anchorRect: anchorRect,
+                    popoverSize: (w: totalWidth, h: totalHeight),
+                    visibleFrames: vfs,
+                    primaryFrame: primaryRect,
+                    gap: max(2, PetHUDHoverLayout.defaultGap - Int(inset))
+                )
+            } else {
+                placement = PetHUDHoverPlacement(
+                    frame: WMRect(
+                        x: anchorRect.centerX - totalWidth / 2,
+                        y: anchorRect.maxY + 2,
+                        w: totalWidth,
+                        h: totalHeight
+                    ),
+                    edge: .above
+                )
+            }
+            let targetFrame = NSRect(
+                x: placement.frame.x,
+                y: placement.frame.y,
+                width: placement.frame.w,
+                height: placement.frame.h
+            )
+            hoverHostingView?.frame = NSRect(origin: .zero, size: targetFrame.size)
+            hp.setFrame(targetFrame, display: true)
+        }
+        return hp
+    }
+
+    private func presentHoverPopoverIfStillHovering() {
+        guard !isHiddenState,
+              !isDraggingPanel,
+              panel?.isVisible == true,
+              isMouseCurrentlyOverMainCard() else {
+            return
+        }
+        guard let hp = updateHoverPopoverContentAndFrame(reposition: true) else { return }
+
+        hoverAnimationToken &+= 1
+        isHoverPopoverVisible = true
+        hp.alphaValue = 0
+        hp.orderFrontRegardless()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            hp.animator().alphaValue = 1.0
+        }
+    }
+
+    func hideHoverPopover(animated: Bool) {
+        hoverShowWorkItem?.cancel()
+        hoverShowWorkItem = nil
+        hoverAnimationToken &+= 1
+        let token = hoverAnimationToken
+        isHoverPopoverVisible = false
+
+        guard let hp = hoverPanel else { return }
+        if !animated || !hp.isVisible {
+            hp.alphaValue = 0
+            hp.orderOut(nil)
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.11
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            hp.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self, weak hp] in
+            DispatchQueue.main.async {
+                guard let self, let hp, self.hoverAnimationToken == token else { return }
+                hp.orderOut(nil)
+            }
+        })
     }
 }
