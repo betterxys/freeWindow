@@ -471,7 +471,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateAXTrustIfChanged(AccessibilityService.shared.isTrusted)
 
         let onAC = powerMonitor.refresh()
-        let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: camera.isSamplingActive)
+        let live = BusySignalService.shared.collect(
+            highFrequencyHardwareCheck: camera.isSamplingActive,
+            isSelfCameraSampling: camera.isSamplingActive,
+            extraDictationWhitelist: config.audioDictationWhitelist ?? []
+        )
         lastLiveSignals = live
 
         // B4/v2-F: Immediately stop camera hardware <= 1s whenever gate disallows sampling (mic/meeting/battery/lock/sleep/DND/away/break)
@@ -483,13 +487,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Log intent-level busy classifier transitions without flooding per-second logs
         if live.busyIntent != lastLoggedBusyIntent {
             if live.busyIntent != .idle {
-                logger.logFeature(
-                    .exposed(
-                        feature: .busyIntentClassifier,
-                        trigger: live.busyDecision.reason,
-                        context: "\(live.busyIntent.rawValue):\(PhaseStats.sanitizeAppName(live.frontmostAppName))"
-                    ),
-                    taskTag: config.currentTaskTag
+                var exposedPayload = FeatureTelemetryEvent.exposed(
+                    feature: .busyIntentClassifier,
+                    trigger: live.busyDecision.reason,
+                    context: "\(live.busyIntent.rawValue):\(PhaseStats.sanitizeAppName(live.frontmostAppName))"
+                ).payloadDictionary()
+                exposedPayload["mic_owners"] = live.busyDecision.micOwnersSummary
+                exposedPayload["audio_out_owners"] = live.busyDecision.audioOutOwnersSummary
+                logger.log(
+                    event: FeatureTelemetryEventKind.exposed.rawValue,
+                    taskTag: config.currentTaskTag,
+                    payload: exposedPayload
                 )
             }
             lastLoggedBusyIntent = live.busyIntent
@@ -538,7 +546,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             frontmostMeetingApp: live.frontmostMeetingApp,
             manualDND: manualDND,
             isDeepFlow: flowAssessment.isDeepFlow,
-            hasNaturalBreakpoint: flowAssessment.hasNaturalBreakpoint
+            hasNaturalBreakpoint: flowAssessment.hasNaturalBreakpoint,
+            voiceDictationActive: live.busyIntent == .voiceDictation
         )
 
         let events = engine.tick(nowWallTime: nowWall, signals: snap)
@@ -700,7 +709,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "reason": live.meetingReason ?? "unknown",
                     "front_app": PhaseStats.sanitizeAppName(live.frontmostAppName),
                     "work_elapsed_s": "\(Int(round(engine.workElapsed)))",
-                    "app_seconds": stats.compactAppSecondsJSON()
+                    "app_seconds": stats.compactAppSecondsJSON(),
+                    "mic_owners": live.busyDecision.micOwnersSummary,
+                    "audio_out_owners": live.busyDecision.audioOutOwnersSummary
                 ]
                 if live.micSustainedSeconds > 0 {
                     payload["mic_sustained_s"] = "\(Int(round(live.micSustainedSeconds)))"
@@ -1276,7 +1287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     completion(PostureCalibrationFeedback(baseline: nil, message: "内部错误", isError: true))
                     return
                 }
-                let live = BusySignalService.shared.collect(highFrequencyHardwareCheck: true)
+                let live = BusySignalService.shared.collect(
+                    highFrequencyHardwareCheck: true,
+                    isSelfCameraSampling: self.camera.isSamplingActive,
+                    extraDictationWhitelist: self.config.audioDictationWhitelist ?? []
+                )
                 self.lastLiveSignals = live
                 if live.shouldReleaseCameraImmediately {
                     completion(PostureCalibrationFeedback(

@@ -19,6 +19,8 @@ public struct AppConfig: Codable, Equatable {
     public var hindsightBaseURL: String?
     public var hindsightBank: String?
     public var hindsightRecallEnabled: Bool?
+    /// Optional extra bundle IDs / process names treated as `.dictationOrIME` audio owners (nil preserves defaults).
+    public var audioDictationWhitelist: [String]?
 
     public init(
         openAIBaseURL: String = "https://api.openai.com/v1",
@@ -36,7 +38,8 @@ public struct AppConfig: Codable, Equatable {
         petOriginY: Double? = nil,
         hindsightBaseURL: String? = nil,
         hindsightBank: String? = nil,
-        hindsightRecallEnabled: Bool? = nil
+        hindsightRecallEnabled: Bool? = nil,
+        audioDictationWhitelist: [String]? = nil
     ) {
         self.openAIBaseURL = openAIBaseURL
         self.openAIModel = openAIModel
@@ -54,6 +57,7 @@ public struct AppConfig: Codable, Equatable {
         self.hindsightBaseURL = hindsightBaseURL
         self.hindsightBank = hindsightBank
         self.hindsightRecallEnabled = hindsightRecallEnabled
+        self.audioDictationWhitelist = audioDictationWhitelist
     }
 
     public func toPomodoroSettings() -> AutoPomodoroSettings {

@@ -605,6 +605,7 @@ runFlowStateTests()
 runBreakHandoffTests()
 runWorkspaceOrchestratorTests()
 runBusyIntentClassifierTests()
+runAudioProcessInspectorTests()
 runMemoryIntegrationTests()
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
