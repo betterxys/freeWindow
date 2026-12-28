@@ -957,6 +957,41 @@ final class CycleIntentionCoordinator {
         return plan
     }
 
+    private func currentActiveFocusMetadata() -> (id: String?, title: String?, canonicalTitle: String?) {
+        if let active = stateMachine.currentActiveFocusIntention {
+            if let primary = active.selectedCandidates.first {
+                return (
+                    id: primary.taskID ?? primary.id,
+                    title: primary.shortLabel,
+                    canonicalTitle: primary.canonicalOriginalTitle
+                )
+            }
+            if let custom = active.customGoalText, !custom.isEmpty {
+                return (
+                    id: "custom:\(TaskTriageState.normalizeKey(custom))",
+                    title: custom,
+                    canonicalTitle: custom
+                )
+            }
+        }
+        let triage = taskTriageStore.loadState()
+        if let plan = triage.dailyPlan,
+           !plan.activeTaskWasCleared,
+           let activeID = plan.activeTaskID,
+           !activeID.isEmpty {
+            return (
+                id: activeID,
+                title: plan.activeTaskLabel,
+                canonicalTitle: plan.activeTaskLabel
+            )
+        }
+        let fallback = fallbackTaskTagProvider().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fallback.isEmpty && fallback != "常规专注" {
+            return (id: nil, title: fallback, canonicalTitle: fallback)
+        }
+        return (nil, nil, nil)
+    }
+
     private func refreshVisibleOverlay(nowDate: Date = Date(), preferredFocusID: String? = nil) {
         // Invalidate any stale in-flight background scan so it cannot overwrite the user's fresh action.
         asyncRefreshGeneration &+= 1
@@ -966,12 +1001,16 @@ final class CycleIntentionCoordinator {
         let state = taskTriageStore.loadState()
         let pinned = Set(state.pinnedIDs.map { TaskTriageState.normalizeKey($0) })
         let rules = taskRulesStore.loadRules()
+        let activeFocus = currentActiveFocusMetadata()
         overlayController.updateLiveState(
             formalTodos: dualPlan.formalTodos,
             recommendedCandidates: dualPlan.recommendedCandidates,
             pinnedIDs: pinned,
             savedRules: rules,
-            preferredFocusID: preferredFocusID
+            preferredFocusID: preferredFocusID,
+            activeFocusTaskID: activeFocus.id,
+            activeFocusTaskTitle: activeFocus.title,
+            activeFocusCanonicalTitle: activeFocus.canonicalTitle
         )
     }
 
@@ -982,7 +1021,7 @@ final class CycleIntentionCoordinator {
             self?.stateMachine.recordUserInteraction(at: Date().timeIntervalSince1970)
         }
 
-        overlayController.onSelectionConfirmed = { [weak self] selectedIDs, orderedTaskIDs, rememberRule in
+        let commitFocusSwitch: (IntentionCandidate, [String], Bool) -> Void = { [weak self] primaryCand, orderedTaskIDs, rememberRule in
             guard let self else { return }
             let nowDate = Date()
             let hour = Calendar.current.component(.hour, from: nowDate)
@@ -991,55 +1030,53 @@ final class CycleIntentionCoordinator {
                 return false
             }()
 
-            let activeCandidates = self.stateMachine.activeCandidates
-            let primaryCand = selectedIDs.first.flatMap { id in activeCandidates.first(where: { $0.id == id }) } ?? activeCandidates.first
-
+            let canonicalID = primaryCand.taskID ?? primaryCand.id
             if isMorning {
                 self.taskTriageStore.confirmMorningPlan(
                     orderedTaskIDs: orderedTaskIDs,
-                    activeTaskID: primaryCand?.taskID ?? primaryCand?.id,
-                    activeTaskLabel: primaryCand?.title,
+                    activeTaskID: canonicalID,
+                    activeTaskLabel: primaryCand.title,
                     seenHighPriorityIDs: self.lastPresentedHighPriorityIDs,
                     now: nowDate
                 )
                 _ = self.rhythmMemoryStore.morningTipForToday(date: nowDate, markShown: true)
                 self.logger.logFeature(
                     .acted(feature: .morningRhythmTip, action: "morning_planner_confirmed", latencySeconds: 0),
-                    taskTag: primaryCand?.shortLabel ?? self.fallbackTaskTagProvider(),
+                    taskTag: primaryCand.shortLabel,
                     now: nowDate
                 )
                 self.logger.log(
                     event: "morning_planner_confirmed",
-                    taskTag: primaryCand?.shortLabel ?? self.fallbackTaskTagProvider(),
+                    taskTag: primaryCand.shortLabel,
                     payload: [
                         "queue_count": "\(orderedTaskIDs.count)",
-                        "active_task_id": primaryCand?.taskID ?? primaryCand?.id ?? "",
+                        "active_task_id": canonicalID,
                     ],
                     now: nowDate
                 )
             } else {
                 self.taskTriageStore.setActiveTask(
-                    taskID: primaryCand?.taskID ?? primaryCand?.id,
-                    label: primaryCand?.title ?? self.fallbackTaskTagProvider(),
+                    taskID: canonicalID,
+                    label: primaryCand.title,
                     acknowledgeHighPriorityIDs: self.lastPresentedHighPriorityIDs,
                     now: nowDate
                 )
             }
 
-            if rememberRule, let picked = primaryCand {
+            if rememberRule {
                 self.saveWorkspaceRuleIfPossible(
                     signal: self.lastPresentedWorkspaceSignal,
-                    targetTaskID: picked.taskID ?? picked.id,
-                    targetTaskTitle: picked.title,
-                    targetTaskTag: picked.shortLabel,
-                    targetProject: picked.project,
+                    targetTaskID: canonicalID,
+                    targetTaskTitle: primaryCand.title,
+                    targetTaskTag: primaryCand.shortLabel,
+                    targetProject: primaryCand.project,
                     source: isMorning ? "morning_planner" : "cycle_change_card",
                     now: nowDate
                 )
             }
 
-            let actions = self.stateMachine.confirmSelection(
-                candidateIDs: selectedIDs,
+            let actions = self.stateMachine.switchFocus(
+                to: primaryCand,
                 at: nowDate.timeIntervalSince1970,
                 hour: hour,
                 fallbackTaskTag: self.fallbackTaskTagProvider(),
@@ -1048,6 +1085,22 @@ final class CycleIntentionCoordinator {
             self.apply(actions)
             self.onGateVisibilityChanged?()
             self.prewarmSnapshotInBackground(nowDate: nowDate)
+        }
+
+        overlayController.onSwitchToCandidate = commitFocusSwitch
+
+        overlayController.onSelectionConfirmed = { [weak self] selectedIDs, orderedTaskIDs, rememberRule in
+            guard let self else { return }
+            let visibleSnapshot = self.overlayController.currentVisibleSnapshot()
+            let pool = visibleSnapshot.formalTodos + visibleSnapshot.recommendedCandidates + self.stateMachine.activeCandidates
+            let primaryCand = selectedIDs.first.flatMap { targetID in
+                pool.first(where: { $0.id == targetID })
+                    ?? pool.first(where: {
+                        TaskTriageState.normalizeKey($0.taskID ?? $0.id) == TaskTriageState.normalizeKey(targetID)
+                    })
+            } ?? pool.first
+            guard let primaryCand else { return }
+            commitFocusSwitch(primaryCand, orderedTaskIDs, rememberRule)
         }
 
         overlayController.onPromoteAndStart = { [weak self] candidate, rememberRule in
@@ -1111,12 +1164,12 @@ final class CycleIntentionCoordinator {
                 now: nowDate
             )
 
-            let promotedID = dualPlan.formalTodos.first(where: {
+            let promotedCand = dualPlan.formalTodos.first(where: {
                 TaskTriageState.normalizeKey($0.taskID ?? $0.id) == TaskTriageState.normalizeKey(canonicalID)
-            })?.id ?? candidate.id
+            }) ?? candidate
 
-            let actions = self.stateMachine.confirmSelection(
-                candidateIDs: [promotedID],
+            let actions = self.stateMachine.switchFocus(
+                to: promotedCand,
                 at: nowDate.timeIntervalSince1970,
                 hour: hour,
                 fallbackTaskTag: self.fallbackTaskTagProvider(),
@@ -1124,6 +1177,7 @@ final class CycleIntentionCoordinator {
             )
             self.apply(actions)
             self.onGateVisibilityChanged?()
+            self.prewarmSnapshotInBackground(nowDate: nowDate)
         }
 
         overlayController.onKeepCurrentTask = { [weak self] activeTask in
@@ -1535,6 +1589,7 @@ final class CycleIntentionCoordinator {
                     )
                 }
 
+                let activeFocus = currentActiveFocusMetadata()
                 overlayController.show(
                     mode: mode,
                     formalTodos: snapshot.formalTodos,
@@ -1542,7 +1597,10 @@ final class CycleIntentionCoordinator {
                     defaultVisibleRecommendedCount: snapshot.defaultVisibleRecommendedCount,
                     pinnedIDs: snapshot.pinnedIDs,
                     suggestedRuleCondition: snapshot.suggestedRuleCondition,
-                    savedRules: snapshot.savedRules
+                    savedRules: snapshot.savedRules,
+                    activeFocusTaskID: activeFocus.id,
+                    activeFocusTaskTitle: activeFocus.title,
+                    activeFocusCanonicalTitle: activeFocus.canonicalTitle
                 )
 
             case .dismissOverlay:

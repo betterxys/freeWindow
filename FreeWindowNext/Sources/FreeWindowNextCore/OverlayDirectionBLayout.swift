@@ -476,3 +476,179 @@ public enum TaskBoardAsyncRefreshPolicy {
         return .applyInPlace
     }
 }
+
+// MARK: - Task Board Keyboard Policy (Enter strictly for New Task / Inline Edit; IME-Safe)
+
+public struct OverlayKeyboardContext: Equatable {
+    public let keyCode: UInt16
+    public let charactersLowercased: String
+    public let hasCommand: Bool
+    public let hasOption: Bool
+    public let hasControl: Bool
+    public let hasShift: Bool
+    public let isAddingTask: Bool
+    public let newTaskTitleTrimmedEmpty: Bool
+    public let isEditingInlineRow: Bool
+    public let isTextInputFirstResponder: Bool
+    public let hasMarkedText: Bool
+    public let isRulesDrawerExpanded: Bool
+    public let hasUndoBanner: Bool
+    public let isMorningPlanner: Bool
+    public let isFocusedInRecommended: Bool
+
+    public init(
+        keyCode: UInt16,
+        charactersLowercased: String = "",
+        hasCommand: Bool = false,
+        hasOption: Bool = false,
+        hasControl: Bool = false,
+        hasShift: Bool = false,
+        isAddingTask: Bool = false,
+        newTaskTitleTrimmedEmpty: Bool = true,
+        isEditingInlineRow: Bool = false,
+        isTextInputFirstResponder: Bool = false,
+        hasMarkedText: Bool = false,
+        isRulesDrawerExpanded: Bool = false,
+        hasUndoBanner: Bool = false,
+        isMorningPlanner: Bool = true,
+        isFocusedInRecommended: Bool = false
+    ) {
+        self.keyCode = keyCode
+        self.charactersLowercased = charactersLowercased
+        self.hasCommand = hasCommand
+        self.hasOption = hasOption
+        self.hasControl = hasControl
+        self.hasShift = hasShift
+        self.isAddingTask = isAddingTask
+        self.newTaskTitleTrimmedEmpty = newTaskTitleTrimmedEmpty
+        self.isEditingInlineRow = isEditingInlineRow
+        self.isTextInputFirstResponder = isTextInputFirstResponder
+        self.hasMarkedText = hasMarkedText
+        self.isRulesDrawerExpanded = isRulesDrawerExpanded
+        self.hasUndoBanner = hasUndoBanner
+        self.isMorningPlanner = isMorningPlanner
+        self.isFocusedInRecommended = isFocusedInRecommended
+    }
+}
+
+public enum OverlayKeyboardCommand: Equatable {
+    case passThroughToSystem
+    case undo
+    case openInlineAddTask
+    case submitInlineAddTask
+    case ignoreEmptyAddTaskEnter
+    case submitInlineEditRow
+    case cancelInlineEditRow
+    case exitInlineAddTask
+    case collapseRulesDrawer
+    case closeOverlay
+    case toggleInlineAddTask
+    case moveFocus(delta: Int)
+    case reorderFormal(delta: Int)
+    case promoteFocusedCandidate
+    case completeFocused
+    case snoozeFocused
+    case archiveFocused
+    case selectByIndex(Int)
+}
+
+/// Pure, testable keyboard routing policy for the Task Board overlay.
+/// Key invariants:
+/// - IME composition (`hasMarkedText == true`) ALWAYS passes straight through to the input method.
+/// - Return / Enter NEVER confirms/starts/switches an active task and NEVER promotes a recommended candidate.
+///   Instead, Return / Enter is dedicated exclusively to creating tasks (or saving an active inline edit).
+/// - Single-letter triage shortcuts (`A`/`E`/`H`/`X`/`1`–`8`) are strictly silent whenever any text input or add/edit state is active.
+/// - `Esc` while adding a task exits input mode first without closing the entire board.
+public enum OverlayKeyboardPolicy {
+    public static let keyCodeReturn: UInt16 = 36
+    public static let keyCodeKeypadEnter: UInt16 = 76
+    public static let keyCodeTab: UInt16 = 48
+    public static let keyCodeEscape: UInt16 = 53
+    public static let keyCodeUpArrow: UInt16 = 126
+    public static let keyCodeDownArrow: UInt16 = 125
+
+    public static func decide(_ ctx: OverlayKeyboardContext) -> OverlayKeyboardCommand {
+        // 1. IME composition protection: never hijack pinyin/Japanese/Korean selection Enter or Esc.
+        if ctx.hasMarkedText {
+            return .passThroughToSystem
+        }
+
+        // 2. Cmd+Z: 5-second Undo when banner is visible and user is not editing text.
+        let isAnyTextMode = ctx.isAddingTask || ctx.isEditingInlineRow || ctx.isTextInputFirstResponder
+        if ctx.hasCommand, !ctx.hasShift, !ctx.hasOption, !ctx.hasControl,
+           ctx.charactersLowercased == "z",
+           ctx.hasUndoBanner,
+           !isAnyTextMode {
+            return .undo
+        }
+
+        // 3. Option+Up / Option+Down: Formal checklist priority reorder (strictly outside text modes).
+        if ctx.hasOption, !ctx.hasCommand, !ctx.hasControl, !isAnyTextMode, ctx.isMorningPlanner {
+            if ctx.keyCode == keyCodeUpArrow { return .reorderFormal(delta: -1) }
+            if ctx.keyCode == keyCodeDownArrow { return .reorderFormal(delta: 1) }
+        }
+
+        // 4. Esc: tiered exit (inline edit -> inline add input -> rules drawer -> close board).
+        if ctx.keyCode == keyCodeEscape {
+            if ctx.isEditingInlineRow { return .cancelInlineEditRow }
+            if ctx.isAddingTask { return .exitInlineAddTask }
+            if ctx.isRulesDrawerExpanded { return .collapseRulesDrawer }
+            return .closeOverlay
+        }
+
+        // 5. Return / Enter: strictly dedicated to new-task creation (or saving an active inline edit).
+        // Never triggers start/switch/keep on an existing task and never promotes a recommended candidate.
+        if ctx.keyCode == keyCodeReturn || ctx.keyCode == keyCodeKeypadEnter {
+            if ctx.hasCommand || ctx.hasControl || ctx.hasOption {
+                return .passThroughToSystem
+            }
+            if ctx.isEditingInlineRow {
+                return .submitInlineEditRow
+            }
+            if ctx.isAddingTask {
+                return ctx.newTaskTitleTrimmedEmpty ? .ignoreEmptyAddTaskEnter : .submitInlineAddTask
+            }
+            if ctx.isTextInputFirstResponder {
+                return .passThroughToSystem
+            }
+            return .openInlineAddTask
+        }
+
+        // 6. Tab: smooth toggle between task list and inline add input (outside inline row edit).
+        if ctx.keyCode == keyCodeTab {
+            if ctx.isEditingInlineRow { return .passThroughToSystem }
+            return .toggleInlineAddTask
+        }
+
+        // 7. While any text input / add / edit mode is active, all list navigation & single-letter shortcuts stay silent.
+        if isAnyTextMode {
+            return .passThroughToSystem
+        }
+
+        // 8. List navigation arrows.
+        if ctx.keyCode == keyCodeUpArrow { return .moveFocus(delta: -1) }
+        if ctx.keyCode == keyCodeDownArrow { return .moveFocus(delta: 1) }
+
+        // 9. Single-letter triage shortcuts (no modifiers).
+        if ctx.hasCommand || ctx.hasControl || ctx.hasOption {
+            return .passThroughToSystem
+        }
+        switch ctx.charactersLowercased {
+        case "a":
+            return ctx.isFocusedInRecommended ? .promoteFocusedCandidate : .passThroughToSystem
+        case "e":
+            return .completeFocused
+        case "h":
+            return .snoozeFocused
+        case "x":
+            return .archiveFocused
+        case "1", "2", "3", "4", "5", "6", "7", "8":
+            if let digit = Int(ctx.charactersLowercased) {
+                return .selectByIndex(digit - 1)
+            }
+            return .passThroughToSystem
+        default:
+            return .passThroughToSystem
+        }
+    }
+}

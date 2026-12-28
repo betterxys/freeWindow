@@ -175,6 +175,20 @@ public final class CycleIntentionStateMachine {
         suspendedLockedIntention != nil
     }
 
+    /// Best known currently active concrete focus intention, including while the board is temporarily open mid-cycle.
+    public var currentActiveFocusIntention: LockedCycleIntention? {
+        if let active = lockedIntention, active.hasConcreteFocus {
+            return active
+        }
+        if let suspended = suspendedLockedIntention, suspended.hasConcreteFocus {
+            return suspended
+        }
+        if let last = lastLockedIntention, last.hasConcreteFocus {
+            return last
+        }
+        return nil
+    }
+
     public var activeCandidates: [IntentionCandidate] {
         if case .awaitingSelection(_, let candidates) = state {
             return candidates
@@ -688,7 +702,15 @@ public final class CycleIntentionStateMachine {
             uniqueIDs.append(id)
             if uniqueIDs.count >= config.maxSelections { break }
         }
-        let picked = uniqueIDs.compactMap { id in candidates.first(where: { $0.id == id }) }
+        let picked = uniqueIDs.compactMap { id -> IntentionCandidate? in
+            if let exact = candidates.first(where: { $0.id == id }) {
+                return exact
+            }
+            let norm = TaskTriageState.normalizeKey(id)
+            return candidates.first(where: {
+                TaskTriageState.normalizeKey($0.taskID ?? $0.id) == norm
+            })
+        }
         guard !picked.isEmpty else {
             return []
         }
@@ -706,6 +728,7 @@ public final class CycleIntentionStateMachine {
         state = .locked(locked)
         lastLockedIntention = locked
         suspendedLockedIntention = nil
+        currentOverlayMode = nil
         feedbackStore?.recordSelection(selected: picked, shown: candidates, hour: hour, now: Date(timeIntervalSince1970: now))
 
         let taskTag = locked.primaryTaskTag ?? PhaseStats.sanitizeTaskTag(fallbackTaskTag)
@@ -721,6 +744,61 @@ public final class CycleIntentionStateMachine {
                     "selected_labels": picked.map(\.shortLabel).joined(separator: ","),
                     "selected_ranks": ranks.joined(separator: ","),
                     "shown_ids": candidates.map(\.id).joined(separator: ","),
+                    "latency_s": FeatureTelemetry.formatSeconds(latency),
+                    "hour": String(((hour % 24) + 24) % 24),
+                ]
+            ),
+        ]
+    }
+
+    /// Directly switches the active focus task to `candidate` (e.g. from row-level "切换/开始" or footer primary button).
+    /// Always clears any `suspendedLockedIntention` so closing the board can never restore the old task over the new selection,
+    /// and never silently no-ops if `activeCandidates` had a different ID representation after an inline refresh.
+    @discardableResult
+    public func switchFocus(
+        to candidate: IntentionCandidate,
+        at now: TimeInterval,
+        hour: Int,
+        fallbackTaskTag: String = "常规专注",
+        feedbackStore: IntentionFeedbackStore? = nil
+    ) -> [CycleIntentionAction] {
+        let shown: [IntentionCandidate]
+        let latency: TimeInterval
+        if case let .awaitingSelection(presentedAt, candidates) = state {
+            shown = candidates
+            latency = max(0, now - presentedAt)
+        } else {
+            shown = [candidate]
+            latency = 0
+        }
+        let wasMidCycleSwitch = (suspendedLockedIntention?.hasConcreteFocus ?? false)
+            || (lockedIntention?.hasConcreteFocus ?? false)
+        let locked = LockedCycleIntention(
+            decisionKind: .selected,
+            selectedCandidates: [candidate],
+            customGoalText: nil,
+            lockedAt: now
+        )
+        state = .locked(locked)
+        lastLockedIntention = locked
+        suspendedLockedIntention = nil
+        currentOverlayMode = nil
+        feedbackStore?.recordSelection(selected: [candidate], shown: shown, hour: hour, now: Date(timeIntervalSince1970: now))
+
+        let taskTag = locked.primaryTaskTag ?? PhaseStats.sanitizeTaskTag(fallbackTaskTag)
+        let rankStr = shown.firstIndex(where: { $0.id == candidate.id }).map { String($0 + 1) } ?? "1"
+        return [
+            .dismissOverlay(reason: wasMidCycleSwitch ? "switched" : "selected"),
+            .startPomodoroWithIntention(locked),
+            .logEvent(
+                event: wasMidCycleSwitch ? "cycle_intention_switched" : "cycle_intention_selected",
+                taskTag: taskTag,
+                payload: [
+                    "selected_count": "1",
+                    "selected_ids": candidate.id,
+                    "selected_labels": candidate.shortLabel,
+                    "selected_ranks": rankStr,
+                    "shown_ids": shown.map(\.id).joined(separator: ","),
                     "latency_s": FeatureTelemetry.formatSeconds(latency),
                     "hour": String(((hour % 24) + 24) % 24),
                 ]

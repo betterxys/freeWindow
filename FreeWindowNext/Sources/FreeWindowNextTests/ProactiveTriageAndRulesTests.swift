@@ -1986,4 +1986,185 @@ func runProactiveTriageAndRulesTests() {
     } catch {
         check("Relative date E2E test setup succeeded", false)
     }
+
+    // --- 12. Mid-Cycle Focus Switching & Dedicated Enter-for-New-Task Keyboard Policy ---
+    do {
+        let taskAlpha = IntentionCandidate(
+            id: "formal-alpha",
+            taskID: "task-alpha",
+            title: "核心接口压测回归",
+            reason: "今日清单",
+            source: .memoryHub,
+            isFormalTodo: true
+        )
+        let taskBeta = IntentionCandidate(
+            id: "formal-beta",
+            taskID: "task-beta",
+            title: "发布脚本权限核验",
+            reason: "今日清单",
+            source: .memoryHub,
+            isFormalTodo: true
+        )
+
+        let sm = CycleIntentionStateMachine()
+        let t0: TimeInterval = 1_767_000_000
+        _ = sm.autoContinueSilently(candidate: taskAlpha, at: t0, fallbackTaskTag: "常规专注")
+        check("Initial focus is locked on taskAlpha before double-clicking PetHUD",
+              sm.lockedIntention?.selectedCandidates.first?.id == "formal-alpha"
+              && sm.currentActiveFocusIntention?.selectedCandidates.first?.id == "formal-alpha")
+
+        // Double-click PetHUD mid-cycle -> opens morning planner while preserving active focus metadata
+        let midSignals = CycleIntentionTickSignals(
+            now: t0 + 300,
+            pomodoroPhase: .working,
+            workElapsed: 300,
+            isUserPresent: true,
+            idleSeconds: 0,
+            currentHour: 11
+        )
+        let openActions = sm.requestMorningPlannerManually(
+            signals: midSignals,
+            candidates: [taskAlpha, taskBeta],
+            rhythmTip: nil,
+            fallbackTaskTag: "核心接口压测回归"
+        )
+        check("Opening board mid-cycle suspends taskAlpha and exposes it as currentActiveFocusIntention for '进行中' badge",
+              openActions.contains(where: { if case .presentOverlay = $0 { return true }; return false })
+              && sm.hasSuspendedLockedIntention
+              && sm.currentActiveFocusIntention?.selectedCandidates.first?.id == "formal-alpha")
+
+        // Switch focus to taskBeta directly
+        let switchActions = sm.switchFocus(
+            to: taskBeta,
+            at: t0 + 305,
+            hour: 11,
+            fallbackTaskTag: "核心接口压测回归"
+        )
+        let emittedLocked: LockedCycleIntention? = switchActions.compactMap { action in
+            if case let .startPomodoroWithIntention(locked) = action { return locked }
+            return nil
+        }.first
+
+        // Even if a subsequent toggle-dismiss were called, it must be a no-op and never restore old taskAlpha
+        let staleDismiss = sm.dismissOverlayByToggle(at: t0 + 306, hour: 11, fallbackTaskTag: "核心接口压测回归")
+        check("Switching to taskBeta locks taskBeta, clears suspendedLockedIntention, emits startPomodoroWithIntention, and never reverts to taskAlpha",
+              emittedLocked?.selectedCandidates.first?.id == "formal-beta"
+              && emittedLocked?.primaryTaskTag == taskBeta.shortLabel
+              && sm.lockedIntention?.selectedCandidates.first?.id == "formal-beta"
+              && !sm.hasSuspendedLockedIntention
+              && staleDismiss.isEmpty)
+
+        // Verify opening again and closing without switching still restores taskBeta losslessly
+        _ = sm.requestMorningPlannerManually(
+            signals: midSignals,
+            candidates: [taskAlpha, taskBeta],
+            rhythmTip: nil,
+            fallbackTaskTag: taskBeta.shortLabel
+        )
+        _ = sm.dismissOverlayByToggle(at: t0 + 320, hour: 11, fallbackTaskTag: taskBeta.shortLabel)
+        check("Closing board without switching restores active focus taskBeta losslessly",
+              sm.lockedIntention?.selectedCandidates.first?.id == "formal-beta"
+              && !sm.hasSuspendedLockedIntention)
+    }
+
+    // 12b. OverlayKeyboardPolicy: Enter strictly dedicated to creating tasks (never starts/switches/promotes), IME & input protected
+    check("Enter in list mode opens inline add-task even when focused on formal active task or recommended candidate",
+          OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isAddingTask: false,
+              isFocusedInRecommended: false
+          )) == .openInlineAddTask
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isAddingTask: false,
+              isFocusedInRecommended: true
+          )) == .openInlineAddTask
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeKeypadEnter,
+              isAddingTask: false,
+              isFocusedInRecommended: true
+          )) == .openInlineAddTask
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              hasCommand: true,
+              isAddingTask: false,
+              isFocusedInRecommended: false
+          )) == .passThroughToSystem)
+
+    check("Continuous multi-task Enter while adding submits non-empty task and ignores empty Enter even if firstResponder briefly blips",
+          OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isAddingTask: true,
+              newTaskTitleTrimmedEmpty: false,
+              isTextInputFirstResponder: true
+          )) == .submitInlineAddTask
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isAddingTask: true,
+              newTaskTitleTrimmedEmpty: false,
+              isTextInputFirstResponder: false
+          )) == .submitInlineAddTask
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isAddingTask: true,
+              newTaskTitleTrimmedEmpty: true,
+              isTextInputFirstResponder: false
+          )) == .ignoreEmptyAddTaskEnter)
+
+    check("IME composition (hasMarkedText) passes Return and Esc straight through without accidental submit or close",
+          OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isAddingTask: true,
+              newTaskTitleTrimmedEmpty: false,
+              isTextInputFirstResponder: true,
+              hasMarkedText: true
+          )) == .passThroughToSystem
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeEscape,
+              isAddingTask: true,
+              isTextInputFirstResponder: true,
+              hasMarkedText: true
+          )) == .passThroughToSystem)
+
+    check("Single-letter triage shortcuts (A/E/H/X/1) stay strictly silent while typing in add or edit mode",
+          ["a", "e", "h", "x", "1"].allSatisfy { ch in
+              OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+                  keyCode: 0,
+                  charactersLowercased: ch,
+                  isAddingTask: true,
+                  isTextInputFirstResponder: true,
+                  isFocusedInRecommended: true
+              )) == .passThroughToSystem
+              && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+                  keyCode: 0,
+                  charactersLowercased: ch,
+                  isEditingInlineRow: true,
+                  isTextInputFirstResponder: true,
+                  isFocusedInRecommended: false
+              )) == .passThroughToSystem
+          })
+
+    check("Esc exits add-task input first without closing board; Esc in list mode closes board; inline edit Enter saves",
+          OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeEscape,
+              isAddingTask: true,
+              isTextInputFirstResponder: true
+          )) == .exitInlineAddTask
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeEscape,
+              isAddingTask: false,
+              isEditingInlineRow: false,
+              isRulesDrawerExpanded: false
+          )) == .closeOverlay
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: OverlayKeyboardPolicy.keyCodeReturn,
+              isEditingInlineRow: true,
+              isTextInputFirstResponder: true
+          )) == .submitInlineEditRow
+          && OverlayKeyboardPolicy.decide(OverlayKeyboardContext(
+              keyCode: 0,
+              charactersLowercased: "a",
+              isAddingTask: false,
+              isFocusedInRecommended: true
+          )) == .promoteFocusedCandidate)
 }

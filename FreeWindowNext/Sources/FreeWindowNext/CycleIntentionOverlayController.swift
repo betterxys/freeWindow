@@ -28,6 +28,12 @@ final class CycleIntentionOverlayModel: ObservableObject {
     @Published var isAddingTask: Bool = false
     @Published var newTaskTitle: String = ""
     @Published var newTaskIsP0: Bool = false
+    @Published var addInputFocusRequestID: UInt64 = 0
+
+    // Current active focus task metadata (populated for both morningPlanner & cycleChangePrompt modes)
+    @Published var activeFocusTaskID: String? = nil
+    @Published var activeFocusTaskTitle: String? = nil
+    @Published var activeFocusCanonicalTitle: String? = nil
 
     // Inline row edit state (triggered via double-click or context menu)
     @Published var editingCandidateID: String? = nil
@@ -131,7 +137,10 @@ final class CycleIntentionOverlayModel: ObservableObject {
         defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit,
         pinnedIDs: Set<String>,
         suggestedRuleCondition: String?,
-        savedRules: [DeterministicTaskRule]
+        savedRules: [DeterministicTaskRule],
+        activeFocusTaskID: String? = nil,
+        activeFocusTaskTitle: String? = nil,
+        activeFocusCanonicalTitle: String? = nil
     ) {
         self.mode = mode
         self.formalTodos = formalTodos
@@ -147,6 +156,9 @@ final class CycleIntentionOverlayModel: ObservableObject {
         self.isAddingTask = formalTodos.isEmpty && recommendedCandidates.isEmpty
         self.newTaskTitle = ""
         self.newTaskIsP0 = false
+        self.activeFocusTaskID = Self.nonEmptyTrimmed(activeFocusTaskID)
+        self.activeFocusTaskTitle = Self.nonEmptyTrimmed(activeFocusTaskTitle)
+        self.activeFocusCanonicalTitle = Self.nonEmptyTrimmed(activeFocusCanonicalTitle)
         self.editingCandidateID = nil
         self.editingTitleText = ""
         self.editingNextStepText = ""
@@ -240,19 +252,57 @@ final class CycleIntentionOverlayModel: ObservableObject {
         selectedIDs = [targetID]
     }
 
+    static func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    var hasActiveFocusTask: Bool {
+        if currentActiveTaskInChangeMode != nil { return true }
+        if let id = activeFocusTaskID, !id.isEmpty { return true }
+        if let title = activeFocusTaskTitle, !title.isEmpty, title != "常规专注" { return true }
+        if let canonical = activeFocusCanonicalTitle, !canonical.isEmpty, canonical != "常规专注" { return true }
+        return false
+    }
+
     func isCurrentActiveTask(_ candidate: IntentionCandidate) -> Bool {
-        guard let active = currentActiveTaskInChangeMode else { return false }
         let cKey = TaskTriageState.normalizeKey(candidate.taskID ?? candidate.id)
-        let aKey = TaskTriageState.normalizeKey(active.taskID ?? active.id)
-        return cKey == aKey
+        let cRawIDKey = TaskTriageState.normalizeKey(candidate.id)
+        if let active = currentActiveTaskInChangeMode {
+            let aKey = TaskTriageState.normalizeKey(active.taskID ?? active.id)
+            if cKey == aKey || cRawIDKey == aKey {
+                return true
+            }
+        }
+        if let activeID = activeFocusTaskID, !activeID.isEmpty {
+            let normActiveID = TaskTriageState.normalizeKey(activeID)
+            if !normActiveID.isEmpty && (cKey == normActiveID || cRawIDKey == normActiveID) {
+                return true
+            }
+        }
+        let candTitleKeys: Set<String> = Set([
+            candidate.title,
+            candidate.canonicalOriginalTitle,
+            candidate.shortLabel,
+            candidate.compactSummary.title,
+        ].map { TaskTriageState.normalizeTitleKey($0) }.filter { $0.count >= 2 })
+
+        for rawActiveTitle in [activeFocusCanonicalTitle, activeFocusTaskTitle].compactMap({ $0 }) {
+            guard rawActiveTitle != "常规专注" else { continue }
+            let norm = TaskTriageState.normalizeTitleKey(rawActiveTitle)
+            if norm.count >= 2 && candTitleKeys.contains(norm) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Quiet, monochrome trailing meta text at rest (strictly NO colored pill walls or emoji).
     func calmMetaLabel(for candidate: IntentionCandidate, isFormalSection: Bool) -> String? {
         if isFormalSection {
-            if !isMorningPlanner && isCurrentActiveTask(candidate) {
-                return "当前"
-            }
+            // Active status is shown quietly inline beside the title so trailing space stays calm and uncluttered.
             return nil
         }
         // Recommended section: only top Importance × Urgency tiers show subtle grey text
@@ -260,7 +310,7 @@ final class CycleIntentionOverlayModel: ObservableObject {
             return tierText
         }
         if !isMorningPlanner {
-            if isCurrentActiveTask(candidate) { return "当前" }
+            if isCurrentActiveTask(candidate) { return "进行中" }
             if candidate.priority?.uppercased() == "P0" { return "重要紧急" }
         }
         return nil
@@ -365,6 +415,7 @@ private struct CandidateDropDelegate: DropDelegate {
 private struct CycleIntentionOverlayView: View {
     @ObservedObject var model: CycleIntentionOverlayModel
     let onSelectCandidate: (String) -> Void
+    let onSwitchToCandidate: (IntentionCandidate) -> Void
     let onConfirmSelection: () -> Void
     let onKeepCurrentTask: () -> Void
     let onSkip: () -> Void
@@ -456,6 +507,11 @@ private struct CycleIntentionOverlayView: View {
                 DispatchQueue.main.async { addInputFocused = true }
             } else {
                 addInputFocused = false
+            }
+        }
+        .onChange(of: model.addInputFocusRequestID) { _ in
+            if model.isAddingTask {
+                DispatchQueue.main.async { addInputFocused = true }
             }
         }
         .onChange(of: model.isRulesDrawerExpanded) { _ in
@@ -666,6 +722,7 @@ private struct CycleIntentionOverlayView: View {
         let showActions = isFocused || isHovered
         let isPinned = model.pinnedIDs.contains(TaskTriageState.normalizeKey(candidate.taskID ?? candidate.id))
         let isEditing = model.editingCandidateID == candidate.id
+        let isCurrentActive = isFormalSection && model.isCurrentActiveTask(candidate)
         let isFirst = isFormalSection && index == 0
         let isLast = isFormalSection && index == model.formalTodos.count - 1
         let isCircleHovered = hoveredCircleID == candidate.id
@@ -742,6 +799,13 @@ private struct CycleIntentionOverlayView: View {
                         HStack(spacing: 6) {
                             candidateTitleLabel(for: candidate, isFormalSection: isFormalSection, isFocused: isFocused)
 
+                            if isCurrentActive {
+                                Text("进行中")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(palette.accent)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
                             if isPinned && isFormalSection {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 10, weight: .regular))
@@ -768,6 +832,18 @@ private struct CycleIntentionOverlayView: View {
                         // Right trailing slot: zero visual clutter at rest; clear, quiet Chinese text actions on hover/focus
                         if showActions {
                             HStack(spacing: 2) {
+                                if isFormalSection && !isCurrentActive {
+                                    let switchLabel = model.hasActiveFocusTask ? "切换" : "开始"
+                                    rowTextActionButton(
+                                        key: "\(candidate.id)-switch",
+                                        title: switchLabel,
+                                        help: model.hasActiveFocusTask ? "切换当前专注为此任务" : "开始专注此任务",
+                                        emphasized: true
+                                    ) {
+                                        onSwitchToCandidate(candidate)
+                                    }
+                                }
+
                                 if !isFormalSection {
                                     rowTextActionButton(
                                         key: "\(candidate.id)-complete",
@@ -849,6 +925,12 @@ private struct CycleIntentionOverlayView: View {
                     }
                 }
                 .contextMenu {
+                    if isFormalSection && !isCurrentActive {
+                        Button(model.hasActiveFocusTask ? "切换为此专注任务" : "开始专注此任务") {
+                            onSwitchToCandidate(candidate)
+                        }
+                        Divider()
+                    }
                     if !isFormalSection {
                         Button("加入今日清单 (A)") {
                             onTriageAction(candidate, .promote)
@@ -889,7 +971,7 @@ private struct CycleIntentionOverlayView: View {
                 .accessibilityLabel(candidate.title)
                 .accessibilityHint(
                     isFormalSection
-                        ? "回车开始，E 完成，H 改天，X 归档"
+                        ? "E 完成，H 改天，X 归档，回车新建任务"
                         : "A 加入今日，E 完成，H 改天，X 不再推"
                 )
             }
@@ -905,7 +987,6 @@ private struct CycleIntentionOverlayView: View {
                     .foregroundColor(palette.primaryText)
                     .focused($editTitleFocused)
                     .onChange(of: model.editingTitleText) { _ in onUserInteraction() }
-                    .onSubmit { saveInlineEdit(for: candidate) }
 
                 Button("保存") {
                     saveInlineEdit(for: candidate)
@@ -928,7 +1009,6 @@ private struct CycleIntentionOverlayView: View {
                 .font(.system(size: 12.5, weight: .regular))
                 .foregroundColor(palette.secondaryText)
                 .onChange(of: model.editingNextStepText) { _ in onUserInteraction() }
-                .onSubmit { saveInlineEdit(for: candidate) }
         }
         .padding(.horizontal, OverlayDirectionBLayout.rowInnerHorizontalPadding)
         .padding(.vertical, 10)
@@ -1055,16 +1135,21 @@ private struct CycleIntentionOverlayView: View {
         key: String,
         title: String,
         help: String,
+        emphasized: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         let isBtnHovered = hoveredActionKey == key
+        let textColor: Color = {
+            if emphasized { return palette.accent }
+            return isBtnHovered ? palette.primaryText : palette.secondaryText
+        }()
         return Button {
             onUserInteraction()
             action()
         } label: {
             Text(title)
-                .font(.system(size: OverlayDirectionBLayout.textActionFontSize, weight: .regular))
-                .foregroundColor(isBtnHovered ? palette.primaryText : palette.secondaryText)
+                .font(.system(size: OverlayDirectionBLayout.textActionFontSize, weight: emphasized ? .medium : .regular))
+                .foregroundColor(textColor)
                 .padding(.horizontal, OverlayDirectionBLayout.textActionHorizontalPadding)
                 .padding(.vertical, OverlayDirectionBLayout.textActionVerticalPadding)
                 .background(
@@ -1140,15 +1225,12 @@ private struct CycleIntentionOverlayView: View {
                 .frame(width: 20, height: 20)
 
             if model.isAddingTask {
-                TextField("添加今日事项", text: $model.newTaskTitle)
+                TextField("添加今日事项（回车连续新建，Esc 退出）", text: $model.newTaskTitle)
                     .textFieldStyle(.plain)
                     .font(.system(size: OverlayDirectionBLayout.rowFontSize, weight: .regular))
                     .foregroundColor(palette.primaryText)
                     .focused($addInputFocused)
                     .onChange(of: model.newTaskTitle) { _ in onUserInteraction() }
-                    .onSubmit {
-                        submitInlineAdd()
-                    }
 
                 if !model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
@@ -1193,24 +1275,6 @@ private struct CycleIntentionOverlayView: View {
             )
             .fill(model.isAddingTask ? palette.rowHoverFill : Color.clear)
         )
-    }
-
-    private func submitInlineAdd() {
-        var raw = model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        var priority = model.newTaskIsP0 ? "P0" : "P1"
-        if raw.lowercased().hasPrefix("p0 ") {
-            priority = "P0"
-            raw = String(raw.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if raw.hasPrefix("!") && raw.count > 1 {
-            priority = "P0"
-            raw = String(raw.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        guard !raw.isEmpty else { return }
-        onAddCustomTask(raw, priority)
-        model.newTaskTitle = ""
-        model.newTaskIsP0 = false
-        DispatchQueue.main.async { addInputFocused = true }
     }
 
     // MARK: - Quiet Collapsible Rules Drawer
@@ -1334,7 +1398,7 @@ private struct CycleIntentionOverlayView: View {
                             kbdPair("H", "改天")
                             kbdPair("X", "不再推")
                         } else {
-                            kbdPair("↵", primaryEnterHintLabel)
+                            kbdPair("↵", "新建")
                             kbdPair("E", "完成")
                             kbdPair("H", "改天")
                             kbdPair("X", "归档")
@@ -1399,20 +1463,12 @@ private struct CycleIntentionOverlayView: View {
 
     private var primaryActionButtonTitle: String {
         if model.isFocusedInRecommendedSection() {
-            return model.isMorningPlanner ? "加入今日" : "加入并专注"
+            return model.hasActiveFocusTask ? "加入并切换" : "加入并开始"
         }
-        return model.isMorningPlanner ? "开始" : "确认"
-    }
-
-    private var primaryEnterHintLabel: String {
-        if model.isFocusedInRecommendedSection() {
-            return model.isMorningPlanner ? "加入今日" : "加入并专注"
-        }
-        if model.isMorningPlanner { return "开始" }
         if let focused = model.keyboardFocusedCandidate(), model.isCurrentActiveTask(focused) {
             return "保持"
         }
-        return "切换"
+        return model.hasActiveFocusTask ? "切换" : "开始"
     }
 
     private func kbdPair(_ key: String, _ label: String) -> some View {
@@ -1532,6 +1588,7 @@ final class CycleIntentionOverlayController {
     private var deferredAsyncSnapshot: TaskBoardCachedSnapshot?
 
     var onSelectionConfirmed: (([String], [String], Bool) -> Void)?
+    var onSwitchToCandidate: ((IntentionCandidate, [String], Bool) -> Void)?
     var onPromoteAndStart: ((IntentionCandidate, Bool) -> Void)?
     var onKeepCurrentTask: ((IntentionCandidate) -> Void)?
     var onRejectionSubmitted: ((String?, Bool) -> Void)?
@@ -1590,7 +1647,10 @@ final class CycleIntentionOverlayController {
         defaultVisibleRecommendedCount: Int = OverlayDirectionBLayout.defaultVisibleRecommendedLimit,
         pinnedIDs: Set<String> = [],
         suggestedRuleCondition: String? = nil,
-        savedRules: [DeterministicTaskRule] = []
+        savedRules: [DeterministicTaskRule] = [],
+        activeFocusTaskID: String? = nil,
+        activeFocusTaskTitle: String? = nil,
+        activeFocusCanonicalTitle: String? = nil
     ) {
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
@@ -1606,7 +1666,10 @@ final class CycleIntentionOverlayController {
             defaultVisibleRecommendedCount: defaultVisibleRecommendedCount,
             pinnedIDs: pinnedIDs,
             suggestedRuleCondition: suggestedRuleCondition,
-            savedRules: savedRules
+            savedRules: savedRules,
+            activeFocusTaskID: activeFocusTaskID,
+            activeFocusTaskTitle: activeFocusTaskTitle,
+            activeFocusCanonicalTitle: activeFocusCanonicalTitle
         )
 
         let targetScreen = preferredDisplayScreen()
@@ -1702,9 +1765,18 @@ final class CycleIntentionOverlayController {
         recommendedCandidates: [IntentionCandidate],
         pinnedIDs: Set<String>,
         savedRules: [DeterministicTaskRule]? = nil,
-        preferredFocusID: String? = nil
+        preferredFocusID: String? = nil,
+        activeFocusTaskID: String? = nil,
+        activeFocusTaskTitle: String? = nil,
+        activeFocusCanonicalTitle: String? = nil
     ) {
         deferredAsyncSnapshot = nil
+        let wasAddingTask = model.isAddingTask
+        if activeFocusTaskID != nil || activeFocusTaskTitle != nil || activeFocusCanonicalTitle != nil {
+            model.activeFocusTaskID = CycleIntentionOverlayModel.nonEmptyTrimmed(activeFocusTaskID)
+            model.activeFocusTaskTitle = CycleIntentionOverlayModel.nonEmptyTrimmed(activeFocusTaskTitle)
+            model.activeFocusCanonicalTitle = CycleIntentionOverlayModel.nonEmptyTrimmed(activeFocusCanonicalTitle)
+        }
         model.refreshDualSections(
             formalTodos: formalTodos,
             recommendedCandidates: recommendedCandidates,
@@ -1713,6 +1785,10 @@ final class CycleIntentionOverlayController {
             preferredFocusID: preferredFocusID
         )
         resizeAndPositionPanel(on: preferredDisplayScreen(), animated: true)
+        if wasAddingTask && model.isAddingTask {
+            // Preserve continuous multi-task Enter entry without losing TextField focus during resize/refresh.
+            model.addInputFocusRequestID &+= 1
+        }
     }
 
     /// Builds a snapshot of the currently rendered Task Board state for flicker-free async diffing.
@@ -1945,6 +2021,7 @@ final class CycleIntentionOverlayController {
         CycleIntentionOverlayView(
             model: model,
             onSelectCandidate: { [weak self] id in self?.handleSelectCandidate(id) },
+            onSwitchToCandidate: { [weak self] cand in self?.handleSwitchToCandidate(cand) },
             onConfirmSelection: { [weak self] in self?.handleConfirmSelection() },
             onKeepCurrentTask: { [weak self] in self?.handleKeepCurrentTask() },
             onSkip: { [weak self] in self?.handleCloseAction() },
@@ -2154,52 +2231,47 @@ final class CycleIntentionOverlayController {
         onReorderCandidates?(reordered.map { $0.taskID ?? $0.id })
     }
 
-    private func handleConfirmSelection(preferSuggestedInChangeMode: Bool = false, forceStartIfRecommended: Bool = false) {
+    private func handleSwitchToCandidate(_ candidate: IntentionCandidate) {
+        onUserInteraction?()
+        model.isAddingTask = false
+        model.editingCandidateID = nil
+        model.focusedCandidateID = candidate.id
+        model.selectedIDs = [candidate.id]
+        let orderedTaskIDs = model.formalTodos.map { $0.taskID ?? $0.id }
+        if let onSwitchToCandidate {
+            onSwitchToCandidate(candidate, orderedTaskIDs, model.rememberWorkspaceRule)
+        } else {
+            onSelectionConfirmed?([candidate.id], orderedTaskIDs, model.rememberWorkspaceRule)
+        }
+    }
+
+    private func handleConfirmSelection() {
         onUserInteraction?()
         if model.allItems.isEmpty {
             onSkipped?()
             return
         }
 
-        if !model.isMorningPlanner {
-            if preferSuggestedInChangeMode,
-               let suggested = model.recommendedCandidates.first ?? model.formalTodos.first(where: { !model.isCurrentActiveTask($0) }) {
-                if model.isCandidateInRecommendedSection(suggested) {
-                    onPromoteAndStart?(suggested, model.rememberWorkspaceRule)
-                } else {
-                    let orderedTaskIDs = model.formalTodos.map { $0.taskID ?? $0.id }
-                    onSelectionConfirmed?([suggested.id], orderedTaskIDs, model.rememberWorkspaceRule)
-                }
-                return
-            }
-            if let focused = model.keyboardFocusedCandidate() {
-                if model.isCurrentActiveTask(focused) {
-                    handleKeepCurrentTask()
-                    return
-                }
-                if model.isCandidateInRecommendedSection(focused) {
-                    onPromoteAndStart?(focused, model.rememberWorkspaceRule)
-                    return
-                }
-            }
-        } else if let focused = model.keyboardFocusedCandidate(),
-                  model.isCandidateInRecommendedSection(focused) {
-            if forceStartIfRecommended {
-                onPromoteAndStart?(focused, model.rememberWorkspaceRule)
+        guard let focused = model.keyboardFocusedCandidate() else {
+            onSkipped?()
+            return
+        }
+
+        if model.isCandidateInRecommendedSection(focused) {
+            onPromoteAndStart?(focused, model.rememberWorkspaceRule)
+            return
+        }
+
+        if model.isCurrentActiveTask(focused) {
+            if let activeInChangeMode = model.currentActiveTaskInChangeMode {
+                onKeepCurrentTask?(activeInChangeMode)
             } else {
-                // Morning planner: Enter on a recommended candidate promotes it into Formal Today's Checklist and selects it
-                onTriageAction?(focused, .promote)
+                handleSwitchToCandidate(focused)
             }
             return
         }
 
-        let orderedTaskIDs = model.formalTodos.map { $0.taskID ?? $0.id }
-        let primaryID = model.focusedCandidateID ?? model.selectedIDs.first ?? model.formalTodos.first?.id ?? model.recommendedCandidates.first?.id
-        guard let chosen = primaryID else {
-            onSkipped?()
-            return
-        }
-        onSelectionConfirmed?([chosen], orderedTaskIDs, model.rememberWorkspaceRule)
+        handleSwitchToCandidate(focused)
     }
 
     private func handleKeepCurrentTask() {
@@ -2211,7 +2283,41 @@ final class CycleIntentionOverlayController {
         onKeepCurrentTask?(active)
     }
 
-    // MARK: - Keyboard Navigation (Direction B / HIG Complete Matrix)
+    private func submitInlineAddFromController() {
+        var raw = model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        var priority = model.newTaskIsP0 ? "P0" : "P1"
+        if raw.lowercased().hasPrefix("p0 ") {
+            priority = "P0"
+            raw = String(raw.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if raw.hasPrefix("!") && raw.count > 1 {
+            priority = "P0"
+            raw = String(raw.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !raw.isEmpty else { return }
+        onUserInteraction?()
+        onAddCustomTask?(raw, priority)
+        model.newTaskTitle = ""
+        model.newTaskIsP0 = false
+        model.isAddingTask = true
+        model.addInputFocusRequestID &+= 1
+    }
+
+    private func saveInlineEditFromController() {
+        guard let editID = model.editingCandidateID,
+              let cand = model.allItems.first(where: { $0.id == editID }) else {
+            return
+        }
+        let trimmed = model.editingTitleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onUserInteraction?()
+        onSaveEditTask?(cand, trimmed, model.editingNextStepText, model.rememberWorkspaceRule)
+        model.editingCandidateID = nil
+        resizeAndPositionPanel(on: preferredDisplayScreen(), animated: true)
+        flushDeferredAsyncRefreshIfReady()
+    }
+
+    // MARK: - Keyboard Navigation (Direction B / HIG — Enter strictly for New Task / Inline Edit)
 
     private func installKeyMonitorIfNeeded() {
         guard keyMonitor == nil else { return }
@@ -2219,143 +2325,137 @@ final class CycleIntentionOverlayController {
             guard let self, let panel = self.panel, panel.isVisible else { return event }
             if event.window !== panel { return event }
 
-            let isEditingText = self.isFirstResponderTextInput(in: panel)
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let isEditingText = self.isFirstResponderTextInput(in: panel)
+            let hasMarkedText = self.hasMarkedTextInFirstResponder(in: panel)
+            let ctx = OverlayKeyboardContext(
+                keyCode: event.keyCode,
+                charactersLowercased: event.charactersIgnoringModifiers?.lowercased() ?? "",
+                hasCommand: mods.contains(.command),
+                hasOption: mods.contains(.option),
+                hasControl: mods.contains(.control),
+                hasShift: mods.contains(.shift),
+                isAddingTask: self.model.isAddingTask,
+                newTaskTitleTrimmedEmpty: self.model.newTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                isEditingInlineRow: self.model.editingCandidateID != nil,
+                isTextInputFirstResponder: isEditingText,
+                hasMarkedText: hasMarkedText,
+                isRulesDrawerExpanded: self.model.isRulesDrawerExpanded,
+                hasUndoBanner: self.model.undoBanner != nil,
+                isMorningPlanner: self.model.isMorningPlanner,
+                isFocusedInRecommended: self.model.isFocusedInRecommendedSection()
+            )
 
-            // Cmd+Z: 5-second Undo whenever Undo is active
-            if mods.contains(.command),
-               !mods.contains(.shift),
-               event.charactersIgnoringModifiers?.lowercased() == "z",
-               self.model.undoBanner != nil {
+            switch OverlayKeyboardPolicy.decide(ctx) {
+            case .passThroughToSystem:
+                return event
+
+            case .undo:
                 self.onUndoRequested?()
                 return nil
-            }
 
-            // Cmd+Enter: Morning -> confirm & start #1 formal (or promote & start focused candidate); Change prompt -> switch to top suggested/high-pri item
-            if mods.contains(.command), (event.keyCode == 36 || event.keyCode == 76) {
-                if !isEditingText {
-                    if self.model.isMorningPlanner, let firstFormal = self.model.formalTodos.first {
-                        self.model.focusedCandidateID = firstFormal.id
-                        self.model.selectedIDs = [firstFormal.id]
-                    }
-                    self.handleConfirmSelection(preferSuggestedInChangeMode: true, forceStartIfRecommended: true)
-                    return nil
-                }
-            }
+            case .openInlineAddTask:
+                self.onUserInteraction?()
+                self.model.editingCandidateID = nil
+                self.model.isAddingTask = true
+                self.model.addInputFocusRequestID &+= 1
+                return nil
 
-            // Option+Up / Option+Down: Morning Planner priority reorder (strictly within Formal Today's Checklist)
-            if mods.contains(.option), !isEditingText, self.model.isMorningPlanner {
-                if event.keyCode == 126,
-                   let target = self.model.keyboardFocusedCandidate(),
-                   self.model.isCandidateInFormalSection(target) {
-                    self.handleMoveCandidate(target, delta: -1)
-                    return nil
-                }
-                if event.keyCode == 125,
-                   let target = self.model.keyboardFocusedCandidate(),
-                   self.model.isCandidateInFormalSection(target) {
-                    self.handleMoveCandidate(target, delta: 1)
-                    return nil
-                }
-            }
+            case .submitInlineAddTask:
+                self.submitInlineAddFromController()
+                return nil
 
-            switch event.keyCode {
-            case 53: // Esc
-                if self.model.editingCandidateID != nil {
-                    self.model.editingCandidateID = nil
-                    self.resizeAndPositionPanel(on: self.preferredDisplayScreen(), animated: true)
-                    self.flushDeferredAsyncRefreshIfReady()
-                    return nil
-                }
-                if self.model.isAddingTask {
-                    if !self.model.newTaskTitle.isEmpty {
-                        self.model.newTaskTitle = ""
-                        return nil
-                    }
-                    self.model.isAddingTask = false
-                    panel.makeFirstResponder(nil)
-                    return nil
-                }
-                if self.model.isRulesDrawerExpanded {
-                    self.model.isRulesDrawerExpanded = false
-                    return nil
-                }
+            case .ignoreEmptyAddTaskEnter:
+                self.onUserInteraction?()
+                self.model.addInputFocusRequestID &+= 1
+                return nil
+
+            case .submitInlineEditRow:
+                self.saveInlineEditFromController()
+                return nil
+
+            case .cancelInlineEditRow:
+                self.model.editingCandidateID = nil
+                self.resizeAndPositionPanel(on: self.preferredDisplayScreen(), animated: true)
+                self.flushDeferredAsyncRefreshIfReady()
+                return nil
+
+            case .exitInlineAddTask:
+                self.onUserInteraction?()
+                self.model.isAddingTask = false
+                panel.makeFirstResponder(nil)
+                return nil
+
+            case .collapseRulesDrawer:
+                self.model.isRulesDrawerExpanded = false
+                return nil
+
+            case .closeOverlay:
                 self.handleCloseAction()
                 return nil
 
-            case 48: // Tab: toggle smoothly between task list and bottom "+ 添加今日事项" light input
-                if self.model.editingCandidateID != nil { return event }
+            case .toggleInlineAddTask:
                 self.onUserInteraction?()
                 if self.model.isAddingTask {
                     self.model.isAddingTask = false
                     panel.makeFirstResponder(nil)
                 } else {
                     self.model.isAddingTask = true
+                    self.model.addInputFocusRequestID &+= 1
                 }
                 return nil
 
-            case 36, 76: // Return / Enter
-                if isEditingText { return event }
-                self.handleConfirmSelection()
-                return nil
-
-            case 126: // Up arrow
-                if isEditingText { return event }
+            case .moveFocus(let delta):
                 self.onUserInteraction?()
-                self.model.moveFocus(delta: -1)
+                self.model.moveFocus(delta: delta)
                 return nil
 
-            case 125: // Down arrow
-                if isEditingText { return event }
-                self.onUserInteraction?()
-                self.model.moveFocus(delta: 1)
-                return nil
-
-            default:
-                if isEditingText { return event }
-                if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) {
-                    return event
+            case .reorderFormal(let delta):
+                if let target = self.model.keyboardFocusedCandidate(),
+                   self.model.isCandidateInFormalSection(target) {
+                    self.handleMoveCandidate(target, delta: delta)
+                    return nil
                 }
-                if let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {
-                    switch chars {
-                    case "a":
-                        if let target = self.model.keyboardFocusedCandidate(),
-                           self.model.isCandidateInRecommendedSection(target) {
-                            self.onUserInteraction?()
-                            self.onTriageAction?(target, .promote)
-                            return nil
-                        }
-                    case "e":
-                        if let target = self.model.keyboardFocusedCandidate() {
-                            self.onUserInteraction?()
-                            self.onTriageAction?(target, .complete)
-                            return nil
-                        }
-                    case "h":
-                        if let target = self.model.keyboardFocusedCandidate() {
-                            self.onUserInteraction?()
-                            self.onTriageAction?(target, .snoozeToday)
-                            return nil
-                        }
-                    case "x":
-                        if let target = self.model.keyboardFocusedCandidate() {
-                            self.onUserInteraction?()
-                            self.onTriageAction?(target, .archive)
-                            return nil
-                        }
-                    case "1", "2", "3", "4", "5", "6", "7", "8":
-                        if let digit = Int(chars) {
-                            let idx = digit - 1
-                            let nav = self.model.navigableItems
-                            if idx < nav.count {
-                                let cand = nav[idx]
-                                self.handleSelectCandidate(cand.id)
-                                return nil
-                            }
-                        }
-                    default:
-                        break
-                    }
+                return event
+
+            case .promoteFocusedCandidate:
+                if let target = self.model.keyboardFocusedCandidate(),
+                   self.model.isCandidateInRecommendedSection(target) {
+                    self.onUserInteraction?()
+                    self.onTriageAction?(target, .promote)
+                    return nil
+                }
+                return event
+
+            case .completeFocused:
+                if let target = self.model.keyboardFocusedCandidate() {
+                    self.onUserInteraction?()
+                    self.onTriageAction?(target, .complete)
+                    return nil
+                }
+                return event
+
+            case .snoozeFocused:
+                if let target = self.model.keyboardFocusedCandidate() {
+                    self.onUserInteraction?()
+                    self.onTriageAction?(target, .snoozeToday)
+                    return nil
+                }
+                return event
+
+            case .archiveFocused:
+                if let target = self.model.keyboardFocusedCandidate() {
+                    self.onUserInteraction?()
+                    self.onTriageAction?(target, .archive)
+                    return nil
+                }
+                return event
+
+            case .selectByIndex(let idx):
+                let nav = self.model.navigableItems
+                if idx >= 0 && idx < nav.count {
+                    self.handleSelectCandidate(nav[idx].id)
+                    return nil
                 }
                 return event
             }
@@ -2365,6 +2465,13 @@ final class CycleIntentionOverlayController {
     private func isFirstResponderTextInput(in panel: NSPanel) -> Bool {
         if let responder = panel.firstResponder, responder is NSTextView || responder is NSTextField {
             return true
+        }
+        return false
+    }
+
+    private func hasMarkedTextInFirstResponder(in panel: NSPanel) -> Bool {
+        if let inputClient = panel.firstResponder as? NSTextInputClient {
+            return inputClient.hasMarkedText()
         }
         return false
     }
