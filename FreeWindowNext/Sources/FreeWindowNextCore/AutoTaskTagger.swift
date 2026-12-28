@@ -1365,9 +1365,17 @@ public final class MidFocusAutoTagScheduler {
         return segmentIDValue
     }
 
-    /// Manual-tag protection: auto-tagging may only overwrite UI/config when the current tag is
-    /// the default `"常规专注"` or matches the last auto-adopted tag. User-set manual tags are never overwritten.
-    public static func canRefreshAutoTag(currentTag: String, lastAutoAdoptedTag: String?) -> Bool {
+    /// Manual-tag & cycle-intention protection: auto-tagging may only overwrite UI/config when the user has NOT
+    /// locked an opening focus target for the current cycle and the current tag is either default `"常规专注"`
+    /// or matches the last auto-adopted tag.
+    public static func canRefreshAutoTag(
+        currentTag: String,
+        lastAutoAdoptedTag: String?,
+        hasLockedCycleIntention: Bool = false
+    ) -> Bool {
+        if hasLockedCycleIntention {
+            return false
+        }
         let cur = currentTag.trimmingCharacters(in: .whitespacesAndNewlines)
         if cur.isEmpty || cur == defaultTaskTag {
             return true
@@ -1383,9 +1391,14 @@ public final class MidFocusAutoTagScheduler {
     public static func shouldAutoAdoptTag(
         currentTag: String,
         lastAutoAdoptedTag: String?,
-        newTag: String
+        newTag: String,
+        hasLockedCycleIntention: Bool = false
     ) -> Bool {
-        guard canRefreshAutoTag(currentTag: currentTag, lastAutoAdoptedTag: lastAutoAdoptedTag) else {
+        guard canRefreshAutoTag(
+            currentTag: currentTag,
+            lastAutoAdoptedTag: lastAutoAdoptedTag,
+            hasLockedCycleIntention: hasLockedCycleIntention
+        ) else {
             return false
         }
         let cleanNew = newTag.trimmingCharacters(in: .whitespacesAndNewlines)

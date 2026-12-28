@@ -46,15 +46,29 @@ public struct PhaseStats: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case taskTag, focusMinutes, appSeconds, crossScreenSwitches, windowActions
-        case meetingPauses, awayPauses, snoozeCount, postureAlerts, commsSeconds
+        case taskTag
+        case canonicalTaskTitle
+        case focusMinutes
+        case appSeconds
+        case appSwitches
+        case appSwitchPairs
+        case crossScreenSwitches
+        case windowActions
+        case meetingPauses
+        case awayPauses
+        case snoozeCount
+        case postureAlerts
+        case commsSeconds
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.taskTag = try c.decodeIfPresent(String.self, forKey: .taskTag) ?? "常规专注"
+        self.canonicalTaskTitle = try c.decodeIfPresent(String.self, forKey: .canonicalTaskTitle)
         self.focusMinutes = try c.decodeIfPresent(Int.self, forKey: .focusMinutes) ?? 45
         self.appSeconds = try c.decodeIfPresent([String: Int].self, forKey: .appSeconds) ?? [:]
+        self.appSwitches = try c.decodeIfPresent(Int.self, forKey: .appSwitches) ?? 0
+        self.appSwitchPairs = try c.decodeIfPresent([String: Int].self, forKey: .appSwitchPairs) ?? [:]
         self.crossScreenSwitches = try c.decodeIfPresent(Int.self, forKey: .crossScreenSwitches) ?? 0
         self.windowActions = try c.decodeIfPresent(Int.self, forKey: .windowActions) ?? 0
         self.meetingPauses = try c.decodeIfPresent(Int.self, forKey: .meetingPauses) ?? 0
@@ -77,37 +91,6 @@ public struct PhaseStats: Codable, Equatable {
                 }
             }
         }
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case taskTag
-        case canonicalTaskTitle
-        case focusMinutes
-        case appSeconds
-        case appSwitches
-        case appSwitchPairs
-        case crossScreenSwitches
-        case windowActions
-        case meetingPauses
-        case awayPauses
-        case snoozeCount
-        case postureAlerts
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.taskTag = try c.decodeIfPresent(String.self, forKey: .taskTag) ?? "常规专注"
-        self.canonicalTaskTitle = try c.decodeIfPresent(String.self, forKey: .canonicalTaskTitle)
-        self.focusMinutes = try c.decodeIfPresent(Int.self, forKey: .focusMinutes) ?? 45
-        self.appSeconds = try c.decodeIfPresent([String: Int].self, forKey: .appSeconds) ?? [:]
-        self.appSwitches = try c.decodeIfPresent(Int.self, forKey: .appSwitches) ?? 0
-        self.appSwitchPairs = try c.decodeIfPresent([String: Int].self, forKey: .appSwitchPairs) ?? [:]
-        self.crossScreenSwitches = try c.decodeIfPresent(Int.self, forKey: .crossScreenSwitches) ?? 0
-        self.windowActions = try c.decodeIfPresent(Int.self, forKey: .windowActions) ?? 0
-        self.meetingPauses = try c.decodeIfPresent(Int.self, forKey: .meetingPauses) ?? 0
-        self.awayPauses = try c.decodeIfPresent(Int.self, forKey: .awayPauses) ?? 0
-        self.snoozeCount = try c.decodeIfPresent(Int.self, forKey: .snoozeCount) ?? 0
-        self.postureAlerts = try c.decodeIfPresent(Int.self, forKey: .postureAlerts) ?? 0
     }
 
     /// Records a single-screen foreground app transition (`previousApp -> currentApp`).

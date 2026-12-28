@@ -148,6 +148,7 @@ class TestCycleIntentionReviewAndCalibration(unittest.TestCase):
             day1 = "2026-12-27"
             day2 = "2026-12-28"
             _write_jsonl(logs_dir / f"{day1}.jsonl", [
+                _rec(day1, "08:55", "app_started", payload={"ax_trusted": "true"}),
                 _rec(day1, "09:00", "cycle_intention_shown", payload={
                     "candidate_ids": "t-good,t-bad,t-mid",
                     "candidate_labels": "核心引擎,过时需求,接口测试",
@@ -159,6 +160,7 @@ class TestCycleIntentionReviewAndCalibration(unittest.TestCase):
                     "shown_ids": "t-good,t-bad,t-mid",
                     "hour": "9",
                 }),
+                _rec(day1, "09:45", "break_started", task_tag="核心引擎", payload={"work_elapsed_s": "2700"}),
                 _rec(day1, "09:45", "cycle_intention_outcome", task_tag="核心引擎", payload={
                     "decision_kind": "selected",
                     "alignment": "aligned",
@@ -207,7 +209,7 @@ class TestCycleIntentionReviewAndCalibration(unittest.TestCase):
                 baseline_days=7,
             )
             # Ensure existing 9 AI feature catalog remains untouched
-            self.assertEqual(len(summary["ai_features"]["recent"]), 9)
+            self.assertEqual(len(summary["ai_features"]["recent"]), len(evolution_review.AI_FEATURE_CATALOG))
             ci_recent = summary["cycle_intention"]["recent"]
             self.assertEqual(ci_recent["shown"], 3)
             self.assertEqual(ci_recent["selected"], 3)

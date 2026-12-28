@@ -71,12 +71,16 @@ public struct CycleIntentionTickSignals: Equatable {
         self.currentHour = ((currentHour % 24) + 24) % 24
     }
 
-    /// True only when user is actively at the desk, awake, not in meeting/DND/break, and ready to start a cycle.
+    public static let awayIdleThresholdSeconds: TimeInterval = 30.0
+
+    /// True only when user is actively at the desk (idle < 30s), awake, not in meeting/DND/break/post-break buffer,
+    /// and ready to start a fresh deep-focus cycle.
     public var isEligibleToPresentOverlay: Bool {
         !isMeetingActive
             && !isManualDND
             && !isScreenAsleepOrLocked
             && isUserPresent
+            && idleSeconds < Self.awayIdleThresholdSeconds
             && !isBreakOverlayPresented
             && pomodoroPhase == .working
     }

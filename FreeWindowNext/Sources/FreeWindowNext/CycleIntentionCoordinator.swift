@@ -42,6 +42,7 @@ final class CycleIntentionCoordinator {
     var isOverlayPresented: Bool { overlayController.isVisible || stateMachine.isOverlayPresented }
     var isAwaitingOrStandby: Bool { stateMachine.isAwaitingOrStandby }
     var lockedIntention: LockedCycleIntention? { stateMachine.lockedIntention }
+    var hasActiveUserLockedFocus: Bool { stateMachine.lockedIntention?.hasConcreteFocus ?? false }
     var currentDriftState: (isDrifting: Bool, subtitle: String?) {
         let sub = (driftMonitor.isDrifting ? lockedIntention?.lockedLabels.first.map { "略偏离 · 回「\($0)」" } ?? "略偏离本轮焦点" : nil)
         return (driftMonitor.isDrifting, sub)
@@ -156,6 +157,7 @@ final class CycleIntentionCoordinator {
         workspaceName: String?,
         isActiveWork: Bool,
         isMeetingActive: Bool,
+        isCommsMode: Bool = false,
         idleSeconds: TimeInterval
     ) {
         let sample = DriftObservationSample(
@@ -166,6 +168,7 @@ final class CycleIntentionCoordinator {
             workspaceName: workspaceName,
             isActiveWork: isActiveWork,
             isMeetingActive: isMeetingActive,
+            isCommsMode: isCommsMode,
             idleSeconds: idleSeconds
         )
         let state = driftMonitor.observe(sample)

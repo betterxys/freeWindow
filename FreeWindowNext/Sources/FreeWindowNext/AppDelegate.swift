@@ -348,13 +348,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cycleIntention.onIntentionLocked = { [weak self] locked in
             guard let self else { return }
             self.engine.holdWallClockAtCycleStart(nowWallTime: Date().timeIntervalSince1970)
-            self.pet.model.lockedIntentionLabel = locked.petDisplayLabel
-            self.pet.model.isAwaitingIntention = false
-            self.pet.model.isIntentionDrifting = false
-            self.pet.model.intentionDriftHint = nil
+            self.pet.updateCycleIntentionState(
+                lockedLabel: locked.petDisplayLabel,
+                fullLabels: locked.fullLockedTitles,
+                isAwaiting: false
+            )
+            self.pet.updateCycleIntentionDrift(isDrifting: false, hint: nil)
+            if locked.hasConcreteFocus {
+                self.lastAutoTagInfo = nil
+            }
             if let primaryTag = locked.primaryTaskTag, !primaryTag.isEmpty {
+                let canonical = locked.fullLockedTitles.first
                 self.stats.taskTag = primaryTag
-                self.pet.model.taskTag = primaryTag
+                self.stats.canonicalTaskTitle = canonical
+                self.pet.model.canonicalTaskTitle = canonical
+                self.pet.update(taskTag: primaryTag)
+                self.syncPetTaskMetadata(for: primaryTag)
                 self.menuBar.currentTag = primaryTag
                 if let updated = try? AppConfigStore.update({ $0.currentTaskTag = primaryTag }) {
                     self.config = updated
@@ -366,12 +375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         cycleIntention.onDriftStateChanged = { [weak self] driftState in
             guard let self else { return }
-            if self.pet.model.isIntentionDrifting != driftState.isDrifting {
-                self.pet.model.isIntentionDrifting = driftState.isDrifting
-            }
-            if self.pet.model.intentionDriftHint != driftState.driftSubtitle {
-                self.pet.model.intentionDriftHint = driftState.driftSubtitle
-            }
+            self.pet.updateCycleIntentionDrift(isDrifting: driftState.isDrifting, hint: driftState.driftSubtitle)
         }
         cycleIntention.onGateVisibilityChanged = { [weak self] in
             guard let self else { return }
@@ -696,14 +700,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 bundleID: frontBundle,
                 frontPID: frontApp?.processIdentifier
             )
+        }
+
+        if isActiveWorkPhase {
+            let safeAppForDrift = PhaseStats.sanitizeAppName(live.frontmostAppName)
             cycleIntention.observeForegroundForDrift(
                 nowWall: nowWall,
-                appName: safeApp,
+                appName: safeAppForDrift,
                 bundleID: frontBundle,
                 sanitizedTitle: lastObservedSanitizedTitle,
                 workspaceName: lastObservedWorkspace,
                 isActiveWork: !live.isMeetingActive && !manualDND && !overlay.isPresented,
                 isMeetingActive: live.isMeetingActive,
+                isCommsMode: commsResult.shouldExemptDriftNudge,
                 idleSeconds: live.idleSeconds
             )
         }
@@ -773,10 +782,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Expire stale pending resume handoff (>45m) or present it when user becomes active again
-        // (covers both paused_away -> resumed_working and brief 30..59s away returns without paused_away).
+        // (covers both paused_away -> resumed_working and brief 30..59s away returns without paused_away,
+        // including returning during the post-break comms buffer).
         if handoffService.pendingResumeHandoff != nil {
             _ = handoffService.discardExpiredPendingHandoffIfNeeded(now: nowDate)
-            if engine.phase == .working && !live.isMeetingActive && !overlay.isPresented && live.idleSeconds < 5.0 {
+            if (engine.phase == .working || engine.phase == .postBreakBuffer) && !live.isMeetingActive && !overlay.isPresented && live.idleSeconds < 5.0 {
                 if case .presentNow(let card, let trigger) = handoffService.consumePendingHandoffOnUserReturn(now: nowDate) {
                     presentResumeHandoffCard(card, trigger: trigger, nowWall: nowWall)
                 }
@@ -996,7 +1006,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         ),
                         taskTag: config.currentTaskTag
                     )
-                    pet.showBubble("已自动切入新一轮 \(config.workMinutes) 分钟深度专注", duration: 4.5)
+                    cycleIntention.beginNewCycle(trigger: "post_break_buffer_returned_to_work")
+                    if !cycleIntention.isEnabled {
+                        pet.showBubble("已自动切入新一轮 \(config.workMinutes) 分钟深度专注", duration: 4.5)
+                    }
                 case .timeout:
                     if bufferComms > 0 {
                         logger.logFeature(
@@ -1013,7 +1026,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             taskTag: config.currentTaskTag
                         )
                     }
-                    pet.showBubble("清消息缓冲已满，平滑切入护眼用屏计时", duration: 4.5)
+                    cycleIntention.beginNewCycle(trigger: "post_break_buffer_timeout")
+                    if !cycleIntention.isEnabled {
+                        pet.showBubble("清消息缓冲已满，平滑切入护眼用屏计时", duration: 4.5)
+                    }
                 case .manualSkip:
                     logger.logFeature(
                         .overridden(
@@ -1023,8 +1039,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         ),
                         taskTag: config.currentTaskTag
                     )
-                case .interrupted, .naturalBreakReset:
-                    break
+                    cycleIntention.beginNewCycle(trigger: "post_break_buffer_manual_skip")
+                case .interrupted:
+                    cycleIntention.beginNewCycle(trigger: "post_break_buffer_interrupted")
+                case .naturalBreakReset:
+                    cycleIntention.beginNewCycle(trigger: "post_break_buffer_natural_reset")
                 }
             case .pausedForMeeting:
                 flushCommsSessionIfNeeded(reason: "paused_meeting")
@@ -1478,10 +1497,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let currentTag = self.config.currentTaskTag
             let lastAutoTag = self.lastAutoTagInfo?.tag
+            let hasLockedFocus = self.cycleIntention.hasActiveUserLockedFocus
             if MidFocusAutoTagScheduler.shouldAutoAdoptTag(
                 currentTag: currentTag,
                 lastAutoAdoptedTag: lastAutoTag,
-                newTag: result.tag
+                newTag: result.tag,
+                hasLockedCycleIntention: hasLockedFocus
             ) {
                 if let updated = try? AppConfigStore.update({ $0.currentTaskTag = result.tag }) {
                     self.config = updated
@@ -1497,7 +1518,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.lastAutoTagInfo = (tag: result.tag, taggedAt: Date().timeIntervalSince1970)
             } else if MidFocusAutoTagScheduler.canRefreshAutoTag(
                 currentTag: currentTag,
-                lastAutoAdoptedTag: lastAutoTag
+                lastAutoAdoptedTag: lastAutoTag,
+                hasLockedCycleIntention: hasLockedFocus
             ) && result.tag == currentTag {
                 if let fullTitle = result.canonicalTaskTitle {
                     self.stats.canonicalTaskTitle = fullTitle
@@ -1549,14 +1571,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }()
         let frac = max(0.0, min(1.0, Double(engine.displayRemainingSeconds) / totalSecs))
         let lockedLabel = cycleIntention.lockedIntention?.petDisplayLabel
-        if pet.model.lockedIntentionLabel != lockedLabel { pet.model.lockedIntentionLabel = lockedLabel }
+        let lockedFullLabels = cycleIntention.lockedIntention?.fullLockedTitles ?? []
         let awaitingIntention = cycleIntention.shouldPausePomodoroTick(
             workElapsed: engine.workElapsed,
             pomodoroPhase: engine.phase
         )
-        if pet.model.isAwaitingIntention != awaitingIntention {
-            pet.model.isAwaitingIntention = awaitingIntention
-        }
+        pet.updateCycleIntentionState(
+            lockedLabel: lockedLabel,
+            fullLabels: lockedFullLabels,
+            isAwaiting: awaitingIntention
+        )
         let showWarning = (engine.phase == .preBreakWarning)
 
         menuBar.isAXTrusted = lastKnownAXTrusted

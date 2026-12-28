@@ -277,6 +277,8 @@ public struct PetHUDHoverInput: Equatable {
     public let taskTag: String
     public let todayFullFocusCycles: Int
     public let taskMetadata: PetHUDTaskMetadata?
+    public let canonicalTaskTitle: String?
+    public let lockedFocusLabels: [String]
 
     public init(
         statusLabel: String,
@@ -284,7 +286,9 @@ public struct PetHUDHoverInput: Equatable {
         isElapsedTime: Bool = false,
         taskTag: String,
         todayFullFocusCycles: Int,
-        taskMetadata: PetHUDTaskMetadata? = nil
+        taskMetadata: PetHUDTaskMetadata? = nil,
+        canonicalTaskTitle: String? = nil,
+        lockedFocusLabels: [String] = []
     ) {
         self.statusLabel = statusLabel
         self.countdownText = countdownText
@@ -292,6 +296,11 @@ public struct PetHUDHoverInput: Equatable {
         self.taskTag = taskTag
         self.todayFullFocusCycles = todayFullFocusCycles
         self.taskMetadata = taskMetadata
+        let trimmedCanonical = canonicalTaskTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.canonicalTaskTitle = (trimmedCanonical?.isEmpty == false) ? trimmedCanonical : nil
+        self.lockedFocusLabels = lockedFocusLabels
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }
 
@@ -300,6 +309,7 @@ public struct PetHUDHoverContent: Equatable {
     public let statusTimeLine: String
     public let fullTaskTag: String
     public let canonicalTitle: String?
+    public let lockedFocusLabels: [String]
     public let projectName: String?
     public let nextStep: String?
     public let cyclesLine: String
@@ -308,6 +318,7 @@ public struct PetHUDHoverContent: Equatable {
         statusTimeLine: String,
         fullTaskTag: String,
         canonicalTitle: String?,
+        lockedFocusLabels: [String] = [],
         projectName: String?,
         nextStep: String?,
         cyclesLine: String
@@ -315,9 +326,15 @@ public struct PetHUDHoverContent: Equatable {
         self.statusTimeLine = statusTimeLine
         self.fullTaskTag = fullTaskTag
         self.canonicalTitle = canonicalTitle
+        self.lockedFocusLabels = lockedFocusLabels
         self.projectName = projectName
         self.nextStep = nextStep
         self.cyclesLine = cyclesLine
+    }
+
+    public var lockedFocusLine: String? {
+        guard !lockedFocusLabels.isEmpty else { return nil }
+        return "本轮焦点：\(lockedFocusLabels.joined(separator: " · "))"
     }
 
     public var projectLine: String? {
@@ -329,13 +346,16 @@ public struct PetHUDHoverContent: Equatable {
     }
 
     public var hasMetadata: Bool {
-        projectName != nil || nextStep != nil || canonicalTitle != nil
+        projectName != nil || nextStep != nil || canonicalTitle != nil || !lockedFocusLabels.isEmpty
     }
 
     public var plainTextSummary: String {
         var lines: [String] = [statusTimeLine, fullTaskTag]
         if let canonicalTitle {
             lines.append("关联任务：\(canonicalTitle)")
+        }
+        if let lockedFocusLine {
+            lines.append(lockedFocusLine)
         }
         if let projectLine {
             lines.append(projectLine)
@@ -386,7 +406,7 @@ public enum PetHUDHoverLayout {
         let nextStep = input.taskMetadata?.nextStep
 
         let canonicalTitle: String? = {
-            guard let rawTitle = input.taskMetadata?.taskTitle else { return nil }
+            guard let rawTitle = input.taskMetadata?.taskTitle ?? input.canonicalTaskTitle else { return nil }
             let normTitle = MemoryHubTaskMatcher.normalize(rawTitle)
             let normTag = MemoryHubTaskMatcher.normalize(fullTaskTag)
             if !normTitle.isEmpty && normTitle != normTag {
@@ -395,6 +415,13 @@ public enum PetHUDHoverLayout {
             return nil
         }()
 
+        var seenLocked: Set<String> = []
+        let dedupedLockedFocus = input.lockedFocusLabels.filter { label in
+            let norm = MemoryHubTaskMatcher.normalize(label)
+            guard !norm.isEmpty else { return false }
+            return seenLocked.insert(norm).inserted
+        }
+
         let safeCycles = max(0, input.todayFullFocusCycles)
         let cyclesLine = "今日已完成 \(safeCycles) 轮"
 
@@ -402,6 +429,7 @@ public enum PetHUDHoverLayout {
             statusTimeLine: statusTimeLine,
             fullTaskTag: fullTaskTag,
             canonicalTitle: canonicalTitle,
+            lockedFocusLabels: dedupedLockedFocus,
             projectName: projectName,
             nextStep: nextStep,
             cyclesLine: cyclesLine
@@ -414,11 +442,12 @@ public enum PetHUDHoverLayout {
         let statusW = PetHUDAdaptiveLayout.estimatedSubtitleWidth(content.statusTimeLine) + 18.0
         let tagW = PetHUDAdaptiveLayout.estimatedSubtitleWidth(content.fullTaskTag) * 1.18
         let titleW = content.canonicalTitle.map { PetHUDAdaptiveLayout.estimatedSubtitleWidth($0) + 16.0 } ?? 0
+        let lockedW = content.lockedFocusLine.map { PetHUDAdaptiveLayout.estimatedSubtitleWidth($0) + 20.0 } ?? 0
         let projectW = content.projectLine.map { PetHUDAdaptiveLayout.estimatedSubtitleWidth($0) + 20.0 } ?? 0
         let nextStepW = content.nextStepLine.map { PetHUDAdaptiveLayout.estimatedSubtitleWidth($0) + 20.0 } ?? 0
         let cyclesW = PetHUDAdaptiveLayout.estimatedSubtitleWidth(content.cyclesLine) + 20.0
 
-        let desiredInnerW = max(statusW, tagW, titleW, projectW, nextStepW, cyclesW)
+        let desiredInnerW = max(statusW, tagW, titleW, lockedW, projectW, nextStepW, cyclesW)
         let width = max(minPopoverWidth, min(maxPopoverWidth, Int(ceil(desiredInnerW + horizontalPadding))))
         let contentInnerWidth = Double(width) - horizontalPadding
 
@@ -439,6 +468,10 @@ public enum PetHUDHoverLayout {
 
         if let canonicalTitle = content.canonicalTitle {
             height += 4 + wrappedLineCount(canonicalTitle, scale: 1.0, leadingIconWidth: 16.0) * 16
+        }
+
+        if let lockedFocusLine = content.lockedFocusLine {
+            height += 4 + wrappedLineCount(lockedFocusLine, scale: 1.0, leadingIconWidth: 18.0) * 16
         }
 
         if content.projectName != nil || content.nextStep != nil {

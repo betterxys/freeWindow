@@ -37,6 +37,7 @@ public struct DriftObservationSample: Equatable {
     public let workspaceName: String?
     public let isActiveWork: Bool
     public let isMeetingActive: Bool
+    public let isCommsMode: Bool
     public let idleSeconds: TimeInterval
 
     public init(
@@ -47,6 +48,7 @@ public struct DriftObservationSample: Equatable {
         workspaceName: String? = nil,
         isActiveWork: Bool = true,
         isMeetingActive: Bool = false,
+        isCommsMode: Bool = false,
         idleSeconds: TimeInterval = 0
     ) {
         self.now = now
@@ -59,6 +61,7 @@ public struct DriftObservationSample: Equatable {
         self.workspaceName = workspaceName.flatMap { WorkspaceContextExtractor.sanitizeWorkspaceToken($0) }
         self.isActiveWork = isActiveWork
         self.isMeetingActive = isMeetingActive
+        self.isCommsMode = isCommsMode
         self.idleSeconds = max(0, idleSeconds)
     }
 }
@@ -187,6 +190,19 @@ public final class CycleIntentionDriftMonitor {
             return CycleIntentionDriftState(
                 isDrifting: false,
                 continuousDriftSeconds: 0,
+                driftSubtitle: nil,
+                emittedEvent: nil,
+                verdict: .neutral
+            )
+        }
+
+        // Respect full-day communication mode: suppress drift micro-hint & pause drift accumulation
+        if sample.isCommsMode {
+            isDrifting = false
+            nonAlignedStreakSeconds = 0
+            return CycleIntentionDriftState(
+                isDrifting: false,
+                continuousDriftSeconds: continuousDriftSeconds,
                 driftSubtitle: nil,
                 emittedEvent: nil,
                 verdict: .neutral

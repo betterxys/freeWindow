@@ -611,6 +611,7 @@ runPetHUDHoverTests()
 runProactivityFixesTests()
 runCommsAndBufferTests()
 runCycleIntentionTests()
+runCrossFeatureSynergyTests()
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)

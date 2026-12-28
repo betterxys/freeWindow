@@ -88,6 +88,9 @@ public struct AppConfig: Codable, Equatable {
         case hindsightBaseURL
         case hindsightBank
         case hindsightRecallEnabled
+        case audioDictationWhitelist
+        case enablePostBreakBuffer
+        case postBreakBufferMinutes
     }
 
     public init(from decoder: Decoder) throws {
@@ -110,6 +113,9 @@ public struct AppConfig: Codable, Equatable {
         self.hindsightBaseURL = try c.decodeIfPresent(String.self, forKey: .hindsightBaseURL)
         self.hindsightBank = try c.decodeIfPresent(String.self, forKey: .hindsightBank)
         self.hindsightRecallEnabled = try c.decodeIfPresent(Bool.self, forKey: .hindsightRecallEnabled)
+        self.audioDictationWhitelist = try c.decodeIfPresent([String].self, forKey: .audioDictationWhitelist)
+        self.enablePostBreakBuffer = try c.decodeIfPresent(Bool.self, forKey: .enablePostBreakBuffer)
+        self.postBreakBufferMinutes = try c.decodeIfPresent(Int.self, forKey: .postBreakBufferMinutes)
     }
 
     public func toPomodoroSettings() -> AutoPomodoroSettings {

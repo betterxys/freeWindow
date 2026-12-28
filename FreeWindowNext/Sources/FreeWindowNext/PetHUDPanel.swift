@@ -23,6 +23,7 @@ final class PetHUDModel: ObservableObject {
     @Published var taskMetadata: PetHUDTaskMetadata? = nil
     @Published var canonicalTaskTitle: String? = nil
     @Published var lockedIntentionLabel: String? = nil
+    @Published var lockedIntentionFullLabels: [String] = []
     @Published var isAwaitingIntention: Bool = false
     @Published var isIntentionDrifting: Bool = false
     @Published var intentionDriftHint: String? = nil
@@ -67,15 +68,30 @@ final class PetHUDModel: ObservableObject {
                 isElapsedTime: isElapsedTime,
                 taskTag: taskTag,
                 todayFullFocusCycles: todayFullFocusCycles,
-                taskMetadata: taskMetadata
+                taskMetadata: taskMetadata,
+                canonicalTaskTitle: canonicalTaskTitle,
+                lockedFocusLabels: lockedIntentionFullLabels
             )
         )
     }
 
     func currentMetrics() -> PetHUDCapsuleMetrics {
-        PetHUDAdaptiveLayout.panelMetrics(
-            statusLabel: statusLabel,
-            taskTag: taskTag,
+        let isSubtleDrift = (mood == .focused && isIntentionDrifting && !isAwaitingIntention)
+        let effectiveStatus: String
+        let effectiveTag: String
+        if isAwaitingIntention {
+            effectiveStatus = "待选焦点"
+            effectiveTag = "点击开始"
+        } else if isSubtleDrift, let hint = intentionDriftHint, !hint.isEmpty {
+            effectiveStatus = ""
+            effectiveTag = hint
+        } else {
+            effectiveStatus = statusLabel
+            effectiveTag = lockedIntentionLabel ?? taskTag
+        }
+        return PetHUDAdaptiveLayout.panelMetrics(
+            statusLabel: effectiveStatus,
+            taskTag: effectiveTag,
             hasBubble: bubbleText != nil,
             hasSnooze: showWarningSnooze,
             hasHandoff: resumeHandoffCard != nil,
@@ -611,6 +627,21 @@ private struct PetHUDHoverDetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let lockedFocusLine = content.lockedFocusLine {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "target")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(accent.opacity(0.95))
+                        .padding(.top, 2)
+                    Text(lockedFocusLine)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(Color(red: 0.86, green: 0.92, blue: 0.99))
+                        .lineSpacing(1.5)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if content.projectName != nil || content.nextStep != nil {
                 Rectangle()
                     .fill(Color.white.opacity(0.11))
@@ -876,6 +907,51 @@ final class PetHUDController: NSObject {
     /// Convenience overload accepting a Memory Hub active task candidate directly.
     func setTaskMetadata(from candidate: MemoryHubTaskCandidate?) {
         setTaskMetadata(candidate.map { PetHUDTaskMetadata(from: $0) })
+    }
+
+    /// Synchronizes cycle-opening intention & subtle drift state while keeping adaptive capsule width and hover fresh.
+    func updateCycleIntentionState(
+        lockedLabel: String?,
+        fullLabels: [String],
+        isAwaiting: Bool
+    ) {
+        var needsLayoutSync = false
+        var needsHoverRefresh = false
+        if model.lockedIntentionLabel != lockedLabel {
+            model.lockedIntentionLabel = lockedLabel
+            needsLayoutSync = true
+            needsHoverRefresh = true
+        }
+        if model.lockedIntentionFullLabels != fullLabels {
+            model.lockedIntentionFullLabels = fullLabels
+            needsHoverRefresh = true
+        }
+        if model.isAwaitingIntention != isAwaiting {
+            model.isAwaitingIntention = isAwaiting
+            needsLayoutSync = true
+            needsHoverRefresh = true
+        }
+        if needsLayoutSync {
+            syncPanelLayoutIfNeeded()
+        }
+        if needsHoverRefresh {
+            refreshHoverPopoverIfVisible()
+        }
+    }
+
+    func updateCycleIntentionDrift(isDrifting: Bool, hint: String?) {
+        var needsLayoutSync = false
+        if model.isIntentionDrifting != isDrifting {
+            model.isIntentionDrifting = isDrifting
+            needsLayoutSync = true
+        }
+        if model.intentionDriftHint != hint {
+            model.intentionDriftHint = hint
+            needsLayoutSync = true
+        }
+        if needsLayoutSync {
+            syncPanelLayoutIfNeeded()
+        }
     }
 
     /// Backward-compatible unified state updater; all parameters are optional with defaults.

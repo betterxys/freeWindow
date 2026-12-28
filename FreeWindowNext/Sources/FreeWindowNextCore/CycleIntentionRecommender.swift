@@ -140,6 +140,21 @@ public struct LockedCycleIntention: Codable, Equatable {
             return []
         }
     }
+
+    /// Untruncated titles of locked 1–2 focus items for PetHUD hover detail popover.
+    public var fullLockedTitles: [String] {
+        switch decisionKind {
+        case .selected:
+            return selectedCandidates.map(\.title)
+        case .rejected:
+            if let custom = customGoalText, !custom.isEmpty {
+                return [custom]
+            }
+            return []
+        case .skipped:
+            return []
+        }
+    }
 }
 
 public struct RecentFocusTagStat: Codable, Equatable {
