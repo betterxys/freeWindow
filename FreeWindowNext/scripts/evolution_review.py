@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -34,6 +35,7 @@ BASE_DIR = pathlib.Path.home() / ".freewindow"
 LOGS_DIR = BASE_DIR / "logs"
 REVIEWS_DIR = BASE_DIR / "reviews"
 CONFIG_FILE = BASE_DIR / "next-config.json"
+INTENTION_FEEDBACK_FILE = BASE_DIR / "intention-feedback.json"
 
 OPENAI_EVOLUTION_MAX_TOKENS = 65536
 OPENAI_EVOLUTION_TIMEOUT_SECONDS = 60
@@ -585,6 +587,332 @@ def _pct(rate: float) -> str:
     return f"{rate * 100:.1f}%"
 
 
+_SECRET_LABEL_RE = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{10,}|Bearer\s+\S+|https?://\S+|\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_short_label(text: str, max_len: int = 24) -> str:
+    cleaned = " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split())
+    if not cleaned:
+        return ""
+    cleaned = _SECRET_LABEL_RE.sub("", cleaned).strip(" -|/:;,")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip()
+    return cleaned
+
+
+def _split_csv(raw: str) -> list:
+    if not raw:
+        return []
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
+def _extract_hour(payload: dict, ts_str: str) -> str:
+    raw_hour = payload.get("hour")
+    if raw_hour is not None and str(raw_hour).strip() != "":
+        try:
+            h = int(str(raw_hour).strip()) % 24
+            return str(h)
+        except ValueError:
+            pass
+    if ts_str:
+        try:
+            dt = datetime.datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+            return str(dt.hour)
+        except ValueError:
+            pass
+    return ""
+
+
+def summarize_cycle_intention(records: list) -> dict:
+    shown = 0
+    selected = 0
+    rejected = 0
+    skipped = 0
+    drift_count = 0
+    drift_total_seconds = 0
+    custom_goal_rejections = 0
+    alignment_counts = collections.Counter()
+    item_selected = collections.Counter()
+    item_rejected = collections.Counter()
+    item_labels = {}
+
+    for r in records:
+        ev = str(r.get("event") or "")
+        payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+        if ev == "cycle_intention_shown":
+            shown += 1
+            c_ids = _split_csv(payload.get("candidate_ids", ""))
+            c_labels = _split_csv(payload.get("candidate_labels", ""))
+            for cid, lbl in zip(c_ids, c_labels):
+                safe = _sanitize_short_label(lbl)
+                if safe and cid not in item_labels:
+                    item_labels[cid] = safe
+        elif ev == "cycle_intention_selected":
+            selected += 1
+            s_ids = _split_csv(payload.get("selected_ids", ""))
+            s_labels = _split_csv(payload.get("selected_labels", ""))
+            for idx, cid in enumerate(s_ids):
+                item_selected[cid] += 1
+                if idx < len(s_labels):
+                    safe = _sanitize_short_label(s_labels[idx])
+                    if safe:
+                        item_labels[cid] = safe
+        elif ev == "cycle_intention_rejected":
+            rejected += 1
+            if str(payload.get("has_custom_goal", "")).lower() == "true":
+                custom_goal_rejections += 1
+            r_ids = _split_csv(payload.get("shown_ids", ""))
+            r_labels = _split_csv(payload.get("shown_labels", ""))
+            for idx, cid in enumerate(r_ids):
+                item_rejected[cid] += 1
+                if idx < len(r_labels):
+                    safe = _sanitize_short_label(r_labels[idx])
+                    if safe and cid not in item_labels:
+                        item_labels[cid] = safe
+        elif ev == "cycle_intention_skipped":
+            skipped += 1
+        elif ev == "cycle_intention_drift":
+            drift_count += 1
+            drift_total_seconds += max(0, _safe_int(payload.get("drift_seconds"), 0))
+        elif ev == "cycle_intention_outcome":
+            align = str(payload.get("alignment") or "unplanned").strip().lower()
+            if align not in ("aligned", "partial", "deviated", "unplanned"):
+                align = "unplanned"
+            alignment_counts[align] += 1
+
+    decisions_total = selected + rejected + skipped
+    denom = shown if shown > 0 else decisions_total
+    adoption_rate = round(min(1.0, selected / denom), 4) if denom > 0 else 0.0
+    rejection_rate = round(min(1.0, rejected / denom), 4) if denom > 0 else 0.0
+    skip_rate = round(min(1.0, skipped / denom), 4) if denom > 0 else 0.0
+
+    aligned = alignment_counts["aligned"]
+    partial = alignment_counts["partial"]
+    deviated = alignment_counts["deviated"]
+    unplanned = alignment_counts["unplanned"]
+    planned_outcomes = aligned + partial + deviated
+    outcomes_total = planned_outcomes + unplanned
+    alignment_rate = round(min(1.0, (aligned + 0.5 * partial) / planned_outcomes), 4) if planned_outcomes > 0 else 0.0
+
+    top_adopted = [
+        {"id": cid, "label": item_labels.get(cid, cid), "selected": count}
+        for cid, count in item_selected.most_common(5)
+    ]
+    top_rejected = [
+        {"id": cid, "label": item_labels.get(cid, cid), "rejected": count}
+        for cid, count in item_rejected.most_common(5)
+    ]
+
+    return {
+        "shown": shown,
+        "selected": selected,
+        "rejected": rejected,
+        "skipped": skipped,
+        "custom_goal_rejections": custom_goal_rejections,
+        "adoption_rate": adoption_rate,
+        "rejection_rate": rejection_rate,
+        "skip_rate": skip_rate,
+        "drift_count": drift_count,
+        "drift_total_seconds": drift_total_seconds,
+        "outcomes_total": outcomes_total,
+        "planned_outcomes": planned_outcomes,
+        "aligned_outcomes": aligned,
+        "partial_outcomes": partial,
+        "deviated_outcomes": deviated,
+        "unplanned_outcomes": unplanned,
+        "alignment_rate": alignment_rate,
+        "top_adopted_items": top_adopted,
+        "top_rejected_items": top_rejected,
+    }
+
+
+def build_cycle_intention_insights(recent_ci: dict, baseline_ci: dict) -> list:
+    insights = []
+    if recent_ci["shown"] == 0 and baseline_ci["shown"] == 0 and recent_ci["drift_count"] == 0:
+        insights.append("当前统计窗口内尚无开局焦点推荐样本；开启「开局焦点推荐」后将自动采集采纳率、负反馈率与对齐度。")
+        return insights
+
+    src = recent_ci if recent_ci["shown"] >= 3 else baseline_ci
+    src_label = "近窗口" if recent_ci["shown"] >= 3 else "基线窗口"
+
+    if src["shown"] >= 3:
+        if src["rejection_rate"] >= 0.35:
+            top_rej = "、".join(x["label"] for x in src["top_rejected_items"][:3]) or "部分历史候选"
+            insights.append(
+                f"{src_label}「都不准」负反馈率偏高（{_pct(src['rejection_rate'])}，{src['rejected']}/{src['shown']}），"
+                f"高频被拒项为 {top_rej}，建议运行权重校准对高频被拒任务降权并清理过期 Memory Hub 活跃任务。"
+            )
+        elif src["adoption_rate"] >= 0.55 and src["rejection_rate"] < 0.20:
+            insights.append(
+                f"{src_label}推荐命中率健康：采纳率 {_pct(src['adoption_rate'])}、「都不准」率仅 {_pct(src['rejection_rate'])}，当前推荐特征权重有效。"
+            )
+        else:
+            insights.append(
+                f"{src_label}推荐采纳率 {_pct(src['adoption_rate'])}、跳过率 {_pct(src['skip_rate'])}、「都不准」率 {_pct(src['rejection_rate'])}，可继续积累反馈样本并通过权重校准微调。"
+            )
+
+    if src["planned_outcomes"] >= 2:
+        if src["alignment_rate"] >= 0.70:
+            insights.append(
+                f"计划 vs 实际对齐度良好（{_pct(src['alignment_rate'])}，对齐 {src['aligned_outcomes']}/{src['planned_outcomes']} 轮），开局锁定焦点有助于稳住单轮目标。"
+            )
+        else:
+            insights.append(
+                f"计划 vs 实际对齐度偏低（{_pct(src['alignment_rate'])}，偏离 {src['deviated_outcomes']}/{src['planned_outcomes']} 轮），建议检查中途打断源或拆小单轮焦点粒度。"
+            )
+
+    if recent_ci["drift_count"] >= 3:
+        insights.append(
+            f"近窗口累计触发 {recent_ci['drift_count']} 次偏离微提示（约 {round(recent_ci['drift_total_seconds'] / 60.0, 1)} 分钟），桌宠轻提示正在捕捉离题漂移。"
+        )
+    return insights
+
+
+def calibrate_intention_feedback(
+    logs_dir: pathlib.Path,
+    end_date: datetime.date,
+    days: int = 14,
+    feedback_file: pathlib.Path = INTENTION_FEEDBACK_FILE,
+    dry_run: bool = False,
+) -> dict:
+    """Rebuilds and calibrates ~/.freewindow/intention-feedback.json from historical JSONL telemetry.
+    Only stores aggregated counts, task IDs, sanitized short labels, hourly affinities and calibrated weights.
+    """
+    window_dates = date_window(end_date, max(1, days))
+    total_shown = 0
+    total_selected = 0
+    total_rejected = 0
+    total_skipped = 0
+
+    items = {}
+    weighted_sel = collections.defaultdict(float)
+    weighted_rej = collections.defaultdict(float)
+    weighted_skip = collections.defaultdict(float)
+
+    def _ensure_item(cid: str, label: str = "") -> dict:
+        entry = items.get(cid)
+        safe_label = _sanitize_short_label(label)
+        if entry is None:
+            entry = {
+                "id": cid,
+                "label": safe_label or _sanitize_short_label(cid),
+                "shown_count": 0,
+                "selected_count": 0,
+                "rejected_count": 0,
+                "skipped_count": 0,
+                "hourly_selected": {},
+                "hourly_rejected": {},
+                "calibrated_weight": 0.0,
+                "last_selected_at": None,
+                "last_rejected_at": None,
+            }
+            items[cid] = entry
+        elif safe_label:
+            entry["label"] = safe_label
+        return entry
+
+    for day_str in window_dates:
+        log_path = logs_dir / f"{day_str}.jsonl"
+        if not log_path.exists():
+            continue
+        day_date = datetime.date.fromisoformat(day_str)
+        age_days = max(0, (end_date - day_date).days)
+        decay = 0.5 ** (age_days / 7.0)
+
+        for r in parse_jsonl(log_path):
+            ev = str(r.get("event") or "")
+            if not ev.startswith("cycle_intention_"):
+                continue
+            payload = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+            ts_str = str(r.get("ts") or "")
+            hour_key = _extract_hour(payload, ts_str)
+
+            if ev == "cycle_intention_shown":
+                total_shown += 1
+                c_ids = _split_csv(payload.get("candidate_ids", ""))
+                c_labels = _split_csv(payload.get("candidate_labels", ""))
+                for idx, cid in enumerate(c_ids):
+                    lbl = c_labels[idx] if idx < len(c_labels) else ""
+                    entry = _ensure_item(cid, lbl)
+                    entry["shown_count"] += 1
+            elif ev == "cycle_intention_selected":
+                total_selected += 1
+                s_ids = _split_csv(payload.get("selected_ids", ""))
+                s_labels = _split_csv(payload.get("selected_labels", ""))
+                for idx, cid in enumerate(s_ids):
+                    lbl = s_labels[idx] if idx < len(s_labels) else ""
+                    entry = _ensure_item(cid, lbl)
+                    entry["selected_count"] += 1
+                    weighted_sel[cid] += decay
+                    if hour_key:
+                        entry["hourly_selected"][hour_key] = entry["hourly_selected"].get(hour_key, 0) + 1
+                    if ts_str:
+                        entry["last_selected_at"] = ts_str
+            elif ev == "cycle_intention_rejected":
+                total_rejected += 1
+                r_ids = _split_csv(payload.get("shown_ids", ""))
+                r_labels = _split_csv(payload.get("shown_labels", ""))
+                for idx, cid in enumerate(r_ids):
+                    lbl = r_labels[idx] if idx < len(r_labels) else ""
+                    entry = _ensure_item(cid, lbl)
+                    entry["rejected_count"] += 1
+                    weighted_rej[cid] += decay
+                    if hour_key:
+                        entry["hourly_rejected"][hour_key] = entry["hourly_rejected"].get(hour_key, 0) + 1
+                    if ts_str:
+                        entry["last_rejected_at"] = ts_str
+                custom_lbl = _sanitize_short_label(payload.get("custom_label", ""))
+                if custom_lbl and custom_lbl != "常规专注":
+                    custom_id = f"tag:{custom_lbl}"
+                    entry = _ensure_item(custom_id, custom_lbl)
+                    entry["selected_count"] += 1
+                    weighted_sel[custom_id] += decay * 0.8
+                    if hour_key:
+                        entry["hourly_selected"][hour_key] = entry["hourly_selected"].get(hour_key, 0) + 1
+                    if ts_str:
+                        entry["last_selected_at"] = ts_str
+            elif ev == "cycle_intention_skipped":
+                total_skipped += 1
+                k_ids = _split_csv(payload.get("shown_ids", ""))
+                for cid in k_ids:
+                    entry = _ensure_item(cid, "")
+                    entry["skipped_count"] += 1
+                    weighted_skip[cid] += decay
+
+    for cid, entry in items.items():
+        w_sel = weighted_sel[cid]
+        w_rej = weighted_rej[cid]
+        w_skip = weighted_skip[cid]
+        raw_weight = (w_sel * 2.5 - w_rej * 5.0 - w_skip * 0.4) / (1.0 + 0.15 * (w_sel + w_rej))
+        entry["calibrated_weight"] = round(max(-18.0, min(14.0, raw_weight)), 2)
+
+    profile = {
+        "schema_version": 1,
+        "updated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "total_shown": total_shown,
+        "total_selected": total_selected,
+        "total_rejected": total_rejected,
+        "total_skipped": total_skipped,
+        "items": items,
+    }
+
+    written = False
+    if not dry_run and (total_shown > 0 or total_selected > 0 or total_rejected > 0 or total_skipped > 0):
+        secure_write(feedback_file, json.dumps(profile, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        written = True
+
+    return {
+        "written": written,
+        "feedback_file": str(feedback_file),
+        "window_days": len(window_dates),
+        "items_calibrated": len(items),
+        "profile": profile,
+    }
+
+
 def evaluate_base_verdicts(
     recent_base: dict,
     baseline_base: dict,
@@ -1065,6 +1393,10 @@ def build_evolution_summary(
     recent_four_bill = summarize_window_four_category_bill(logs_dir, recent_sel["active_dates"])
     baseline_four_bill = summarize_window_four_category_bill(logs_dir, baseline_sel["active_dates"])
 
+    recent_ci = summarize_cycle_intention(recent_records)
+    baseline_ci = summarize_cycle_intention(baseline_records)
+    ci_insights = build_cycle_intention_insights(recent_ci, baseline_ci)
+
     base_verdicts = evaluate_base_verdicts(
         recent_base,
         baseline_base,
@@ -1150,6 +1482,11 @@ def build_evolution_summary(
             "recent": recent_ai,
             "baseline": baseline_ai,
         },
+        "cycle_intention": {
+            "recent": recent_ci,
+            "baseline": baseline_ci,
+            "insights": ci_insights,
+        },
         "verdicts": all_verdicts,
         "verdict_counts": {
             VERDICT_KEEP: verdict_counts[VERDICT_KEEP],
@@ -1175,6 +1512,7 @@ def build_evolution_prompt_payload(summary: dict, model: str) -> dict:
         "four_category_time_bill": summary.get("four_category_time_bill"),
         "base_features": summary["base_features"],
         "ai_features": summary["ai_features"],
+        "cycle_intention": summary.get("cycle_intention", {}),
         "rule_verdicts": [
             {
                 "id": v["id"],
@@ -1525,6 +1863,38 @@ def render_markdown(summary: dict, ai_text: str, ai_meta: dict) -> str:
                 f"{m['consecutive_ignores']} / {m['consecutive_overrides']} | {backoff_str} |"
             )
 
+    ci_block = summary.get("cycle_intention") or {}
+    ci_recent = ci_block.get("recent") or {}
+    ci_base = ci_block.get("baseline") or {}
+    ci_insights = ci_block.get("insights") or []
+    if (
+        ci_recent.get("shown", 0) > 0
+        or ci_base.get("shown", 0) > 0
+        or ci_recent.get("drift_count", 0) > 0
+        or ci_base.get("drift_count", 0) > 0
+    ):
+        lines.extend([
+            "",
+            "### 开局焦点推荐准确度与对齐洞察",
+            "",
+            "| 统计窗口 | 推荐曝光 | 采纳率 | 「都不准」负反馈率 | 跳过率 | 计划 vs 实际对齐度 | 偏离微提示次数 |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+            (
+                f"| 近 {rw['days']} 天 | {ci_recent.get('shown', 0)} | {_pct(ci_recent.get('adoption_rate', 0.0))} "
+                f"| {_pct(ci_recent.get('rejection_rate', 0.0))} | {_pct(ci_recent.get('skip_rate', 0.0))} "
+                f"| {_pct(ci_recent.get('alignment_rate', 0.0))} ({ci_recent.get('aligned_outcomes', 0)}/{ci_recent.get('planned_outcomes', 0)}) "
+                f"| {ci_recent.get('drift_count', 0)} |"
+            ),
+            (
+                f"| 基线 {bw['days']} 天 | {ci_base.get('shown', 0)} | {_pct(ci_base.get('adoption_rate', 0.0))} "
+                f"| {_pct(ci_base.get('rejection_rate', 0.0))} | {_pct(ci_base.get('skip_rate', 0.0))} "
+                f"| {_pct(ci_base.get('alignment_rate', 0.0))} ({ci_base.get('aligned_outcomes', 0)}/{ci_base.get('planned_outcomes', 0)}) "
+                f"| {ci_base.get('drift_count', 0)} |"
+            ),
+        ])
+        for note in ci_insights:
+            lines.append(f"- {note}")
+
     lines.extend(["", "## 二、零使用与低效功能清单", ""])
     if summary["zero_usage_features"]:
         lines.append("### 零使用功能")
@@ -1587,6 +1957,9 @@ def main(argv=None) -> int:
     parser.add_argument("--logs-dir", type=pathlib.Path, default=LOGS_DIR, help="Path to JSONL logs directory")
     parser.add_argument("--reviews-dir", type=pathlib.Path, default=REVIEWS_DIR, help="Path to output reviews directory")
     parser.add_argument("--config", type=pathlib.Path, default=CONFIG_FILE, help="Path to next-config.json")
+    parser.add_argument("--feedback-file", type=pathlib.Path, default=None, help="Path to intention-feedback.json for weight calibration")
+    parser.add_argument("--calibrate-feedback", action="store_true", help="Rebuild and calibrate intention-feedback.json weights from recent logs")
+    parser.add_argument("--calibration-days", type=int, default=14, help="Lookback days for intention feedback calibration (default: 14)")
     parser.add_argument("--dry-run", action="store_true", help="Run full analysis and print output without writing files")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Print structured JSON output to stdout")
     args = parser.parse_args(argv)
@@ -1612,6 +1985,23 @@ def main(argv=None) -> int:
     summary["ai_review_meta"] = ai_meta
     md_content = render_markdown(summary, ai_text=ai_text, ai_meta=ai_meta)
     report_path = args.reviews_dir / f"evolution-{end_date.isoformat()}.md"
+
+    calibration_result = None
+    if args.calibrate_feedback or args.feedback_file is not None:
+        target_feedback_file = args.feedback_file or INTENTION_FEEDBACK_FILE
+        calibration_result = calibrate_intention_feedback(
+            logs_dir=args.logs_dir,
+            end_date=end_date,
+            days=max(1, args.calibration_days),
+            feedback_file=target_feedback_file,
+            dry_run=args.dry_run,
+        )
+        summary["intention_feedback_calibration"] = {
+            "written": calibration_result["written"],
+            "feedback_file": calibration_result["feedback_file"],
+            "window_days": calibration_result["window_days"],
+            "items_calibrated": calibration_result["items_calibrated"],
+        }
 
     if not args.dry_run:
         args.reviews_dir.mkdir(parents=True, exist_ok=True)

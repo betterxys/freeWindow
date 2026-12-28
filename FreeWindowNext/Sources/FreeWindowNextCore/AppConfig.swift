@@ -10,6 +10,7 @@ public struct AppConfig: Codable, Equatable {
     public var longBreakMinutes: Int
     public var cameraPostureEnabled: Bool
     public var thrashAlertEnabled: Bool
+    public var cycleIntentionEnabled: Bool
     public var launchAtLogin: Bool
     public var currentTaskTag: String
     public var postureBaseline: PostureBaseline?
@@ -34,6 +35,7 @@ public struct AppConfig: Codable, Equatable {
         longBreakMinutes: Int = 15,
         cameraPostureEnabled: Bool = false,
         thrashAlertEnabled: Bool = false,
+        cycleIntentionEnabled: Bool = true,
         launchAtLogin: Bool = false,
         currentTaskTag: String = "常规专注",
         postureBaseline: PostureBaseline? = nil,
@@ -54,6 +56,7 @@ public struct AppConfig: Codable, Equatable {
         self.longBreakMinutes = longBreakMinutes
         self.cameraPostureEnabled = cameraPostureEnabled
         self.thrashAlertEnabled = thrashAlertEnabled
+        self.cycleIntentionEnabled = cycleIntentionEnabled
         self.launchAtLogin = launchAtLogin
         self.currentTaskTag = currentTaskTag
         self.postureBaseline = postureBaseline
@@ -65,6 +68,48 @@ public struct AppConfig: Codable, Equatable {
         self.audioDictationWhitelist = audioDictationWhitelist
         self.enablePostBreakBuffer = enablePostBreakBuffer
         self.postBreakBufferMinutes = postBreakBufferMinutes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case openAIBaseURL
+        case openAIModel
+        case openAIApiKey
+        case workMinutes
+        case shortBreakMinutes
+        case longBreakMinutes
+        case cameraPostureEnabled
+        case thrashAlertEnabled
+        case cycleIntentionEnabled
+        case launchAtLogin
+        case currentTaskTag
+        case postureBaseline
+        case petOriginX
+        case petOriginY
+        case hindsightBaseURL
+        case hindsightBank
+        case hindsightRecallEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AppConfig()
+        self.openAIBaseURL = try c.decodeIfPresent(String.self, forKey: .openAIBaseURL) ?? defaults.openAIBaseURL
+        self.openAIModel = try c.decodeIfPresent(String.self, forKey: .openAIModel) ?? defaults.openAIModel
+        self.openAIApiKey = try c.decodeIfPresent(String.self, forKey: .openAIApiKey)
+        self.workMinutes = try c.decodeIfPresent(Int.self, forKey: .workMinutes) ?? defaults.workMinutes
+        self.shortBreakMinutes = try c.decodeIfPresent(Int.self, forKey: .shortBreakMinutes) ?? defaults.shortBreakMinutes
+        self.longBreakMinutes = try c.decodeIfPresent(Int.self, forKey: .longBreakMinutes) ?? defaults.longBreakMinutes
+        self.cameraPostureEnabled = try c.decodeIfPresent(Bool.self, forKey: .cameraPostureEnabled) ?? defaults.cameraPostureEnabled
+        self.thrashAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .thrashAlertEnabled) ?? defaults.thrashAlertEnabled
+        self.cycleIntentionEnabled = try c.decodeIfPresent(Bool.self, forKey: .cycleIntentionEnabled) ?? defaults.cycleIntentionEnabled
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
+        self.currentTaskTag = try c.decodeIfPresent(String.self, forKey: .currentTaskTag) ?? defaults.currentTaskTag
+        self.postureBaseline = try c.decodeIfPresent(PostureBaseline.self, forKey: .postureBaseline)
+        self.petOriginX = try c.decodeIfPresent(Double.self, forKey: .petOriginX)
+        self.petOriginY = try c.decodeIfPresent(Double.self, forKey: .petOriginY)
+        self.hindsightBaseURL = try c.decodeIfPresent(String.self, forKey: .hindsightBaseURL)
+        self.hindsightBank = try c.decodeIfPresent(String.self, forKey: .hindsightBank)
+        self.hindsightRecallEnabled = try c.decodeIfPresent(Bool.self, forKey: .hindsightRecallEnabled)
     }
 
     public func toPomodoroSettings() -> AutoPomodoroSettings {
@@ -132,6 +177,7 @@ public enum AppConfigStore {
             cfg.longBreakMinutes = edited.longBreakMinutes
             cfg.currentTaskTag = edited.currentTaskTag
             cfg.thrashAlertEnabled = edited.thrashAlertEnabled
+            cfg.cycleIntentionEnabled = edited.cycleIntentionEnabled
             cfg.cameraPostureEnabled = edited.cameraPostureEnabled
             cfg.openAIBaseURL = edited.openAIBaseURL
             cfg.openAIModel = edited.openAIModel

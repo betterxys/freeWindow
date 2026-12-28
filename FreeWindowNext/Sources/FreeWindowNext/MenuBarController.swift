@@ -9,6 +9,8 @@ final class MenuBarController: NSObject {
     var onTogglePet: (() -> Void)?
     var onToggleDND: (() -> Void)?
     var onSetTaskTag: (() -> Void)?
+    var onToggleCycleIntention: (() -> Void)?
+    var onOpenCycleIntention: (() -> Void)?
     var onTriggerTestBreak: (() -> Void)?
     var onOpenPreferences: (() -> Void)?
     var onOpenLogsFolder: (() -> Void)?
@@ -18,6 +20,7 @@ final class MenuBarController: NSObject {
     var isDND: Bool = false
     var isPetHidden: Bool = false
     var isAXTrusted: Bool = true
+    var isCycleIntentionEnabled: Bool = true
     var currentTag: String = "常规专注"
     var todayFullFocusCycles: Int = 0
 
@@ -59,6 +62,15 @@ final class MenuBarController: NSObject {
         let tagItem = NSMenuItem(title: "任务标签：\(currentTag)（点击修改）", action: #selector(actTag), keyEquivalent: "")
         tagItem.target = self
         menu.addItem(tagItem)
+
+        let openIntentionItem = NSMenuItem(title: "选择本轮焦点任务…", action: #selector(actOpenCycleIntention), keyEquivalent: "")
+        openIntentionItem.target = self
+        menu.addItem(openIntentionItem)
+
+        let toggleIntentionItem = NSMenuItem(title: "开局焦点推荐", action: #selector(actToggleCycleIntention), keyEquivalent: "")
+        toggleIntentionItem.target = self
+        toggleIntentionItem.state = isCycleIntentionEnabled ? .on : .off
+        menu.addItem(toggleIntentionItem)
 
         let dndItem = NSMenuItem(title: isDND ? "关闭勿扰模式（恢复自动计时）" : "开启勿扰模式（暂停计时）", action: #selector(actDND), keyEquivalent: "")
         dndItem.target = self
@@ -104,6 +116,8 @@ final class MenuBarController: NSObject {
     @objc private func actPet() { onTogglePet?() }
     @objc private func actDND() { onToggleDND?() }
     @objc private func actTag() { onSetTaskTag?() }
+    @objc private func actToggleCycleIntention() { onToggleCycleIntention?() }
+    @objc private func actOpenCycleIntention() { onOpenCycleIntention?() }
     @objc private func actBreak() { onTriggerTestBreak?() }
     @objc private func actPref() { onOpenPreferences?() }
     @objc private func actLogs() { onOpenLogsFolder?() }

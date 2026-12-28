@@ -610,6 +610,7 @@ runMemoryIntegrationTests()
 runPetHUDHoverTests()
 runProactivityFixesTests()
 runCommsAndBufferTests()
+runCycleIntentionTests()
 
 print("=== Result: \(passed) passed, \(failed) failed ===")
 exit(failed == 0 ? 0 : 1)
