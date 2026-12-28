@@ -401,6 +401,102 @@ class MemoryIntegrationTests(unittest.TestCase):
             self.assertEqual(meta_none["query_source"], "none")
             self.assertEqual(meta_none["hindsight_error_kind"], "no_query_topics")
 
+    def test_memory_hub_14d_hard_ttl_date_parsing_and_derived_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_dir = root / "state"
+            derived_dir = state_dir / "derived"
+            derived_dir.mkdir(parents=True, exist_ok=True)
+            tasks_path = state_dir / "tasks.json"
+            ref_day = datetime.date(2026, 12, 28)
+
+            # All tasks in tasks.json are >14d November zombies with non-ISO updated_at ("未定", "12:18", "11-30")
+            tasks_path.write_text(json.dumps({
+                "ZOMBIE-UNDEF": {
+                    "id": "ZOMBIE-UNDEF",
+                    "title": "旧任务未定",
+                    "project": "legacy",
+                    "status": "OPEN",
+                    "updated_at": "未定",
+                    "source_day": "2026-11-24",
+                    "due": "11-30",
+                },
+                "ZOMBIE-TIME": {
+                    "id": "ZOMBIE-TIME",
+                    "title": "旧任务纯时间",
+                    "project": "legacy",
+                    "status": "OPEN",
+                    "updated_at": "12:18",
+                    "source_day": "2026-11-27",
+                    "due": "11-27",
+                },
+                "TASK-BUS-1202": {
+                    "id": "TASK-BUS-1202",
+                    "title": "合版班车 1202 分工与执行流程，14:00 会议对齐",
+                    "project": "bus",
+                    "status": "OPEN",
+                    "updated_at": "11-30",
+                    "source_day": "2026-11-30",
+                    "due": "12-02",
+                },
+                "OVERDUE-STALE": {
+                    "id": "OVERDUE-STALE",
+                    "title": "过期超7天任务",
+                    "project": "ops",
+                    "status": "OPEN",
+                    "updated_at": "2026-12-16",
+                    "source_day": "2026-12-16",
+                    "due": "2026-12-17",
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Without derived files, 100% of zombies are filtered out -> [] (and fallback queries -> [])
+            self.assertEqual(mi.load_memory_hub_tasks(tasks_file=tasks_path, reference_date=ref_day), [])
+            self.assertEqual(
+                mi.build_memory_hub_fallback_queries(tasks_file=tasks_path, max_queries=2)
+                if datetime.date.today() == ref_day else [],
+                [],
+            )
+
+            # Add weekend insufficient_evidence shells + Friday 2026-12-25 valid derived file
+            for wk in ("2026-12-26", "2026-12-27"):
+                (derived_dir / f"{wk}.json").write_text(json.dumps({
+                    "reasoning_effort": "insufficient_evidence",
+                    "result": {"priorities": [], "candidates": [], "blockers": [], "task_observations": []},
+                }, ensure_ascii=False), encoding="utf-8")
+
+            (derived_dir / "2026-12-25.json").write_text(json.dumps({
+                "reasoning_effort": "high",
+                "result": {
+                    "priorities": [
+                        {
+                            "task_id": "TASK-BUS-1202",
+                            "next_step": "核实 12-30 与 01-07 两批班车排期",
+                            "why": "按 7 天顺延需要核对",
+                        }
+                    ],
+                    "candidates": [
+                        {"title": "RSI 坑位核实", "next_step": "确认先看合版还是搜索坑位"},
+                    ],
+                    "blockers": [
+                        {"text": "分组资料库搜索已发预发；仍待回归确认。"},
+                    ],
+                    "task_observations": [],
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            fresh = mi.load_memory_hub_tasks(tasks_file=tasks_path, reference_date=ref_day, limit=10)
+            ids = [t["id"] for t in fresh]
+            self.assertIn("TASK-BUS-1202", ids)
+            self.assertNotIn("ZOMBIE-UNDEF", ids)
+            self.assertNotIn("ZOMBIE-TIME", ids)
+            self.assertNotIn("OVERDUE-STALE", ids)
+            bus_item = next(t for t in fresh if t["id"] == "TASK-BUS-1202")
+            self.assertIn("12-30", bus_item["title"])
+            self.assertNotIn("1202", bus_item["title"])
+            self.assertTrue(any(t.get("derived_kind") == "candidate" and t["title"] == "RSI 坑位核实" for t in fresh))
+            self.assertTrue(any(t.get("derived_kind") == "blocker" and "分组资料库搜索已发预发" in t["title"] for t in fresh))
+
 
 if __name__ == "__main__":
     unittest.main()

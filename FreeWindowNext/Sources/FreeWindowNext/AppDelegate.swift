@@ -346,7 +346,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.config.currentTaskTag ?? "常规专注"
         }
         cycleIntention.activeWorkspaceProvider = { [weak self] in
-            self?.lastObservedWorkspace ?? self?.rankedPhaseWorkspaces(limit: 1).first
+            guard let self else { return nil }
+            if let ws = self.lastObservedWorkspace ?? self.rankedPhaseWorkspaces(limit: 1).first {
+                return ws
+            }
+            if AccessibilityService.shared.isTrusted,
+               let front = NSWorkspace.shared.frontmostApplication,
+               let frontName = front.localizedName {
+                let rawTitle = AccessibilityService.shared.focusedWindowTitle(for: front.processIdentifier)
+                let docPath = AccessibilityService.shared.focusedWindowDocumentPath(for: front.processIdentifier)
+                if let liveWS = WorkspaceContextExtractor.extractWorkspaceName(
+                    appName: frontName,
+                    windowTitle: rawTitle,
+                    documentPath: docPath
+                ) {
+                    self.lastObservedWorkspace = liveWS
+                    return liveWS
+                }
+            }
+            return nil
+        }
+        cycleIntention.recentWorkspacesProvider = { [weak self] in
+            self?.rankedPhaseWorkspaces(limit: 4) ?? []
         }
         cycleIntention.onIntentionLocked = { [weak self] locked in
             guard let self else { return }

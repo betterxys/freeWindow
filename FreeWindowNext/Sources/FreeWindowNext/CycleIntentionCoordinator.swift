@@ -16,6 +16,7 @@ final class CycleIntentionCoordinator {
 
     var fallbackTaskTagProvider: () -> String = { "常规专注" }
     var activeWorkspaceProvider: () -> String? = { nil }
+    var recentWorkspacesProvider: () -> [String] = { [] }
     var onIntentionLocked: ((LockedCycleIntention) -> Void)?
     var onDriftStateChanged: ((CycleIntentionDriftState) -> Void)?
     var onGateVisibilityChanged: (() -> Void)?
@@ -265,7 +266,7 @@ final class CycleIntentionCoordinator {
     }
 
     private func buildCandidates(nowDate: Date) -> [IntentionCandidate] {
-        let tasks = memoryHubLoader.loadActiveTasks(limit: 30)
+        let tasks = memoryHubLoader.loadActiveTasks(limit: 30, referenceDate: nowDate)
         let recentHistory = RecentFocusLogReader.load(
             logsDirectory: logger.logsDirectory,
             referenceDate: nowDate,
@@ -282,6 +283,7 @@ final class CycleIntentionCoordinator {
             feedbackProfile: feedback,
             currentHour: hour,
             activeWorkspaceName: activeWorkspaceProvider(),
+            recentWorkspaceNames: recentWorkspacesProvider(),
             currentTaskTag: fallbackTaskTagProvider(),
             referenceDate: nowDate
         )

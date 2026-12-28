@@ -295,8 +295,135 @@ def _parse_task_items(raw: Any) -> List[Tuple[str, dict]]:
     return items
 
 
+DEFAULT_MAX_TASK_AGE_DAYS = 14
+DEFAULT_OVERDUE_GRACE_DAYS = 7
+
+_FULL_DATE_RE = re.compile(r"^(20\d{2})-(\d{2})-(\d{2})(?:$|[T\s])")
+_PURE_TIME_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_MONTH_DAY_RE = re.compile(r"^(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$")
+
+
+def _parse_full_date(raw: Any) -> Optional[datetime.date]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    m = _FULL_DATE_RE.match(s)
+    if not m:
+        return None
+    try:
+        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _parse_month_day(
+    raw: Any,
+    anchor_date: Optional[datetime.date],
+    reference_date: datetime.date,
+    allow_future_roll_forward: bool = False,
+) -> Optional[datetime.date]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or _PURE_TIME_RE.match(s):
+        return None
+    m = _MONTH_DAY_RE.match(s)
+    if not m:
+        return None
+    month = int(m.group(1))
+    day = int(m.group(2))
+    base_year = (anchor_date or reference_date).year
+    try:
+        cand = datetime.date(base_year, month, day)
+    except ValueError:
+        return None
+    if allow_future_roll_forward:
+        if anchor_date is not None and (anchor_date - cand).days > 180:
+            try:
+                cand = datetime.date(base_year + 1, month, day)
+            except ValueError:
+                pass
+    else:
+        if (cand - reference_date).days > 30:
+            try:
+                cand = datetime.date(base_year - 1, month, day)
+            except ValueError:
+                pass
+    return cand
+
+
+def resolve_task_effective_date(
+    updated_at: Any,
+    source_day: Any = None,
+    first_seen: Any = None,
+    derived_day: Any = None,
+    reference_date: Optional[datetime.date] = None,
+) -> Optional[datetime.date]:
+    ref = reference_date or datetime.datetime.now().astimezone().date()
+    d_derived = _parse_full_date(derived_day)
+    d_source = _parse_full_date(source_day)
+    d_first = _parse_full_date(first_seen)
+    anchor = d_derived or d_source or d_first
+
+    d_upd = _parse_full_date(updated_at)
+    if d_upd is None:
+        d_upd = _parse_month_day(updated_at, anchor_date=anchor, reference_date=ref, allow_future_roll_forward=False)
+    if d_upd is not None and (d_upd - ref).days > 2:
+        d_upd = None
+
+    valid = [d for d in (d_derived, d_upd, d_source, d_first) if d is not None]
+    return max(valid) if valid else None
+
+
+def resolve_task_due_date(
+    raw_due: Any,
+    anchor_date: Optional[datetime.date],
+    reference_date: Optional[datetime.date] = None,
+) -> Optional[datetime.date]:
+    ref = reference_date or datetime.datetime.now().astimezone().date()
+    d_full = _parse_full_date(raw_due)
+    if d_full is not None:
+        return d_full
+    return _parse_month_day(raw_due, anchor_date=anchor_date, reference_date=ref, allow_future_roll_forward=True)
+
+
+def is_task_fresh(
+    effective_date: Optional[datetime.date],
+    due_date: Optional[datetime.date] = None,
+    reference_date: Optional[datetime.date] = None,
+    max_age_days: int = DEFAULT_MAX_TASK_AGE_DAYS,
+    overdue_grace_days: int = DEFAULT_OVERDUE_GRACE_DAYS,
+) -> bool:
+    if effective_date is None:
+        return False
+    ref = reference_date or datetime.datetime.now().astimezone().date()
+    age_days = max(0, (ref - effective_date).days)
+    if age_days > max(1, int(max_age_days)):
+        return False
+    if due_date is not None:
+        overdue_days = (ref - due_date).days
+        if overdue_days > int(overdue_grace_days) and effective_date <= due_date + datetime.timedelta(days=1):
+            return False
+    return True
+
+
+def _extract_lead_clause(raw: Any, max_len: int = 30) -> str:
+    cleaned = sanitize_text(raw, max_len=100)
+    if not cleaned:
+        return ""
+    for delim in ("；", ";", "。", "，", ","):
+        if delim in cleaned:
+            head = cleaned.split(delim, 1)[0].strip()
+            if 4 <= len(head) <= max_len:
+                return head
+    return sanitize_text(cleaned, max_len=max_len)
+
+
 def load_memory_hub_task_index(
     tasks_file: Optional[pathlib.Path] = None,
+    reference_date: Optional[datetime.date] = None,
 ) -> Dict[str, dict]:
     """
     Loads all tasks (including closed ones) keyed by canonical task ID for bill resolution.
@@ -310,7 +437,8 @@ def load_memory_hub_task_index(
     except Exception:
         return {}
 
-    rules = _load_focus_rules(path)
+    ref = reference_date or datetime.datetime.now().astimezone().date()
+    rules = _load_focus_rules(path, today_iso=ref.isoformat())
     index: Dict[str, dict] = {}
     for tid, obj in _parse_task_items(raw):
         title = sanitize_text(obj.get("title") or tid, max_len=60)
@@ -325,12 +453,24 @@ def load_memory_hub_task_index(
             for a in (obj.get("aliases") or [])
             if isinstance(a, str) and a.strip()
         ]
-        updated_at = str(obj.get("updated_at") or obj.get("source_day") or obj.get("first_seen") or "").strip()
+        raw_updated_at = str(obj.get("updated_at") or "").strip()
+        source_day = str(obj.get("source_day") or "").strip()
+        first_seen = str(obj.get("first_seen") or "").strip()
+        raw_due = str(obj.get("due_date") or obj.get("due") or obj.get("due_on") or "").strip()
         closed_on = str(obj.get("closed_on") or "").strip()
         raw_priority = str(obj.get("priority") or "").strip().lower()
         personal_focus = _resolve_personal_focus(
             tid, title, project_label or project_key, aliases, obj.get("personal_focus"), rules
         )
+        eff_date = resolve_task_effective_date(
+            updated_at=raw_updated_at,
+            source_day=source_day,
+            first_seen=first_seen,
+            reference_date=ref,
+        )
+        due_date = resolve_task_due_date(raw_due, anchor_date=eff_date, reference_date=ref)
+        eff_iso = eff_date.isoformat() if eff_date else ""
+        canonical_updated = raw_updated_at if _parse_full_date(raw_updated_at) else (eff_iso or source_day or first_seen)
         index[tid] = {
             "id": tid,
             "title": title,
@@ -341,10 +481,241 @@ def load_memory_hub_task_index(
             "priority": raw_priority,
             "next_step": next_step,
             "aliases": aliases,
-            "updated_at": updated_at,
+            "updated_at": canonical_updated,
+            "raw_updated_at": raw_updated_at,
+            "source_day": source_day,
+            "first_seen": first_seen,
+            "due": raw_due,
+            "effective_date": eff_iso,
+            "is_fresh": is_task_fresh(eff_date, due_date=due_date, reference_date=ref),
             "personal_focus": personal_focus,
         }
     return index
+
+
+def load_memory_hub_derived_tasks(
+    tasks_file: Optional[pathlib.Path] = None,
+    reference_date: Optional[datetime.date] = None,
+    lookback_days: int = 7,
+    max_workdays: int = 2,
+    task_index: Optional[Dict[str, dict]] = None,
+) -> List[dict]:
+    """
+    Strictly read-only loader for `<MemoryHub>/state/derived/YYYY-MM-DD.json`.
+    Scans recent days in reverse order, skipping weekend / insufficient_evidence empty shells,
+    and extracts `priorities`, `candidates`, `blockers`, and `task_observations`.
+    """
+    path = resolve_memory_hub_tasks_path(tasks_file)
+    derived_dir = path.parent / "derived"
+    if not derived_dir.exists() or not derived_dir.is_dir():
+        return []
+
+    ref = reference_date or datetime.datetime.now().astimezone().date()
+    rules = _load_focus_rules(path, today_iso=ref.isoformat())
+    idx = task_index if task_index is not None else load_memory_hub_task_index(tasks_file=path, reference_date=ref)
+
+    results: List[dict] = []
+    seen_ids = set()
+    seen_titles = set()
+    valid_days = 0
+
+    for offset in range(max(1, min(14, int(lookback_days)))):
+        day_iso = (ref - datetime.timedelta(days=offset)).isoformat()
+        fpath = derived_dir / f"{day_iso}.json"
+        if not fpath.exists() or not fpath.is_file():
+            continue
+        try:
+            root = json.loads(fpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(root, dict):
+            continue
+        if str(root.get("reasoning_effort") or "").strip().lower() == "insufficient_evidence":
+            continue
+        res = root.get("result")
+        if not isinstance(res, dict):
+            continue
+
+        priorities = res.get("priorities") if isinstance(res.get("priorities"), list) else []
+        candidates = res.get("candidates") if isinstance(res.get("candidates"), list) else []
+        blockers = res.get("blockers") if isinstance(res.get("blockers"), list) else []
+        observations = res.get("task_observations") if isinstance(res.get("task_observations"), list) else []
+        if not (priorities or candidates or blockers or observations):
+            continue
+
+        obs_by_id: Dict[str, str] = {}
+        for ob in observations:
+            if isinstance(ob, dict):
+                tid = str(ob.get("task_id") or "").strip()
+                txt = sanitize_text(ob.get("text") or "", max_len=120)
+                if tid and txt and tid not in obs_by_id:
+                    obs_by_id[tid] = txt
+
+        added_today = 0
+
+        def _is_closed_or_excluded(tid: str, title: str, meta: Optional[dict]) -> bool:
+            if meta is not None:
+                if meta.get("status") in INACTIVE_TASK_STATUSES or meta.get("closed_on"):
+                    return True
+                if meta.get("personal_focus") == "excluded":
+                    return True
+            rf = _resolve_personal_focus(tid, title, (meta or {}).get("project", ""), (meta or {}).get("aliases", []), None, rules)
+            return rf == "excluded"
+
+        def _resolve_title(tid: str, meta: Optional[dict], next_step: str, obs: str, why: str) -> str:
+            if meta and meta.get("title") and meta.get("is_fresh"):
+                return meta["title"]
+            for candidate_text in (next_step, obs):
+                if candidate_text:
+                    lead = _extract_lead_clause(candidate_text, max_len=30)
+                    if len(lead) >= 4:
+                        return lead
+            if meta and meta.get("title"):
+                return meta["title"]
+            return _extract_lead_clause(why, max_len=30) or tid
+
+        for item in priorities:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("task_id") or "").strip()
+            if not tid or tid in seen_ids:
+                continue
+            meta = idx.get(tid)
+            ns = sanitize_text(item.get("next_step") or "", max_len=120)
+            why = sanitize_text(item.get("why") or "", max_len=120)
+            obs = obs_by_id.get(tid, "")
+            title = _resolve_title(tid, meta, ns, obs, why)
+            if not title or _is_closed_or_excluded(tid, title, meta):
+                continue
+            seen_ids.add(tid)
+            seen_titles.add(title.lower())
+            results.append({
+                "id": tid,
+                "title": title,
+                "project": (meta or {}).get("project", ""),
+                "project_key": (meta or {}).get("project_key", ""),
+                "status": "OPEN",
+                "closed_on": "",
+                "priority": "p0",
+                "next_step": ns or obs or why or None,
+                "aliases": (meta or {}).get("aliases", []),
+                "updated_at": day_iso,
+                "source_day": day_iso,
+                "effective_date": day_iso,
+                "is_fresh": True,
+                "personal_focus": "priority",
+                "derived_kind": "priority",
+                "derived_day": day_iso,
+            })
+            added_today += 1
+
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            title = sanitize_text(item.get("title") or "", max_len=60)
+            if not title or title.lower() in seen_titles:
+                continue
+            norm = re.sub(r"\W+", "", title.lower())[:24]
+            cid = f"derived-cand:{norm}"
+            if cid in seen_ids or _is_closed_or_excluded(cid, title, None):
+                continue
+            seen_ids.add(cid)
+            seen_titles.add(title.lower())
+            ns = sanitize_text(item.get("next_step") or "", max_len=120) or None
+            results.append({
+                "id": cid,
+                "title": title,
+                "project": "",
+                "project_key": "",
+                "status": "OPEN",
+                "closed_on": "",
+                "priority": "p1",
+                "next_step": ns,
+                "aliases": [title],
+                "updated_at": day_iso,
+                "source_day": day_iso,
+                "effective_date": day_iso,
+                "is_fresh": True,
+                "personal_focus": None,
+                "derived_kind": "candidate",
+                "derived_day": day_iso,
+            })
+            added_today += 1
+
+        for item in blockers:
+            if not isinstance(item, dict):
+                continue
+            raw_txt = sanitize_text(item.get("text") or "", max_len=120)
+            if not raw_txt:
+                continue
+            title = _extract_lead_clause(raw_txt, max_len=28)
+            if len(title) < 3 or title.lower() in seen_titles:
+                continue
+            norm = re.sub(r"\W+", "", title.lower())[:24]
+            bid = f"derived-blocker:{norm}"
+            if bid in seen_ids or _is_closed_or_excluded(bid, title, None):
+                continue
+            seen_ids.add(bid)
+            seen_titles.add(title.lower())
+            results.append({
+                "id": bid,
+                "title": title,
+                "project": "",
+                "project_key": "",
+                "status": "BLOCKED",
+                "closed_on": "",
+                "priority": "p1",
+                "next_step": raw_txt if raw_txt != title else None,
+                "aliases": [title],
+                "updated_at": day_iso,
+                "source_day": day_iso,
+                "effective_date": day_iso,
+                "is_fresh": True,
+                "personal_focus": None,
+                "derived_kind": "blocker",
+                "derived_day": day_iso,
+            })
+            added_today += 1
+
+        for ob in observations:
+            if not isinstance(ob, dict):
+                continue
+            tid = str(ob.get("task_id") or "").strip()
+            txt = sanitize_text(ob.get("text") or "", max_len=120)
+            if not tid or not txt or tid in seen_ids:
+                continue
+            meta = idx.get(tid)
+            title = _resolve_title(tid, meta, "", txt, "")
+            if not title or _is_closed_or_excluded(tid, title, meta):
+                continue
+            seen_ids.add(tid)
+            seen_titles.add(title.lower())
+            results.append({
+                "id": tid,
+                "title": title,
+                "project": (meta or {}).get("project", ""),
+                "project_key": (meta or {}).get("project_key", ""),
+                "status": "OPEN",
+                "closed_on": "",
+                "priority": "p2",
+                "next_step": txt,
+                "aliases": (meta or {}).get("aliases", []),
+                "updated_at": day_iso,
+                "source_day": day_iso,
+                "effective_date": day_iso,
+                "is_fresh": True,
+                "personal_focus": (meta or {}).get("personal_focus"),
+                "derived_kind": "observation",
+                "derived_day": day_iso,
+            })
+            added_today += 1
+
+        if added_today > 0:
+            valid_days += 1
+            if len(results) >= 4 or valid_days >= max(1, int(max_workdays)):
+                break
+
+    return results
 
 
 HIGH_PRIORITY_VALUES = {"p0", "p1", "high", "urgent", "critical", "1", "0"}
@@ -354,22 +725,70 @@ FOCUS_PRIORITY_VALUES = {"priority", "high", "focus", "active"}
 def load_memory_hub_tasks(
     tasks_file: Optional[pathlib.Path] = None,
     limit: int = 30,
+    reference_date: Optional[datetime.date] = None,
+    max_age_days: int = DEFAULT_MAX_TASK_AGE_DAYS,
+    include_derived: bool = True,
 ) -> List[dict]:
     """
-    Loads active Memory Hub tasks (excluding closed/archived/excluded), ranked by:
-    personal_focus priority -> explicit high priority -> BLOCKED -> updated_at desc -> id asc.
+    Loads fresh active Memory Hub tasks (hard 14-day TTL, excluding closed/archived/excluded),
+    merged with recent `state/derived/YYYY-MM-DD.json` items (`priorities`, `candidates`,
+    `blockers`, `task_observations`), ranked by:
+    personal_focus priority -> explicit high priority -> effective_date desc -> BLOCKED -> id asc.
     """
-    index = load_memory_hub_task_index(tasks_file=tasks_file)
-    if not index:
-        return []
+    ref = reference_date or datetime.datetime.now().astimezone().date()
+    index = load_memory_hub_task_index(tasks_file=tasks_file, reference_date=ref)
 
-    active = [
-        item
-        for item in index.values()
-        if item["status"] not in INACTIVE_TASK_STATUSES
-        and not item.get("closed_on")
-        and item.get("personal_focus") != "excluded"
-    ]
+    fresh_by_id: Dict[str, dict] = {}
+    for tid, item in index.items():
+        if item["status"] in INACTIVE_TASK_STATUSES:
+            continue
+        if item.get("closed_on") or item.get("personal_focus") == "excluded":
+            continue
+        eff_date = _parse_full_date(item.get("effective_date"))
+        due_date = resolve_task_due_date(item.get("due"), anchor_date=eff_date, reference_date=ref)
+        if not is_task_fresh(eff_date, due_date=due_date, reference_date=ref, max_age_days=max_age_days):
+            continue
+        fresh_by_id[tid] = item
+
+    merged: List[dict] = []
+    merged_ids = set()
+
+    if include_derived:
+        derived_items = load_memory_hub_derived_tasks(
+            tasks_file=tasks_file,
+            reference_date=ref,
+            lookback_days=7,
+            max_workdays=2,
+            task_index=index,
+        )
+        for ditem in derived_items:
+            tid = ditem["id"]
+            if tid in fresh_by_id:
+                existing = dict(fresh_by_id[tid])
+                existing["next_step"] = ditem.get("next_step") or existing.get("next_step")
+                existing["derived_kind"] = ditem.get("derived_kind")
+                existing["derived_day"] = ditem.get("derived_day")
+                newer_iso = max(existing.get("effective_date") or "", ditem.get("effective_date") or "")
+                if newer_iso:
+                    existing["effective_date"] = newer_iso
+                    existing["updated_at"] = newer_iso
+                if not existing.get("personal_focus") and ditem.get("personal_focus"):
+                    existing["personal_focus"] = ditem["personal_focus"]
+                if not existing.get("priority") and ditem.get("priority"):
+                    existing["priority"] = ditem["priority"]
+                merged.append(existing)
+                merged_ids.add(tid)
+            else:
+                merged.append(ditem)
+                merged_ids.add(tid)
+
+    for tid, item in fresh_by_id.items():
+        if tid not in merged_ids:
+            merged.append(item)
+            merged_ids.add(tid)
+
+    if not merged:
+        return []
 
     def sort_key(item: dict):
         pf = str(item.get("personal_focus") or "").strip().lower()
@@ -379,11 +798,10 @@ def load_memory_hub_tasks(
         is_blocked = 0 if item.get("status") == "BLOCKED" else 1
         return (is_focus, is_high_prio, is_blocked)
 
-    # Sort deterministically: id asc, updated_at desc, then priority/focus/blocked asc (stable sort)
-    active.sort(key=lambda x: x["id"])
-    active.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
-    active.sort(key=sort_key)
-    return active[: max(1, int(limit))]
+    merged.sort(key=lambda x: x["id"])
+    merged.sort(key=lambda x: (x.get("effective_date") or "", x.get("updated_at") or ""), reverse=True)
+    merged.sort(key=sort_key)
+    return merged[: max(1, int(limit))]
 
 
 def build_memory_hub_fallback_queries(

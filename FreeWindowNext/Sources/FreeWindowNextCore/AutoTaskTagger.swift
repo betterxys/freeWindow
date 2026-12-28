@@ -338,6 +338,9 @@ public struct AutoTaskTagResult: Equatable {
         if let canonicalProject, !canonicalProject.isEmpty {
             dict["canonical_project"] = canonicalProject
         }
+        if !snapshot.workspaceNames.isEmpty {
+            dict["workspaces"] = snapshot.workspaceNames.prefix(3).joined(separator: ",")
+        }
         if let httpStatus {
             dict["http_status"] = String(httpStatus)
         }

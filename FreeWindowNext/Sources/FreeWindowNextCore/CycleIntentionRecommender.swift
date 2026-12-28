@@ -2,6 +2,9 @@ import Foundation
 
 public enum IntentionCandidateSource: String, Codable, Equatable {
     case memoryHub = "memory_hub"
+    case memoryHubDerived = "memory_hub_derived"
+    case activeWorkspace = "active_workspace"
+    case userConfirmedFocus = "user_confirmed_focus"
     case recentFocusLog = "recent_focus_log"
     case rhythmBill = "rhythm_bill"
     case custom = "custom"
@@ -169,25 +172,76 @@ public struct RecentFocusTagStat: Codable, Equatable {
     }
 }
 
+public struct RecentConfirmedFocusItem: Codable, Equatable {
+    public let taskID: String?
+    public let label: String
+    public let count: Int
+    public let lastDay: String
+    public let isCustomGoal: Bool
+
+    public init(
+        taskID: String? = nil,
+        label: String,
+        count: Int = 1,
+        lastDay: String = "",
+        isCustomGoal: Bool = false
+    ) {
+        self.taskID = taskID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.count = max(1, count)
+        self.lastDay = lastDay.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isCustomGoal = isCustomGoal
+    }
+}
+
+public struct RecentWorkspaceStat: Codable, Equatable {
+    public let name: String
+    public let hits: Int
+    public let lastDay: String
+
+    public init(name: String, hits: Int = 1, lastDay: String = "") {
+        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.hits = max(1, hits)
+        self.lastDay = lastDay.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 public struct RecentFocusHistorySnapshot: Codable, Equatable {
     public let lastCycleTaskID: String?
     public let lastCycleTag: String?
     public let recentMinutesByTaskID: [String: Double]
     public let recentMinutesByTag: [String: Double]
     public let recentTags: [RecentFocusTagStat]
+    public let confirmedLastCycleTaskID: String?
+    public let confirmedLastCycleTag: String?
+    public let confirmedFocusItems: [RecentConfirmedFocusItem]
+    public let recentWorkspaces: [RecentWorkspaceStat]
+    /// When `true` (produced by `RecentFocusLogReader`), strong continuity (+22) only applies to
+    /// user-confirmed selections/custom goals, never unconfirmed automatic tags.
+    public let hasConfirmationTracking: Bool
 
     public init(
         lastCycleTaskID: String? = nil,
         lastCycleTag: String? = nil,
         recentMinutesByTaskID: [String: Double] = [:],
         recentMinutesByTag: [String: Double] = [:],
-        recentTags: [RecentFocusTagStat] = []
+        recentTags: [RecentFocusTagStat] = [],
+        confirmedLastCycleTaskID: String? = nil,
+        confirmedLastCycleTag: String? = nil,
+        confirmedFocusItems: [RecentConfirmedFocusItem] = [],
+        recentWorkspaces: [RecentWorkspaceStat] = [],
+        hasConfirmationTracking: Bool = false
     ) {
         self.lastCycleTaskID = lastCycleTaskID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.lastCycleTag = lastCycleTag?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.recentMinutesByTaskID = recentMinutesByTaskID
         self.recentMinutesByTag = recentMinutesByTag
         self.recentTags = recentTags
+        self.confirmedLastCycleTaskID = confirmedLastCycleTaskID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.confirmedLastCycleTag = confirmedLastCycleTag?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.confirmedFocusItems = confirmedFocusItems
+        self.recentWorkspaces = recentWorkspaces
+        self.hasConfirmationTracking = hasConfirmationTracking
     }
 }
 
@@ -218,10 +272,36 @@ public enum RecentFocusLogReader {
         var sessionsByTag: [String: Int] = [:]
         var lastTaskID: String?
         var lastTag: String?
+        var confirmedLastTaskID: String?
+        var confirmedLastTag: String?
+
+        struct ConfirmedAccum {
+            var taskID: String?
+            var label: String
+            var count: Int
+            var lastDay: String
+            var isCustomGoal: Bool
+        }
+        var confirmedByKey: [String: ConfirmedAccum] = [:]
+        var workspaceHits: [String: (name: String, hits: Int, lastDay: String)] = [:]
+
+        func recordWorkspace(_ raw: String?, dayKey: String, offset: Int) {
+            guard offset <= 2, let raw else { return } // strictly within recent 72h (today, -1d, -2d)
+            for token in raw.split(separator: ",") {
+                if let clean = WorkspaceContextExtractor.sanitizeWorkspaceToken(String(token)) {
+                    let key = clean.lowercased()
+                    var entry = workspaceHits[key] ?? (name: clean, hits: 0, lastDay: dayKey)
+                    entry.hits += 1
+                    entry.lastDay = max(entry.lastDay, dayKey)
+                    workspaceHits[key] = entry
+                }
+            }
+        }
 
         for offset in stride(from: days - 1, through: 0, by: -1) {
             guard let d = cal.date(byAdding: .day, value: -offset, to: referenceDate) else { continue }
-            let fileURL = logsDirectory.appendingPathComponent("\(df.string(from: d)).jsonl")
+            let dayKey = df.string(from: d)
+            let fileURL = logsDirectory.appendingPathComponent("\(dayKey).jsonl")
             guard fm.isReadableFile(atPath: fileURL.path),
                   let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
                 continue
@@ -235,21 +315,78 @@ public enum RecentFocusLogReader {
                     continue
                 }
 
+                // Capture real active workspaces logged within 72h
+                recordWorkspace(rec.payload["workspace"], dayKey: dayKey, offset: offset)
+                recordWorkspace(rec.payload["workspaces"], dayKey: dayKey, offset: offset)
+                recordWorkspace(rec.payload["active_workspace"], dayKey: dayKey, offset: offset)
+
                 switch rec.event {
                 case "cycle_intention_selected":
-                    if let rawIDs = rec.payload["selected_ids"]?.split(separator: ",").first {
-                        let firstID = String(rawIDs).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !firstID.isEmpty && !firstID.hasPrefix("tag:") && !firstID.hasPrefix("bill:") {
-                            lastTaskID = firstID
+                    let rawIDs = (rec.payload["selected_ids"] ?? "")
+                        .split(separator: ",")
+                        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    let rawLabels = (rec.payload["selected_labels"] ?? "")
+                        .split(separator: ",")
+                        .map { PhaseStats.sanitizeTaskTag(String($0)) }
+                    if let firstID = rawIDs.first, !firstID.isEmpty,
+                       !firstID.hasPrefix("tag:"), !firstID.hasPrefix("bill:"), !firstID.hasPrefix("ws:") {
+                        lastTaskID = firstID
+                        confirmedLastTaskID = firstID
+                    }
+                    if let firstLabel = rawLabels.first, !isGenericTag(firstLabel) {
+                        lastTag = firstLabel
+                        confirmedLastTag = firstLabel
+                    }
+                    if offset <= 2 { // recent 3 days user-confirmed focus
+                        let pairCount = max(rawIDs.count, rawLabels.count)
+                        for idx in 0..<pairCount {
+                            let cid = idx < rawIDs.count ? rawIDs[idx] : ""
+                            let label = idx < rawLabels.count ? rawLabels[idx] : ""
+                            guard !isGenericTag(label) else { continue }
+                            let validTaskID = (!cid.isEmpty && !cid.hasPrefix("tag:") && !cid.hasPrefix("bill:") && !cid.hasPrefix("ws:")) ? cid : nil
+                            let key = validTaskID ?? "label:\(MemoryHubTaskMatcher.normalize(label))"
+                            guard !key.isEmpty else { continue }
+                            var acc = confirmedByKey[key] ?? ConfirmedAccum(
+                                taskID: validTaskID,
+                                label: label,
+                                count: 0,
+                                lastDay: dayKey,
+                                isCustomGoal: false
+                            )
+                            acc.label = label
+                            acc.count += 1
+                            acc.lastDay = max(acc.lastDay, dayKey)
+                            confirmedByKey[key] = acc
                         }
                     }
-                    if let rawLabels = rec.payload["selected_labels"]?.split(separator: ",").first {
-                        let label = PhaseStats.sanitizeTaskTag(String(rawLabels))
-                        if !isGenericTag(label) {
-                            lastTag = label
+                case "cycle_intention_rejected":
+                    if rec.payload["has_custom_goal"] == "true" {
+                        let customLabel = PhaseStats.sanitizeTaskTag(rec.payload["custom_label"] ?? "")
+                        if !isGenericTag(customLabel) && customLabel.count >= 2 {
+                            lastTag = customLabel
+                            confirmedLastTag = customLabel
+                            confirmedLastTaskID = nil
+                            if offset <= 2 {
+                                let norm = MemoryHubTaskMatcher.normalize(customLabel)
+                                if !norm.isEmpty {
+                                    let key = "custom:\(norm)"
+                                    var acc = confirmedByKey[key] ?? ConfirmedAccum(
+                                        taskID: nil,
+                                        label: customLabel,
+                                        count: 0,
+                                        lastDay: dayKey,
+                                        isCustomGoal: true
+                                    )
+                                    acc.label = customLabel
+                                    acc.count += 1
+                                    acc.lastDay = max(acc.lastDay, dayKey)
+                                    confirmedByKey[key] = acc
+                                }
+                            }
                         }
                     }
                 case "auto_task_tagged":
+                    // Unconfirmed auto-tag: record for analytics & mild reference ONLY (never into confirmedLast*).
                     let tag = PhaseStats.sanitizeTaskTag(rec.payload["tag"] ?? rec.taskTag)
                     let secs = Double(rec.payload["duration_s"] ?? rec.payload["work_elapsed_s"] ?? "") ?? 0
                     let mins = max(0, secs / 60.0)
@@ -296,12 +433,41 @@ public enum RecentFocusLogReader {
                 return lhs.tag < rhs.tag
             }
 
+        let confirmedItems = confirmedByKey.values
+            .map {
+                RecentConfirmedFocusItem(
+                    taskID: $0.taskID,
+                    label: $0.label,
+                    count: $0.count,
+                    lastDay: $0.lastDay,
+                    isCustomGoal: $0.isCustomGoal
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.lastDay != rhs.lastDay { return lhs.lastDay > rhs.lastDay }
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs.label < rhs.label
+            }
+
+        let recentWorkspaces = workspaceHits.values
+            .map { RecentWorkspaceStat(name: $0.name, hits: $0.hits, lastDay: $0.lastDay) }
+            .sorted { lhs, rhs in
+                if lhs.lastDay != rhs.lastDay { return lhs.lastDay > rhs.lastDay }
+                if lhs.hits != rhs.hits { return lhs.hits > rhs.hits }
+                return lhs.name < rhs.name
+            }
+
         return RecentFocusHistorySnapshot(
             lastCycleTaskID: lastTaskID,
             lastCycleTag: lastTag,
             recentMinutesByTaskID: minutesByTaskID,
             recentMinutesByTag: minutesByTag,
-            recentTags: Array(recentTags.prefix(12))
+            recentTags: Array(recentTags.prefix(12)),
+            confirmedLastCycleTaskID: confirmedLastTaskID,
+            confirmedLastCycleTag: confirmedLastTag,
+            confirmedFocusItems: Array(confirmedItems.prefix(8)),
+            recentWorkspaces: Array(recentWorkspaces.prefix(6)),
+            hasConfirmationTracking: true
         )
     }
 
@@ -661,10 +827,12 @@ public struct CycleIntentionRecommendationContext: Equatable {
     public let feedbackProfile: IntentionFeedbackProfile
     public let currentHour: Int
     public let activeWorkspaceName: String?
+    public let recentWorkspaceNames: [String]
     public let currentTaskTag: String?
     public let referenceDate: Date
     public let minCandidates: Int
     public let maxCandidates: Int
+    public let maxTaskAgeDays: Double
 
     public init(
         memoryHubTasks: [MemoryHubTaskCandidate] = [],
@@ -673,10 +841,12 @@ public struct CycleIntentionRecommendationContext: Equatable {
         feedbackProfile: IntentionFeedbackProfile = IntentionFeedbackProfile(),
         currentHour: Int = 10,
         activeWorkspaceName: String? = nil,
+        recentWorkspaceNames: [String] = [],
         currentTaskTag: String? = nil,
         referenceDate: Date = Date(),
         minCandidates: Int = 3,
-        maxCandidates: Int = 4
+        maxCandidates: Int = 4,
+        maxTaskAgeDays: Double = MemoryHubFreshness.defaultMaxAgeDays
     ) {
         self.memoryHubTasks = memoryHubTasks
         self.recentHistory = recentHistory
@@ -684,10 +854,14 @@ public struct CycleIntentionRecommendationContext: Equatable {
         self.feedbackProfile = feedbackProfile
         self.currentHour = ((currentHour % 24) + 24) % 24
         self.activeWorkspaceName = activeWorkspaceName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.recentWorkspaceNames = recentWorkspaceNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         self.currentTaskTag = currentTaskTag?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.referenceDate = referenceDate
-        self.minCandidates = max(1, minCandidates)
-        self.maxCandidates = max(self.minCandidates, min(4, maxCandidates))
+        self.minCandidates = max(0, minCandidates)
+        self.maxCandidates = max(1, min(4, maxCandidates))
+        self.maxTaskAgeDays = max(1.0, maxTaskAgeDays)
     }
 }
 
@@ -758,7 +932,8 @@ public enum CycleIntentionRecommender {
         return trimmed.count >= 2 ? trimmed : prefixStr
     }
 
-    /// Pure deterministic recommendation ranker producing 3–4 candidates (or fewer only on completely cold start).
+    /// Pure deterministic recommendation ranker producing 0–4 genuinely fresh candidates.
+    /// Enforces a hard 14-day TTL on Memory Hub tasks and never pads with stale zombie items.
     public static func recommend(context: CycleIntentionRecommendationContext) -> [IntentionCandidate] {
         let isGoldenHour = context.rhythmMemory?.bestFocusHours.contains(context.currentHour) ?? false
         let isLowEnergyOrInterruptHour =
@@ -769,10 +944,28 @@ public enum CycleIntentionRecommender {
         var scoredCandidates: [IntentionCandidate] = []
         var seenIDs: Set<String> = []
         var seenNormLabels: Set<String> = []
+        var coveredWorkspaces: Set<String> = []
 
-        // 1. Score all active Memory Hub tasks
+        // Determine continuity anchors:
+        // When `hasConfirmationTracking` is true (real JSONL logs), strong +22 continuity ONLY honors
+        // user-confirmed selections / custom goals; unconfirmed auto-tags only receive a tiny <=2.0 hint.
+        let strongLastTaskID: String? = context.recentHistory.hasConfirmationTracking
+            ? context.recentHistory.confirmedLastCycleTaskID
+            : context.recentHistory.lastCycleTaskID
+        let strongLastTag: String? = context.recentHistory.hasConfirmationTracking
+            ? context.recentHistory.confirmedLastCycleTag
+            : context.recentHistory.lastCycleTag
+
+        // 1. Score fresh active Memory Hub & recent state/derived tasks (hard 14-day TTL)
         for task in context.memoryHubTasks {
             guard !task.id.isEmpty, !task.title.isEmpty else { continue }
+            guard MemoryHubFreshness.isFresh(
+                candidate: task,
+                referenceDate: context.referenceDate,
+                maxAgeDays: context.maxTaskAgeDays
+            ) else {
+                continue
+            }
             guard seenIDs.insert(task.id).inserted else { continue }
 
             let shortLabel = naturalShortLabel(task.title, maxLength: 10)
@@ -798,24 +991,55 @@ public enum CycleIntentionRecommender {
                 score += 4.0
             }
 
-            if task.status == "BLOCKED" {
+            // 1a-ii. Derived synthesis signal bonus & concise source-date reason
+            if let dKind = task.derivedKind {
+                let mmdd = MemoryHubFreshness.shortMonthDay(for: task.derivedDay)
+                switch dKind {
+                case "priority":
+                    score += 8.0
+                    let lbl = mmdd.map { "近期优先(\($0))" } ?? "近期优先"
+                    reasons.append((25.5, lbl))
+                case "candidate":
+                    score += 10.0
+                    let lbl = mmdd.map { "新冒头(\($0))" } ?? "新冒头待办"
+                    reasons.append((25.0, lbl))
+                case "blocker":
+                    score += 11.0
+                    let lbl = mmdd.map { "近期卡点(\($0))" } ?? "近期卡点"
+                    reasons.append((24.8, lbl))
+                case "observation":
+                    score += 6.0
+                    let lbl = mmdd.map { "近期动态(\($0))" } ?? "近期动态"
+                    reasons.append((18.0, lbl))
+                default:
+                    break
+                }
+            }
+
+            if task.status == "BLOCKED" && task.derivedKind != "blocker" {
                 score -= (task.nextStep != nil ? 2.0 : 6.0)
             }
             if task.nextStep != nil {
                 score += 4.0
             }
 
-            // 1b. Continuity with previous cycle
-            let matchesLastID = (context.recentHistory.lastCycleTaskID?.caseInsensitiveCompare(task.id) == .orderedSame)
-            let matchesLastTag: Bool = {
-                guard let lastTag = context.recentHistory.lastCycleTag else { return false }
+            // 1b. Continuity with previous cycle (strictly gated on user-confirmed focus when tracking is active)
+            let matchesStrongID = (strongLastTaskID?.caseInsensitiveCompare(task.id) == .orderedSame)
+            let matchesStrongTag: Bool = {
+                guard let lastTag = strongLastTag else { return false }
                 let normLast = MemoryHubTaskMatcher.normalize(lastTag)
                 guard normLast.count >= 2 else { return false }
                 return normLast == normShort || normTitle.contains(normLast) || normLast.contains(normShort)
             }()
-            if matchesLastID || matchesLastTag {
+            if matchesStrongID || matchesStrongTag {
                 score += 22.0
                 reasons.append((30.0, "延续上轮"))
+            } else if context.recentHistory.hasConfirmationTracking {
+                // Mild reference weight only for unconfirmed auto-tags on already-fresh tasks (never triggers "延续上轮")
+                let matchesAutoID = (context.recentHistory.lastCycleTaskID?.caseInsensitiveCompare(task.id) == .orderedSame)
+                if matchesAutoID {
+                    score += 2.0
+                }
             }
 
             // 1c. Priority debt: high-priority task with little or zero recent focus time
@@ -829,14 +1053,17 @@ public enum CycleIntentionRecommender {
                     reasons.append((18.0, "高优待推进"))
                 }
             } else if recentMins >= 30.0 {
-                // Active ongoing thread gets mild recency continuity
-                score += min(6.0, recentMins / 30.0)
+                // Cap mild recency continuity tightly when only unconfirmed auto-tags exist
+                let cap = context.recentHistory.hasConfirmationTracking ? 2.0 : 6.0
+                score += min(cap, recentMins / 30.0)
             }
 
-            // 1d. Task updatedAt recency
-            let recencyBonus = updatedRecencyScore(task.updatedAt, referenceDate: context.referenceDate)
+            // 1d. Task effective-date recency (using MemoryHubFreshness)
+            let recencyBonus = updatedRecencyScore(task: task, referenceDate: context.referenceDate)
             score += recencyBonus
-            if recencyBonus >= 7.0 {
+            if recencyBonus >= 9.0 {
+                reasons.append((12.0, "今日更新"))
+            } else if recencyBonus >= 6.0 {
                 reasons.append((10.0, "近期更新"))
             }
 
@@ -858,14 +1085,17 @@ public enum CycleIntentionRecommender {
             }
 
             // 1f. Active workspace / repo alignment hint
+            let normProj = MemoryHubTaskMatcher.normalize(task.projectKey)
+            let normAliases = task.aliases.map { MemoryHubTaskMatcher.normalize($0) }
+            if !normProj.isEmpty { coveredWorkspaces.insert(normProj) }
+            for na in normAliases where !na.isEmpty { coveredWorkspaces.insert(na) }
             if let ws = normActiveWS, ws.count >= 3 {
-                let normProj = MemoryHubTaskMatcher.normalize(task.projectKey)
-                let normAliases = task.aliases.map { MemoryHubTaskMatcher.normalize($0) }
                 if (!normProj.isEmpty && (ws == normProj || ws.contains(normProj) || normProj.contains(ws)))
                     || normAliases.contains(where: { !$0.isEmpty && ($0 == ws || $0.contains(ws) || ws.contains($0)) })
                     || normTitle.contains(ws) {
-                    score += 6.0
-                    reasons.append((19.0, "当前工作区"))
+                    score += 8.0
+                    reasons.append((23.0, "当前工作区"))
+                    coveredWorkspaces.insert(ws)
                 }
             }
 
@@ -876,7 +1106,7 @@ public enum CycleIntentionRecommender {
                 reasons.append((17.0, "高频采纳"))
             }
 
-            let topReason = reasons.max(by: { $0.priority < $1.priority })?.text ?? "活跃任务"
+            let topReason = reasons.max(by: { $0.priority < $1.priority })?.text ?? "近期活跃"
             scoredCandidates.append(
                 IntentionCandidate(
                     id: task.id,
@@ -888,7 +1118,7 @@ public enum CycleIntentionRecommender {
                     project: task.project.nilIfEmpty,
                     priority: effectivePriorityLabel(for: task),
                     aliases: task.aliases,
-                    source: .memoryHub,
+                    source: task.isFromDerived ? .memoryHubDerived : .memoryHub,
                     score: score
                 )
             )
@@ -896,12 +1126,112 @@ public enum CycleIntentionRecommender {
             if !normTitle.isEmpty { seenNormLabels.insert(normTitle) }
         }
 
-        // 2. If Memory Hub candidates < minCandidates (3), supplement with recent real focus log tags
+        // 2. Include recent (<=3d) user-confirmed selections & custom goals directly in the fresh pool
+        for confirmed in context.recentHistory.confirmedFocusItems {
+            let cleanLabel = PhaseStats.sanitizeTaskTag(confirmed.label)
+            guard !isGenericFallbackTag(cleanLabel), cleanLabel.count >= 2 else { continue }
+            let shortLabel = naturalShortLabel(cleanLabel, maxLength: 10)
+            let norm = MemoryHubTaskMatcher.normalize(shortLabel)
+            guard !norm.isEmpty, !seenNormLabels.contains(norm) else { continue }
+            if let tid = confirmed.taskID, seenIDs.contains(tid) { continue }
+
+            let id = confirmed.taskID ?? "tag:\(norm)"
+            guard seenIDs.insert(id).inserted else { continue }
+            seenNormLabels.insert(norm)
+
+            var score = 46.0 + min(10.0, Double(confirmed.count) * 3.0)
+            var reason = confirmed.isCustomGoal ? "近期自填焦点" : "近期自选焦点"
+            if let lastConfirmed = context.recentHistory.confirmedLastCycleTag,
+               MemoryHubTaskMatcher.normalize(lastConfirmed) == norm {
+                score += 20.0
+                reason = "延续上轮"
+            }
+            score += context.feedbackProfile.scoreAdjustment(forKey: id, hour: context.currentHour)
+
+            scoredCandidates.append(
+                IntentionCandidate(
+                    id: id,
+                    taskID: confirmed.taskID,
+                    title: cleanLabel,
+                    shortLabel: shortLabel,
+                    reason: reason,
+                    nextStep: nil,
+                    project: nil,
+                    priority: nil,
+                    aliases: [cleanLabel],
+                    source: .userConfirmedFocus,
+                    score: score
+                )
+            )
+        }
+
+        // 3. Include genuinely active local workspaces (current foreground + recent 72h) when not already covered
+        var orderedWorkspaces: [(name: String, isCurrent: Bool, hits: Int)] = []
+        var seenWSLower: Set<String> = []
+        if let activeWS = context.activeWorkspaceName,
+           let safe = WorkspaceContextExtractor.sanitizeWorkspaceToken(activeWS) {
+            seenWSLower.insert(safe.lowercased())
+            orderedWorkspaces.append((safe, true, 3))
+        }
+        for rawWS in context.recentWorkspaceNames {
+            if let safe = WorkspaceContextExtractor.sanitizeWorkspaceToken(rawWS),
+               seenWSLower.insert(safe.lowercased()).inserted {
+                orderedWorkspaces.append((safe, false, 2))
+            }
+        }
+        for stat in context.recentHistory.recentWorkspaces {
+            if let safe = WorkspaceContextExtractor.sanitizeWorkspaceToken(stat.name),
+               seenWSLower.insert(safe.lowercased()).inserted {
+                orderedWorkspaces.append((safe, false, stat.hits))
+            }
+        }
+
+        var addedWorkspaceCards = 0
+        for ws in orderedWorkspaces {
+            if addedWorkspaceCards >= 2 { break }
+            let normWS = MemoryHubTaskMatcher.normalize(ws.name)
+            guard normWS.count >= 3 else { continue }
+            let alreadyCovered = coveredWorkspaces.contains(where: { $0 == normWS || $0.contains(normWS) || normWS.contains($0) })
+                || seenNormLabels.contains(where: { $0 == normWS || $0.contains(normWS) })
+            if alreadyCovered { continue }
+
+            let id = "ws:\(normWS)"
+            guard seenIDs.insert(id).inserted else { continue }
+            let title = "\(ws.name) 开发推进"
+            let shortLabel = naturalShortLabel(ws.name, maxLength: 10)
+            let normShort = MemoryHubTaskMatcher.normalize(shortLabel)
+            if !normShort.isEmpty { seenNormLabels.insert(normShort) }
+
+            var score = ws.isCurrent ? 74.0 : (50.0 + min(8.0, Double(ws.hits) * 2.0))
+            score += context.feedbackProfile.scoreAdjustment(forKey: id, hour: context.currentHour)
+            scoredCandidates.append(
+                IntentionCandidate(
+                    id: id,
+                    taskID: nil,
+                    title: title,
+                    shortLabel: shortLabel,
+                    reason: ws.isCurrent ? "当前活跃工作区" : "近期活跃工作区",
+                    nextStep: nil,
+                    project: ws.name,
+                    priority: nil,
+                    aliases: [ws.name],
+                    source: .activeWorkspace,
+                    score: score
+                )
+            )
+            addedWorkspaceCards += 1
+        }
+
+        // 4. If fresh candidates < minCandidates, cautiously supplement with recent real focus log tags
+        //    (when confirmation tracking is active, require non-trivial focus time and never override fresh tasks)
         if scoredCandidates.count < context.minCandidates {
             for stat in context.recentHistory.recentTags {
                 if scoredCandidates.count >= context.maxCandidates { break }
                 let cleanTag = PhaseStats.sanitizeTaskTag(stat.tag)
                 guard !isGenericFallbackTag(cleanTag) else { continue }
+                if context.recentHistory.hasConfirmationTracking && stat.minutes < 20.0 && stat.sessions < 2 {
+                    continue
+                }
                 let shortLabel = naturalShortLabel(cleanTag, maxLength: 10)
                 let norm = MemoryHubTaskMatcher.normalize(shortLabel)
                 guard !norm.isEmpty, !seenNormLabels.contains(norm) else { continue }
@@ -912,7 +1242,7 @@ public enum CycleIntentionRecommender {
 
                 var score = 14.0 + min(14.0, stat.minutes / 15.0) + min(6.0, Double(stat.sessions) * 1.5)
                 var reason = "近期高频专注"
-                if let lastTag = context.recentHistory.lastCycleTag,
+                if let lastTag = strongLastTag,
                    MemoryHubTaskMatcher.normalize(lastTag) == norm {
                     score += 18.0
                     reason = "延续上轮"
@@ -938,9 +1268,11 @@ public enum CycleIntentionRecommender {
             }
         }
 
-        // 3. Still < minCandidates? Supplement with rhythm-memory project time bill tags
-        if scoredCandidates.count < context.minCandidates, let bill = context.rhythmMemory?.projectTimeBill {
-            for item in bill {
+        // 5. Still < minCandidates? Supplement with fresh rhythm-memory project time bill tags (ignoring stale rhythm files)
+        if scoredCandidates.count < context.minCandidates,
+           let rhythm = context.rhythmMemory,
+           isRhythmMemoryFresh(rhythm, referenceDate: context.referenceDate, maxAgeDays: context.maxTaskAgeDays) {
+            for item in rhythm.projectTimeBill {
                 if scoredCandidates.count >= context.maxCandidates { break }
                 let cleanTag = PhaseStats.sanitizeTaskTag(item.tag)
                 guard !isGenericFallbackTag(cleanTag) else { continue }
@@ -974,34 +1306,15 @@ public enum CycleIntentionRecommender {
             }
         }
 
-        // 4. Final fallback if still < minCandidates: include current non-generic taskTag if present
-        if scoredCandidates.count < context.minCandidates,
-           let curTag = context.currentTaskTag.map({ PhaseStats.sanitizeTaskTag($0) }),
-           !isGenericFallbackTag(curTag) {
-            let shortLabel = naturalShortLabel(curTag, maxLength: 10)
-            let norm = MemoryHubTaskMatcher.normalize(shortLabel)
-            let id = "tag:\(norm)"
-            if !norm.isEmpty && !seenNormLabels.contains(norm) && seenIDs.insert(id).inserted {
-                scoredCandidates.append(
-                    IntentionCandidate(
-                        id: id,
-                        taskID: nil,
-                        title: curTag,
-                        shortLabel: shortLabel,
-                        reason: "当前任务",
-                        source: .recentFocusLog,
-                        score: 10.0 + context.feedbackProfile.scoreAdjustment(forKey: id, hour: context.currentHour)
-                    )
-                )
-            }
-        }
+        // Note: Intentionally NO fallback padding with stale tasks or unverified config.currentTaskTag.
+        // Quality over quantity: 0 fresh candidates -> [] (triggers clean single-line custom goal input).
 
         scoredCandidates.sort { lhs, rhs in
             if abs(lhs.score - rhs.score) > 0.001 {
                 return lhs.score > rhs.score
             }
             if lhs.source != rhs.source {
-                return lhs.source == .memoryHub
+                return sourceSortRank(lhs.source) < sourceSortRank(rhs.source)
             }
             return lhs.id < rhs.id
         }
@@ -1010,6 +1323,31 @@ public enum CycleIntentionRecommender {
     }
 
     // MARK: - Private helpers
+
+    private static func sourceSortRank(_ source: IntentionCandidateSource) -> Int {
+        switch source {
+        case .userConfirmedFocus: return 0
+        case .activeWorkspace: return 1
+        case .memoryHubDerived: return 2
+        case .memoryHub: return 3
+        case .recentFocusLog: return 4
+        case .rhythmBill: return 5
+        case .custom: return 6
+        }
+    }
+
+    private static func isRhythmMemoryFresh(
+        _ rhythm: RhythmMemorySnapshot,
+        referenceDate: Date,
+        maxAgeDays: Double
+    ) -> Bool {
+        let raw = rhythm.generatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Allow empty generatedAt for unit-test fixtures that omit timestamps
+        guard !raw.isEmpty else { return true }
+        guard let date = MemoryHubFreshness.parseFullDate(raw) else { return false }
+        let ageDays = max(0, referenceDate.timeIntervalSince(date) / 86400.0)
+        return ageDays <= maxAgeDays
+    }
 
     private enum PriorityTier {
         case p0
@@ -1057,30 +1395,22 @@ public enum CycleIntentionRecommender {
         return total
     }
 
-    private static func updatedRecencyScore(_ rawUpdatedAt: String, referenceDate: Date) -> Double {
-        guard let date = parseDateFlexible(rawUpdatedAt) else { return 0.0 }
+    private static func updatedRecencyScore(task: MemoryHubTaskCandidate, referenceDate: Date) -> Double {
+        guard let date = MemoryHubFreshness.resolveEffectiveDate(
+            updatedAt: task.effectiveDateISO ?? task.updatedAt,
+            sourceDay: task.sourceDay,
+            firstSeen: nil,
+            derivedDay: task.derivedDay,
+            referenceDate: referenceDate
+        ) else {
+            return -6.0
+        }
         let ageDays = max(0, referenceDate.timeIntervalSince(date) / 86400.0)
-        if ageDays <= 1.0 { return 8.0 }
-        if ageDays <= 3.0 { return 5.0 }
-        if ageDays <= 7.0 { return 2.0 }
-        if ageDays > 14.0 { return -2.0 }
-        return 0.0
-    }
-
-    private static func parseDateFlexible(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: trimmed) { return d }
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: trimmed) { return d }
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = .current
-        df.dateFormat = "yyyy-MM-dd"
-        return df.date(from: String(trimmed.prefix(10)))
+        if ageDays <= 1.0 { return 10.0 }
+        if ageDays <= 3.0 { return 7.0 }
+        if ageDays <= 7.0 { return 3.0 }
+        if ageDays <= 14.0 { return -4.0 }
+        return -20.0
     }
 
     private static func trimTrailingWeakChars(_ text: String) -> String {

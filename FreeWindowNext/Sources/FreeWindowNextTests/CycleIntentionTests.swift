@@ -731,4 +731,250 @@ func runCycleIntentionTests() {
               && !afterSkipHold
               && Int(directEng.workElapsed) == 5)
     }
+
+    // 8. Freshness Defense (14-day hard TTL, MM-DD/"未定"/"12:18" parsing, state/derived/, anti-self-amplification, 0-candidate degradation)
+    do {
+        let freshRef = ISO8601DateFormatter().date(from: "2026-12-28T14:47:12+08:00")!
+
+        // 8a. Date parsing rejects "未定" / pure "12:18" and resolves "11-30" with source_day / referenceDate
+        let parsedUndefined = MemoryHubFreshness.parseMonthDay("未定", anchorDate: nil, referenceDate: freshRef)
+        let parsedPureTime = MemoryHubFreshness.parseMonthDay("12:18", anchorDate: nil, referenceDate: freshRef)
+        let parsedMonthDay = MemoryHubFreshness.parseMonthDay("11-30", anchorDate: nil, referenceDate: freshRef)
+        let parsedMonthDayTime = MemoryHubFreshness.parseMonthDay("12-25 17:17", anchorDate: nil, referenceDate: freshRef)
+        let effFromFallback = MemoryHubFreshness.resolveEffectiveDate(
+            updatedAt: "未定",
+            sourceDay: "2026-11-24",
+            firstSeen: "2026-11-24",
+            referenceDate: freshRef
+        )
+        let effFromTimeOnly = MemoryHubFreshness.resolveEffectiveDate(
+            updatedAt: "12:18",
+            sourceDay: "2026-11-27",
+            firstSeen: "2026-11-24",
+            referenceDate: freshRef
+        )
+        check("MemoryHubFreshness rejects '未定' and pure '12:18' while parsing MM-DD and falling back to source_day",
+              parsedUndefined == nil
+              && parsedPureTime == nil
+              && parsedMonthDay != nil && MemoryHubFreshness.dayKey(for: parsedMonthDay!) == "2026-11-30"
+              && parsedMonthDayTime != nil && MemoryHubFreshness.dayKey(for: parsedMonthDayTime!) == "2026-12-25"
+              && effFromFallback != nil && MemoryHubFreshness.dayKey(for: effFromFallback!) == "2026-11-24"
+              && effFromTimeOnly != nil && MemoryHubFreshness.dayKey(for: effFromTimeOnly!) == "2026-11-27")
+
+        // 8b. 14-day hard TTL & overdue due_date gate in MemoryHubContextLoader (protects both Recommender & AutoTaskTagger)
+        let ttlHubRoot = tmpDir.appendingPathComponent("ttl-hub", isDirectory: true)
+        let ttlStateDir = ttlHubRoot.appendingPathComponent("state", isDirectory: true)
+        let ttlDerivedDir = ttlStateDir.appendingPathComponent("derived", isDirectory: true)
+        try! FileManager.default.createDirectory(at: ttlDerivedDir, withIntermediateDirectories: true)
+        let ttlTasksURL = ttlStateDir.appendingPathComponent("tasks.json")
+        let ttlTasksJSON: [String: Any] = [
+            "ZOMBIE-UNDEF": [
+                "id": "ZOMBIE-UNDEF",
+                "title": "旧僵尸任务（未定日期）",
+                "project": "legacy",
+                "status": "OPEN",
+                "updated_at": "未定",
+                "source_day": "2026-11-24",
+                "first_seen": "2026-11-24",
+                "due": "11-30"
+            ],
+            "ZOMBIE-TIME": [
+                "id": "ZOMBIE-TIME",
+                "title": "旧僵尸任务（12:18 时间戳）",
+                "project": "legacy",
+                "status": "OPEN",
+                "updated_at": "12:18",
+                "source_day": "2026-11-27",
+                "first_seen": "2026-11-24",
+                "due": "11-27"
+            ],
+            "ZOMBIE-NOV30": [
+                "id": "ZOMBIE-NOV30",
+                "title": "合版班车 1202 分工与执行流程，14:00 会议对齐",
+                "project": "bus",
+                "status": "OPEN",
+                "updated_at": "11-30",
+                "source_day": "2026-11-30",
+                "first_seen": "2026-11-30",
+                "due": "12-02"
+            ],
+            "OVERDUE-STALE": [
+                "id": "OVERDUE-STALE",
+                "title": "已过期超7天且无新进展任务",
+                "project": "ops",
+                "status": "OPEN",
+                "updated_at": "2026-12-16",
+                "source_day": "2026-12-16",
+                "due": "2026-12-17"
+            ],
+            "FRESH-DEC27": [
+                "id": "FRESH-DEC27",
+                "title": "本周实时推进任务",
+                "project": "active-proj",
+                "status": "OPEN",
+                "updated_at": "12-27",
+                "source_day": "2026-12-27",
+                "due": "12-30"
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: ttlTasksJSON).write(to: ttlTasksURL)
+
+        let ttlLoader = MemoryHubContextLoader(tasksFileURL: ttlTasksURL)
+        let loadedFreshOnly = ttlLoader.loadActiveTasks(limit: 30, referenceDate: freshRef, includeDerived: false)
+        check("MemoryHubContextLoader hard 14-day TTL & >7d overdue gate eliminates November zombies and keeps fresh tasks",
+              loadedFreshOnly.map(\.id) == ["FRESH-DEC27"])
+
+        // 8c. state/derived/YYYY-MM-DD.json skips weekend empty shells and extracts priorities/candidates/blockers/observations
+        let weekendShell: [String: Any] = [
+            "reasoning_effort": "insufficient_evidence",
+            "result": ["priorities": [], "candidates": [], "blockers": [], "task_observations": []]
+        ]
+        try! JSONSerialization.data(withJSONObject: weekendShell)
+            .write(to: ttlDerivedDir.appendingPathComponent("2026-12-27.json"))
+        try! JSONSerialization.data(withJSONObject: weekendShell)
+            .write(to: ttlDerivedDir.appendingPathComponent("2026-12-26.json"))
+
+        let fridayDerived: [String: Any] = [
+            "reasoning_effort": "high",
+            "result": [
+                "priorities": [
+                    [
+                        "task_id": "ZOMBIE-NOV30",
+                        "next_step": "核实 12-30 与 01-07 两批班车排期",
+                        "why": "节奏顺延需要核对"
+                    ]
+                ],
+                "candidates": [
+                    ["title": "RSI 坑位核实", "next_step": "确认先看合版还是搜索坑位"]
+                ],
+                "blockers": [
+                    ["text": "分组资料库搜索已发预发；需回归确认。"]
+                ],
+                "task_observations": [
+                    ["task_id": "ZOMBIE-NOV30", "text": "群公告已补 12-30 与 01-07 日期"]
+                ]
+            ]
+        ]
+        try! JSONSerialization.data(withJSONObject: fridayDerived)
+            .write(to: ttlDerivedDir.appendingPathComponent("2026-12-25.json"))
+
+        let loadedWithDerived = ttlLoader.loadActiveTasks(limit: 30, referenceDate: freshRef, includeDerived: true)
+        let derivedPriority = loadedWithDerived.first(where: { $0.id == "ZOMBIE-NOV30" })
+        check("MemoryHubDerivedLoader skips weekend shells, extracts priorities/candidates/blockers, and refreshes stale task titles",
+              loadedWithDerived.contains(where: { $0.derivedKind == "priority" && $0.derivedDay == "2026-12-25" })
+              && loadedWithDerived.contains(where: { $0.derivedKind == "candidate" && $0.title == "RSI 坑位核实" })
+              && loadedWithDerived.contains(where: { $0.derivedKind == "blocker" && $0.title == "分组资料库搜索已发预发" })
+              && loadedWithDerived.contains(where: { $0.id == "FRESH-DEC27" })
+              && !(loadedWithDerived.contains(where: { $0.id == "ZOMBIE-UNDEF" || $0.id == "ZOMBIE-TIME" }))
+              && (derivedPriority?.title.contains("12-30") == true)
+              && !(derivedPriority?.title.contains("1202") ?? true))
+
+        // 8d. Anti-self-amplification: unconfirmed auto_task_tagged MUST NOT trigger +22 "延续上轮"
+        let antiAmpLogsDir = tmpDir.appendingPathComponent("anti-amp-logs", isDirectory: true)
+        let antiAmpLogger = EventLogger(logsDirectory: antiAmpLogsDir)
+        antiAmpLogger.log(
+            event: "auto_task_tagged",
+            taskTag: "旧自动标签",
+            payload: [
+                "tag": "旧自动标签",
+                "duration_s": "2700",
+                "canonical_task_id": "fresh-auto-only",
+                "workspaces": "freewindow-next"
+            ],
+            now: freshRef.addingTimeInterval(-600)
+        )
+        let antiAmpHistory = RecentFocusLogReader.load(logsDirectory: antiAmpLogsDir, referenceDate: freshRef, lookbackDays: 3)
+        let freshAutoTask = MemoryHubTaskCandidate(
+            id: "fresh-auto-only",
+            title: "被自动误标的普通任务",
+            project: "misc",
+            status: "OPEN",
+            updatedAt: "2026-12-27",
+            priority: "P2"
+        )
+        let freshHigherTask = MemoryHubTaskCandidate(
+            id: "fresh-p0",
+            title: "真正高优的近期任务",
+            project: "core",
+            status: "OPEN",
+            nextStep: "推进核心交付",
+            updatedAt: "2026-12-28",
+            priority: "P0"
+        )
+        let antiAmpRecs = CycleIntentionRecommender.recommend(
+            context: CycleIntentionRecommendationContext(
+                memoryHubTasks: [freshAutoTask, freshHigherTask],
+                recentHistory: antiAmpHistory,
+                currentHour: 14,
+                activeWorkspaceName: nil,
+                referenceDate: freshRef
+            )
+        )
+        let autoCand = antiAmpRecs.first(where: { $0.id == "fresh-auto-only" })
+        check("Unconfirmed auto_task_tagged never triggers +22 延续上轮 and recent logged workspace enters fresh pool",
+              antiAmpHistory.hasConfirmationTracking
+              && antiAmpHistory.confirmedLastCycleTaskID == nil
+              && antiAmpRecs.first?.id == "fresh-p0"
+              && autoCand?.reason != "延续上轮"
+              && antiAmpRecs.contains(where: { $0.source == .activeWorkspace && $0.project == "freewindow-next" }))
+
+        // User-confirmed custom goal & selection DO trigger strong continuity and enter fresh pool
+        antiAmpLogger.log(
+            event: "cycle_intention_rejected",
+            taskTag: "接口性能优化",
+            payload: ["has_custom_goal": "true", "custom_label": "接口性能优化"],
+            now: freshRef.addingTimeInterval(-120)
+        )
+        let confirmedHistory = RecentFocusLogReader.load(logsDirectory: antiAmpLogsDir, referenceDate: freshRef, lookbackDays: 3)
+        let confirmedRecs = CycleIntentionRecommender.recommend(
+            context: CycleIntentionRecommendationContext(
+                memoryHubTasks: [freshHigherTask],
+                recentHistory: confirmedHistory,
+                currentHour: 14,
+                referenceDate: freshRef
+            )
+        )
+        check("User-confirmed custom goal enters fresh candidate pool with 延续上轮 continuity",
+              confirmedHistory.confirmedLastCycleTag == "接口性能优化"
+              && confirmedRecs.contains(where: { $0.source == .userConfirmedFocus && $0.title == "接口性能优化" && $0.reason == "延续上轮" }))
+
+        // 8e. Quality over quantity: 0 fresh candidates -> [] (never pad with >14d zombies or stale currentTaskTag); 1 fresh -> 1
+        let zombieDirect = MemoryHubTaskCandidate(
+            id: "ZOMBIE-OLD",
+            title: "11月僵尸任务",
+            project: "legacy",
+            status: "OPEN",
+            updatedAt: "11-30",
+            priority: "P0",
+            sourceDay: "2026-11-30",
+            dueDate: "12-02"
+        )
+        let zeroRecs = CycleIntentionRecommender.recommend(
+            context: CycleIntentionRecommendationContext(
+                memoryHubTasks: [zombieDirect],
+                recentHistory: RecentFocusHistorySnapshot(hasConfirmationTracking: true),
+                rhythmMemory: RhythmMemorySnapshot(generatedAt: "2026-12-01T10:00:00+08:00", projectTimeBill: [
+                    RhythmProjectBillItem(tag: "旧节律项目", minutes: 120, sessions: 3, sharePct: 100)
+                ]),
+                currentHour: 14,
+                activeWorkspaceName: nil,
+                currentTaskTag: "班车分工对齐",
+                referenceDate: freshRef
+            )
+        )
+        let singleRecs = CycleIntentionRecommender.recommend(
+            context: CycleIntentionRecommendationContext(
+                memoryHubTasks: [zombieDirect, freshHigherTask],
+                recentHistory: RecentFocusHistorySnapshot(hasConfirmationTracking: true),
+                currentHour: 14,
+                activeWorkspaceName: nil,
+                currentTaskTag: "班车分工对齐",
+                referenceDate: freshRef
+            )
+        )
+        check("Quality over quantity: 0 fresh candidates returns [] and 1 fresh candidate returns exactly 1 without zombie padding",
+              zeroRecs.isEmpty
+              && singleRecs.count == 1
+              && singleRecs[0].id == "fresh-p0")
+    }
 }

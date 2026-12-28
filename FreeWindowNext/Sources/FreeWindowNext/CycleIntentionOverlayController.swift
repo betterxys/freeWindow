@@ -62,45 +62,46 @@ private struct CycleIntentionOverlayView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.accentColor)
 
-                    Text("本轮专注 · 选 1–2 件焦点")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.primary)
+                    if model.candidates.isEmpty {
+                        Text("本轮专注")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
 
-                    Text("\(model.selectedIDs.count)/2")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            model.selectedIDs.isEmpty
-                                ? Color.secondary.opacity(0.16)
-                                : Color.accentColor.opacity(0.18)
-                        )
-                        .foregroundColor(model.selectedIDs.isEmpty ? .secondary : .accentColor)
-                        .clipShape(Capsule())
+                        Spacer(minLength: 8)
 
-                    Spacer(minLength: 8)
-
-                    Text("1–4 多选 · ↵ 开始 · Esc 跳过")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
-
-                // Candidate cards (3-4 recommendations)
-                if model.candidates.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12))
+                        Text("↵ 开始 · Esc 跳过")
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(.secondary)
-                        Text("暂无历史或任务推荐，可在下方填 1 个本轮目标或按 Esc 跳过")
-                            .font(.system(size: 12))
+                    } else {
+                        let maxPick = min(2, model.candidates.count)
+                        Text(maxPick == 1 ? "本轮专注 · 确认焦点" : "本轮专注 · 选 1–2 件焦点")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
+
+                        Text("\(model.selectedIDs.count)/\(maxPick)")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                model.selectedIDs.isEmpty
+                                    ? Color.secondary.opacity(0.16)
+                                    : Color.accentColor.opacity(0.18)
+                            )
+                            .foregroundColor(model.selectedIDs.isEmpty ? .secondary : .accentColor)
+                            .clipShape(Capsule())
+
+                        Spacer(minLength: 8)
+
+                        Text(model.candidates.count == 1
+                             ? "1 选择 · ↵ 开始 · Esc 跳过"
+                             : "1–\(model.candidates.count) 多选 · ↵ 开始 · Esc 跳过")
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.05))
-                    .cornerRadius(10)
-                } else {
+                }
+
+                // Candidate cards (1–4 fresh recommendations; omit entirely when 0 fresh candidates)
+                if !model.candidates.isEmpty {
                     VStack(spacing: 6) {
                         ForEach(Array(model.candidates.enumerated()), id: \.element.id) { idx, cand in
                             candidateCard(index: idx, candidate: cand)
@@ -120,15 +121,19 @@ private struct CycleIntentionOverlayView: View {
                     .padding(.horizontal, 2)
                 }
 
-                // Optional inline "都不准 / 做别的" single-line input
+                // Single-line custom goal input (clean minimal mode when 0 candidates, or inline reject mode)
                 if model.isRejectInputExpanded {
-                    VStack(alignment: .leading, spacing: 7) {
+                    let isMinimalEmptyMode = model.candidates.isEmpty
+                    let hasGoalText = !model.customGoalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "pencil.line")
                                 .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(.orange)
+                                .foregroundColor(isMinimalEmptyMode ? .accentColor : .orange)
                             TextField(
-                                "可选：简短填 1 个当前实际目标（留空直接记「都不准」并开工）",
+                                isMinimalEmptyMode
+                                    ? "直接输入本轮焦点（回车开始）"
+                                    : "可选：简短填 1 个当前实际目标（留空直接记「都不准」并开工）",
                                 text: $model.customGoalText
                             )
                             .textFieldStyle(.plain)
@@ -138,20 +143,24 @@ private struct CycleIntentionOverlayView: View {
                                 onUserInteraction()
                             }
                             .onSubmit {
-                                onSubmitRejection()
+                                if isMinimalEmptyMode && !hasGoalText {
+                                    onSkip()
+                                } else {
+                                    onSubmitRejection()
+                                }
                             }
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 8)
                         .background(Color.primary.opacity(0.07))
                         .cornerRadius(8)
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                                .stroke((isMinimalEmptyMode ? Color.accentColor : Color.orange).opacity(0.45), lineWidth: 1)
                         )
 
                         HStack(spacing: 8) {
-                            if !model.candidates.isEmpty {
+                            if !isMinimalEmptyMode {
                                 Button("返回推荐") {
                                     onExpandRejectMode(false)
                                 }
@@ -172,15 +181,21 @@ private struct CycleIntentionOverlayView: View {
                             .cornerRadius(7)
 
                             Button {
-                                onSubmitRejection()
+                                if isMinimalEmptyMode && !hasGoalText {
+                                    onSkip()
+                                } else {
+                                    onSubmitRejection()
+                                }
                             } label: {
-                                Text(model.customGoalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                     ? "记都不准并开工 ↵"
-                                     : "按此目标开工 ↵")
+                                Text(
+                                    isMinimalEmptyMode
+                                        ? (hasGoalText ? "开始专注 ↵" : "直接开始 ↵")
+                                        : (hasGoalText ? "按此目标开工 ↵" : "记都不准并开工 ↵")
+                                )
                                     .font(.system(size: 12, weight: .semibold))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
-                                    .background(Color.orange)
+                                    .background(isMinimalEmptyMode ? Color.accentColor : Color.orange)
                                     .foregroundColor(.white)
                                     .cornerRadius(7)
                             }
@@ -389,7 +404,7 @@ final class CycleIntentionOverlayController {
 
         let hosting = NSHostingController(rootView: view)
         let fitted = hosting.sizeThatFits(in: CGSize(width: panelWidth, height: 640))
-        let panelHeight = max(180, min(520, ceil(fitted.height)))
+        let panelHeight = max(116, min(520, ceil(fitted.height)))
 
         let p = KeyableIntentionPanel(
             contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight),
@@ -439,7 +454,7 @@ final class CycleIntentionOverlayController {
             return
         }
         let fitted = hosting.sizeThatFits(in: CGSize(width: panelWidth, height: 640))
-        let newHeight = max(180, min(520, ceil(fitted.height)))
+        let newHeight = max(116, min(520, ceil(fitted.height)))
         let old = panel.frame
         if abs(old.height - newHeight) > 1.5 {
             let newY = old.midY - newHeight / 2.0
@@ -523,7 +538,12 @@ final class CycleIntentionOverlayController {
 
             case 36, 76: // Return / Enter
                 if self.model.isRejectInputExpanded {
-                    self.submitRejection()
+                    let hasGoal = !self.model.customGoalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if self.model.candidates.isEmpty && !hasGoal {
+                        self.skip()
+                    } else {
+                        self.submitRejection()
+                    }
                 } else {
                     self.confirmCurrentSelection()
                 }

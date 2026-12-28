@@ -1,6 +1,6 @@
 import Foundation
 
-/// Active task candidate read-only loaded from Memory Hub (`state/tasks.json`).
+/// Active task candidate read-only loaded from Memory Hub (`state/tasks.json` and `state/derived/YYYY-MM-DD.json`).
 public struct MemoryHubTaskCandidate: Codable, Equatable {
     public let id: String
     public let title: String
@@ -12,6 +12,11 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
     public let updatedAt: String
     public let personalFocus: String?
     public let priority: String?
+    public let sourceDay: String?
+    public let dueDate: String?
+    public let derivedKind: String?
+    public let derivedDay: String?
+    public let effectiveDateISO: String?
 
     public init(
         id: String,
@@ -23,7 +28,12 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
         aliases: [String] = [],
         updatedAt: String = "",
         personalFocus: String? = nil,
-        priority: String? = nil
+        priority: String? = nil,
+        sourceDay: String? = nil,
+        dueDate: String? = nil,
+        derivedKind: String? = nil,
+        derivedDay: String? = nil,
+        effectiveDateISO: String? = nil
     ) {
         self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.title = MemoryHubContextLoader.sanitizeShortText(title, maxLength: 60)
@@ -46,6 +56,20 @@ public struct MemoryHubTaskCandidate: Codable, Equatable {
         self.personalFocus = (cleanFocus?.isEmpty == false) ? cleanFocus : nil
         let cleanPriority = priority?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.priority = (cleanPriority?.isEmpty == false) ? cleanPriority : nil
+        let cleanSourceDay = sourceDay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sourceDay = (cleanSourceDay?.isEmpty == false) ? cleanSourceDay : nil
+        let cleanDue = dueDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.dueDate = (cleanDue?.isEmpty == false) ? cleanDue : nil
+        let cleanDerivedKind = derivedKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.derivedKind = (cleanDerivedKind?.isEmpty == false) ? cleanDerivedKind : nil
+        let cleanDerivedDay = derivedDay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.derivedDay = (cleanDerivedDay?.isEmpty == false) ? cleanDerivedDay : nil
+        let cleanEffectiveISO = effectiveDateISO?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.effectiveDateISO = (cleanEffectiveISO?.isEmpty == false) ? cleanEffectiveISO : nil
+    }
+
+    public var isFromDerived: Bool {
+        derivedKind != nil
     }
 
     /// Compact <=12-char display tag suitable for FreeWindowNext UI & PetHUD.
@@ -166,7 +190,558 @@ public struct MemoryHubTaskMatch: Equatable {
     }
 }
 
-/// Strictly read-only loader for Memory Hub's local `state/tasks.json` and optional `task_rules.json`.
+/// Freshness date parser and hard 14-day TTL gate shared by Memory Hub loader, recommender, and auto-tagger.
+public enum MemoryHubFreshness {
+    public static let defaultMaxAgeDays: Double = 14.0
+    public static let defaultOverdueGraceDays: Double = 7.0
+
+    public static func dayKey(for date: Date, timeZone: TimeZone = .current) -> String {
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = timeZone
+        df.dateFormat = "yyyy-MM-dd"
+        return df.string(from: date)
+    }
+
+    public static func shortMonthDay(for isoDay: String?) -> String? {
+        guard let iso = isoDay?.trimmingCharacters(in: .whitespacesAndNewlines), iso.count >= 10 else {
+            return nil
+        }
+        let start = iso.index(iso.startIndex, offsetBy: 5)
+        let end = iso.index(iso.startIndex, offsetBy: 10)
+        return String(iso[start..<end])
+    }
+
+    /// Parses full ISO-8601 datetime or `YYYY-MM-DD` only. Explicitly rejects `"未定"`, pure `"HH:MM"`, or `"下周"`.
+    public static func parseFullDate(_ raw: String?, timeZone: TimeZone = .current) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: trimmed) { return d }
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: trimmed) { return d }
+
+        guard let range = trimmed.range(of: #"^(20\d{2})-(\d{2})-(\d{2})(?:$|[T\s])"#, options: .regularExpression) else {
+            return nil
+        }
+        let prefix = String(trimmed[range].prefix(10))
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = timeZone
+        df.dateFormat = "yyyy-MM-dd"
+        df.isLenient = false
+        return df.date(from: prefix)
+    }
+
+    /// Parses `MM-DD` or `MM-DD HH:MM` (e.g. `"11-30"`, `"11-25 12:02"`) anchored to `anchorDate`'s year
+    /// (falling back to `referenceDate`'s year, rolling back 1 year across Dec->Jan boundary if >30d in future).
+    /// Explicitly rejects pure `"HH:MM"` (such as `"12:18"`) and non-date strings (such as `"未定"`).
+    public static func parseMonthDay(
+        _ raw: String?,
+        anchorDate: Date?,
+        referenceDate: Date,
+        allowFutureRollForward: Bool = false,
+        timeZone: TimeZone = .current
+    ) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        // Reject pure HH:MM timestamps (colon without month-day dash)
+        guard trimmed.range(of: #"^\d{1,2}:\d{2}(:\d{2})?$"#, options: .regularExpression) == nil else {
+            return nil
+        }
+        let pattern = #"^(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+              let mr = Range(match.range(at: 1), in: trimmed),
+              let dr = Range(match.range(at: 2), in: trimmed),
+              let month = Int(trimmed[mr]),
+              let day = Int(trimmed[dr]),
+              (1...12).contains(month),
+              (1...31).contains(day) else {
+            return nil
+        }
+
+        var hour = 0
+        var minute = 0
+        if match.range(at: 3).location != NSNotFound,
+           match.range(at: 4).location != NSNotFound,
+           let hr = Range(match.range(at: 3), in: trimmed),
+           let minr = Range(match.range(at: 4), in: trimmed),
+           let h = Int(trimmed[hr]),
+           let m = Int(trimmed[minr]),
+           (0...23).contains(h),
+           (0...59).contains(m) {
+            hour = h
+            minute = m
+        }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let baseDate = anchorDate ?? referenceDate
+        var year = cal.component(.year, from: baseDate)
+
+        func buildDate(year y: Int) -> Date? {
+            var comps = DateComponents()
+            comps.calendar = cal
+            comps.timeZone = timeZone
+            comps.year = y
+            comps.month = month
+            comps.day = day
+            comps.hour = hour
+            comps.minute = minute
+            comps.second = 0
+            guard let candidate = cal.date(from: comps) else { return nil }
+            // Verify strict month/day match (reject Feb 30 etc.)
+            guard cal.component(.month, from: candidate) == month,
+                  cal.component(.day, from: candidate) == day else {
+                return nil
+            }
+            return candidate
+        }
+
+        guard var candidate = buildDate(year: year) else { return nil }
+        if allowFutureRollForward {
+            // For due dates like Dec task with due "01-07", roll forward to next year if >180d before anchor
+            if let anchor = anchorDate, anchor.timeIntervalSince(candidate) > 180.0 * 86400.0 {
+                if let nextYear = buildDate(year: year + 1) {
+                    candidate = nextYear
+                }
+            }
+        } else {
+            // For updated_at, avoid accidentally interpreting last year's Dec date as next Dec
+            if candidate.timeIntervalSince(referenceDate) > 30.0 * 86400.0 {
+                year -= 1
+                if let prevYear = buildDate(year: year) {
+                    candidate = prevYear
+                }
+            }
+        }
+        return candidate
+    }
+
+    /// Resolves authoritative freshness date preferring standard `source_day`/`first_seen` (`YYYY-MM-DD`)
+    /// and full ISO `updated_at`, plus `MM-DD` `updated_at` anchored to `source_day`/`first_seen`/`referenceDate`.
+    public static func resolveEffectiveDate(
+        updatedAt: String?,
+        sourceDay: String?,
+        firstSeen: String? = nil,
+        derivedDay: String? = nil,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> Date? {
+        let derivedDate = parseFullDate(derivedDay, timeZone: timeZone)
+        let sourceDate = parseFullDate(sourceDay, timeZone: timeZone)
+        let firstDate = parseFullDate(firstSeen, timeZone: timeZone)
+        let anchor = derivedDate ?? sourceDate ?? firstDate
+
+        let fullUpdated = parseFullDate(updatedAt, timeZone: timeZone)
+        let monthDayUpdated = (fullUpdated == nil)
+            ? parseMonthDay(updatedAt, anchorDate: anchor, referenceDate: referenceDate, allowFutureRollForward: false, timeZone: timeZone)
+            : nil
+        var parsedUpdated = fullUpdated ?? monthDayUpdated
+
+        // Reject absurd future timestamps (>2 days ahead of referenceDate) in favor of anchor date
+        if let u = parsedUpdated, u.timeIntervalSince(referenceDate) > 2.0 * 86400.0 {
+            parsedUpdated = nil
+        }
+
+        let candidates = [derivedDate, parsedUpdated, sourceDate, firstDate].compactMap { $0 }
+        return candidates.max()
+    }
+
+    public static func resolveDueDate(
+        rawDue: String?,
+        anchorDate: Date?,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> Date? {
+        if let full = parseFullDate(rawDue, timeZone: timeZone) {
+            return full
+        }
+        return parseMonthDay(
+            rawDue,
+            anchorDate: anchorDate,
+            referenceDate: referenceDate,
+            allowFutureRollForward: true,
+            timeZone: timeZone
+        )
+    }
+
+    /// Hard freshness gate:
+    /// 1. Effective date must exist and be <= `maxAgeDays` (default 14 days) old.
+    /// 2. If `dueDate` exists and is overdue by > `overdueGraceDays` (default 7 days) with no update after `dueDate`
+    ///    (and not refreshed within 7 days), reject as stale zombie task.
+    public static func isFresh(
+        effectiveDate: Date?,
+        dueDate: Date?,
+        referenceDate: Date = Date(),
+        maxAgeDays: Double = defaultMaxAgeDays,
+        overdueGraceDays: Double = defaultOverdueGraceDays
+    ) -> Bool {
+        guard let effectiveDate else { return false }
+        let ageDays = max(0, referenceDate.timeIntervalSince(effectiveDate) / 86400.0)
+        if ageDays > maxAgeDays {
+            return false
+        }
+        if let dueDate {
+            let overdueDays = referenceDate.timeIntervalSince(dueDate) / 86400.0
+            if overdueDays > overdueGraceDays && effectiveDate <= dueDate.addingTimeInterval(86400.0) {
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func isFresh(
+        candidate: MemoryHubTaskCandidate,
+        referenceDate: Date = Date(),
+        maxAgeDays: Double = defaultMaxAgeDays,
+        overdueGraceDays: Double = defaultOverdueGraceDays,
+        timeZone: TimeZone = .current
+    ) -> Bool {
+        let effective = resolveEffectiveDate(
+            updatedAt: candidate.effectiveDateISO ?? candidate.updatedAt,
+            sourceDay: candidate.sourceDay,
+            firstSeen: nil,
+            derivedDay: candidate.derivedDay,
+            referenceDate: referenceDate,
+            timeZone: timeZone
+        )
+        let due = resolveDueDate(
+            rawDue: candidate.dueDate,
+            anchorDate: effective,
+            referenceDate: referenceDate,
+            timeZone: timeZone
+        )
+        return isFresh(
+            effectiveDate: effective,
+            dueDate: due,
+            referenceDate: referenceDate,
+            maxAgeDays: maxAgeDays,
+            overdueGraceDays: overdueGraceDays
+        )
+    }
+}
+
+/// Strictly read-only loader for Memory Hub's `state/derived/YYYY-MM-DD.json` daily synthesis files.
+/// Scans recent days in reverse order, skipping weekend / insufficient_evidence empty shells,
+/// and extracts `priorities`, `candidates`, `blockers`, and `task_observations`.
+public final class MemoryHubDerivedLoader {
+    public let derivedDirectoryURL: URL
+    public let timeZone: TimeZone
+
+    public init(derivedDirectoryURL: URL, timeZone: TimeZone = .current) {
+        self.derivedDirectoryURL = derivedDirectoryURL
+        self.timeZone = timeZone
+    }
+
+    public struct TaskMetadataEntry {
+        public let id: String
+        public let title: String
+        public let project: String
+        public let projectKey: String
+        public let status: String
+        public let aliases: [String]
+        public let personalFocus: String?
+        public let isFreshInTasksFile: Bool
+        public let isClosedOrExcluded: Bool
+    }
+
+    public func loadRecentCandidates(
+        referenceDate: Date = Date(),
+        lookbackDays: Int = 7,
+        maxWorkdays: Int = 2,
+        taskMetadataIndex: [String: TaskMetadataEntry] = [:],
+        excludedResolver: ((String, String) -> Bool)? = nil
+    ) -> [MemoryHubTaskCandidate] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: derivedDirectoryURL.path) else {
+            return []
+        }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let days = max(1, min(14, lookbackDays))
+
+        var results: [MemoryHubTaskCandidate] = []
+        var seenIDs: Set<String> = []
+        var seenNormTitles: Set<String> = []
+        var validDaysLoaded = 0
+
+        for offset in 0..<days {
+            guard let dayDate = cal.date(byAdding: .day, value: -offset, to: referenceDate) else { continue }
+            let dayKey = MemoryHubFreshness.dayKey(for: dayDate, timeZone: timeZone)
+            let fileURL = derivedDirectoryURL.appendingPathComponent("\(dayKey).json")
+            guard fm.isReadableFile(atPath: fileURL.path),
+                  let data = try? Data(contentsOf: fileURL),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                continue
+            }
+
+            let reasoning = ((root["reasoning_effort"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if reasoning == "insufficient_evidence" {
+                continue
+            }
+            guard let resultObj = root["result"] as? [String: Any] else {
+                continue
+            }
+
+            let priorities = (resultObj["priorities"] as? [[String: Any]]) ?? []
+            let candidatesArr = (resultObj["candidates"] as? [[String: Any]]) ?? []
+            let blockers = (resultObj["blockers"] as? [[String: Any]]) ?? []
+            let observations = (resultObj["task_observations"] as? [[String: Any]]) ?? []
+
+            if priorities.isEmpty && candidatesArr.isEmpty && blockers.isEmpty && observations.isEmpty {
+                continue
+            }
+
+            // Build observation lookup by task_id for enriching priorities without duplicating
+            var obsByTaskID: [String: String] = [:]
+            for obs in observations {
+                let tid = ((obs["task_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = ((obs["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tid.isEmpty && !text.isEmpty && obsByTaskID[tid] == nil {
+                    obsByTaskID[tid] = text
+                }
+            }
+
+            var addedThisDay = 0
+
+            // 1. Priorities (0-3 personal focus tasks selected by daily model)
+            for item in priorities {
+                let tid = ((item["task_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tid.isEmpty, !seenIDs.contains(tid) else { continue }
+                let meta = taskMetadataIndex[tid]
+                if meta?.isClosedOrExcluded == true { continue }
+
+                let nextStepRaw = ((item["next_step"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let whyRaw = ((item["why"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let obsRaw = obsByTaskID[tid] ?? ""
+
+                let displayTitle = Self.resolveDerivedTaskTitle(
+                    taskID: tid,
+                    meta: meta,
+                    nextStep: nextStepRaw,
+                    observation: obsRaw,
+                    why: whyRaw
+                )
+                guard !displayTitle.isEmpty else { continue }
+                if excludedResolver?(tid, displayTitle) == true { continue }
+
+                let normTitle = MemoryHubTaskMatcher.normalize(displayTitle)
+                guard seenIDs.insert(tid).inserted else { continue }
+                if !normTitle.isEmpty { seenNormTitles.insert(normTitle) }
+
+                let combinedNextStep = !nextStepRaw.isEmpty ? nextStepRaw : (!obsRaw.isEmpty ? obsRaw : (whyRaw.isEmpty ? nil : whyRaw))
+                results.append(
+                    MemoryHubTaskCandidate(
+                        id: tid,
+                        title: displayTitle,
+                        project: meta?.project ?? "",
+                        projectKey: meta?.projectKey ?? "",
+                        status: "OPEN",
+                        nextStep: combinedNextStep,
+                        aliases: meta?.aliases ?? [],
+                        updatedAt: dayKey,
+                        personalFocus: "priority",
+                        priority: "P0",
+                        sourceDay: dayKey,
+                        dueDate: nil,
+                        derivedKind: "priority",
+                        derivedDay: dayKey,
+                        effectiveDateISO: dayKey
+                    )
+                )
+                addedThisDay += 1
+            }
+
+            // 2. Candidates (fresh emerging action items)
+            for item in candidatesArr {
+                let rawTitle = ((item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawTitle.isEmpty else { continue }
+                let normTitle = MemoryHubTaskMatcher.normalize(rawTitle)
+                guard !normTitle.isEmpty, !seenNormTitles.contains(normTitle) else { continue }
+                let cid = "derived-cand:\(String(normTitle.prefix(24)))"
+                guard !seenIDs.contains(cid) else { continue }
+                if excludedResolver?(cid, rawTitle) == true { continue }
+
+                seenIDs.insert(cid)
+                seenNormTitles.insert(normTitle)
+                let nextStepRaw = ((item["next_step"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                results.append(
+                    MemoryHubTaskCandidate(
+                        id: cid,
+                        title: rawTitle,
+                        project: "",
+                        projectKey: "",
+                        status: "OPEN",
+                        nextStep: nextStepRaw.isEmpty ? nil : nextStepRaw,
+                        aliases: [rawTitle],
+                        updatedAt: dayKey,
+                        personalFocus: nil,
+                        priority: "P1",
+                        sourceDay: dayKey,
+                        dueDate: nil,
+                        derivedKind: "candidate",
+                        derivedDay: dayKey,
+                        effectiveDateISO: dayKey
+                    )
+                )
+                addedThisDay += 1
+            }
+
+            // 3. Blockers (active bottlenecks needing follow-up)
+            for item in blockers {
+                let rawText = ((item["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !rawText.isEmpty else { continue }
+                let shortTitle = Self.extractLeadClause(from: rawText, maxLength: 28)
+                let normTitle = MemoryHubTaskMatcher.normalize(shortTitle)
+                guard normTitle.count >= 3, !seenNormTitles.contains(normTitle) else { continue }
+                let bid = "derived-blocker:\(String(normTitle.prefix(24)))"
+                guard !seenIDs.contains(bid) else { continue }
+                if excludedResolver?(bid, shortTitle) == true { continue }
+
+                seenIDs.insert(bid)
+                seenNormTitles.insert(normTitle)
+                let nextHint = (rawText != shortTitle) ? rawText : nil
+                results.append(
+                    MemoryHubTaskCandidate(
+                        id: bid,
+                        title: shortTitle,
+                        project: "",
+                        projectKey: "",
+                        status: "BLOCKED",
+                        nextStep: nextHint,
+                        aliases: [shortTitle],
+                        updatedAt: dayKey,
+                        personalFocus: nil,
+                        priority: "P1",
+                        sourceDay: dayKey,
+                        dueDate: nil,
+                        derivedKind: "blocker",
+                        derivedDay: dayKey,
+                        effectiveDateISO: dayKey
+                    )
+                )
+                addedThisDay += 1
+            }
+
+            // 4. Task observations not already surfaced in priorities
+            for obs in observations {
+                let tid = ((obs["task_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = ((obs["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tid.isEmpty, !text.isEmpty, !seenIDs.contains(tid) else { continue }
+                let meta = taskMetadataIndex[tid]
+                if meta?.isClosedOrExcluded == true { continue }
+
+                let displayTitle = Self.resolveDerivedTaskTitle(
+                    taskID: tid,
+                    meta: meta,
+                    nextStep: "",
+                    observation: text,
+                    why: ""
+                )
+                guard !displayTitle.isEmpty else { continue }
+                if excludedResolver?(tid, displayTitle) == true { continue }
+
+                let normTitle = MemoryHubTaskMatcher.normalize(displayTitle)
+                guard seenIDs.insert(tid).inserted else { continue }
+                if !normTitle.isEmpty { seenNormTitles.insert(normTitle) }
+
+                results.append(
+                    MemoryHubTaskCandidate(
+                        id: tid,
+                        title: displayTitle,
+                        project: meta?.project ?? "",
+                        projectKey: meta?.projectKey ?? "",
+                        status: "OPEN",
+                        nextStep: text,
+                        aliases: meta?.aliases ?? [],
+                        updatedAt: dayKey,
+                        personalFocus: meta?.personalFocus,
+                        priority: "P2",
+                        sourceDay: dayKey,
+                        dueDate: nil,
+                        derivedKind: "observation",
+                        derivedDay: dayKey,
+                        effectiveDateISO: dayKey
+                    )
+                )
+                addedThisDay += 1
+            }
+
+            if addedThisDay > 0 {
+                validDaysLoaded += 1
+                // Primary latest valid workday is enough once we have >= 4 fresh candidates;
+                // otherwise allow pulling one earlier workday within the 7-day window.
+                if results.count >= 4 || validDaysLoaded >= maxWorkdays {
+                    break
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func resolveDerivedTaskTitle(
+        taskID: String,
+        meta: TaskMetadataEntry?,
+        nextStep: String,
+        observation: String,
+        why: String
+    ) -> String {
+        // When tasks.json entry itself is fresh (<=14d) and doesn't carry a stale date marker, use its canonical title.
+        if let meta, !meta.title.isEmpty, meta.isFreshInTasksFile {
+            return meta.title
+        }
+        // When tasks.json title is stale (>14d frozen snapshot like "合版班车 1202 ..."), derive a fresh concise headline
+        // from the latest derived next_step / observation so users see today's real action rather than an old date.
+        if !nextStep.isEmpty {
+            let lead = extractLeadClause(from: nextStep, maxLength: 30)
+            if lead.count >= 4 {
+                return lead
+            }
+        }
+        if !observation.isEmpty {
+            let lead = extractLeadClause(from: observation, maxLength: 30)
+            if lead.count >= 4 {
+                return lead
+            }
+        }
+        if let meta, !meta.title.isEmpty {
+            return meta.title
+        }
+        if !why.isEmpty {
+            return extractLeadClause(from: why, maxLength: 30)
+        }
+        return taskID
+    }
+
+    static func extractLeadClause(from raw: String, maxLength: Int = 28) -> String {
+        let cleaned = MemoryHubContextLoader.sanitizeShortText(raw, maxLength: 100)
+        guard !cleaned.isEmpty else { return "" }
+        let delimiters = ["；", ";", "。", "\n", "，", ","]
+        for delim in delimiters {
+            if let r = cleaned.range(of: delim) {
+                let head = String(cleaned[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if head.count >= 4 && head.count <= maxLength {
+                    return head
+                }
+            }
+        }
+        if cleaned.count <= maxLength {
+            return cleaned
+        }
+        return MemoryHubTaskCandidate.abbreviateAtSemanticBoundary(cleaned, maxLength: maxLength)
+    }
+}
+
+/// Strictly read-only loader for Memory Hub's local `state/tasks.json`, `state/derived/YYYY-MM-DD.json`, and optional `task_rules.json`.
 /// Never writes to Memory Hub; silently returns an empty array on missing file, permission denial, or malformed JSON.
 public final class MemoryHubContextLoader {
     public static let tasksPathEnvKey = "FREEWINDOW_MEMORY_HUB_TASKS_PATH"
@@ -186,89 +761,220 @@ public final class MemoryHubContextLoader {
     }
 
     public let tasksFileURL: URL
+    private let derivedDirectoryURL: URL?
     private let rulesFileURLs: [URL]?
+    private let timeZone: TimeZone
 
-    public init(tasksFileURL: URL = defaultTasksFileURL, rulesFileURLs: [URL]? = nil) {
+    public init(
+        tasksFileURL: URL = defaultTasksFileURL,
+        derivedDirectoryURL: URL? = nil,
+        rulesFileURLs: [URL]? = nil,
+        timeZone: TimeZone = .current
+    ) {
         self.tasksFileURL = tasksFileURL
+        self.derivedDirectoryURL = derivedDirectoryURL
         self.rulesFileURLs = rulesFileURLs
+        self.timeZone = timeZone
     }
 
-    /// Loads active Memory Hub tasks sorted by personal_focus priority then recency.
-    public func loadActiveTasks(limit: Int = defaultLimit, referenceDay: String? = nil) -> [MemoryHubTaskCandidate] {
-        guard limit > 0,
-              FileManager.default.isReadableFile(atPath: tasksFileURL.path),
-              let data = try? Data(contentsOf: tasksFileURL),
-              let rawRoot = try? JSONSerialization.jsonObject(with: data) else {
-            return []
+    private func resolvedDerivedDirectoryURL() -> URL {
+        if let explicit = derivedDirectoryURL {
+            return explicit
         }
+        return tasksFileURL.deletingLastPathComponent().appendingPathComponent("derived", isDirectory: true)
+    }
 
-        let dayKey = referenceDay ?? Self.todayDayKey()
+    /// Loads fresh active Memory Hub tasks (hard 14-day TTL) merged with recent `state/derived/YYYY-MM-DD.json`
+    /// synthesis items (`priorities`, `candidates`, `blockers`, `task_observations`).
+    public func loadActiveTasks(
+        limit: Int = defaultLimit,
+        referenceDay: String? = nil,
+        referenceDate: Date? = nil,
+        maxAgeDays: Double = MemoryHubFreshness.defaultMaxAgeDays,
+        includeDerived: Bool = true
+    ) -> [MemoryHubTaskCandidate] {
+        guard limit > 0 else { return [] }
+
+        let effectiveRefDate: Date
+        if let explicitDate = referenceDate {
+            effectiveRefDate = explicitDate
+        } else if let refDay = referenceDay,
+                  let parsedDay = MemoryHubFreshness.parseFullDate(refDay, timeZone: timeZone) {
+            effectiveRefDate = parsedDay.addingTimeInterval(23 * 3600 + 59 * 60)
+        } else {
+            effectiveRefDate = Date()
+        }
+        let dayKey = referenceDay ?? MemoryHubFreshness.dayKey(for: effectiveRefDate, timeZone: timeZone)
         let focusRules = loadFocusRules(referenceDay: dayKey)
 
-        var rawItems: [(key: String, dict: [String: Any])] = []
-        if let dict = rawRoot as? [String: Any] {
-            for (k, v) in dict {
-                if let item = v as? [String: Any] {
+        var freshTasksByID: [String: MemoryHubTaskCandidate] = [:]
+        var metadataIndex: [String: MemoryHubDerivedLoader.TaskMetadataEntry] = [:]
+
+        if FileManager.default.isReadableFile(atPath: tasksFileURL.path),
+           let data = try? Data(contentsOf: tasksFileURL),
+           let rawRoot = try? JSONSerialization.jsonObject(with: data) {
+            var rawItems: [(key: String, dict: [String: Any])] = []
+            if let dict = rawRoot as? [String: Any] {
+                for (k, v) in dict {
+                    if let item = v as? [String: Any] {
+                        rawItems.append((k, item))
+                    }
+                }
+            } else if let arr = rawRoot as? [[String: Any]] {
+                for item in arr {
+                    let k = (item["id"] as? String) ?? ""
                     rawItems.append((k, item))
                 }
             }
-        } else if let arr = rawRoot as? [[String: Any]] {
-            for item in arr {
-                let k = (item["id"] as? String) ?? ""
-                rawItems.append((k, item))
-            }
-        } else {
-            return []
-        }
 
-        var candidates: [MemoryHubTaskCandidate] = []
-        candidates.reserveCapacity(min(rawItems.count, limit * 2))
+            for (mapKey, item) in rawItems {
+                let taskID = ((item["id"] as? String) ?? mapKey).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !taskID.isEmpty, !rawTitle.isEmpty else { continue }
 
-        for (mapKey, item) in rawItems {
-            let taskID = ((item["id"] as? String) ?? mapKey).trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !taskID.isEmpty, !rawTitle.isEmpty else { continue }
+                let status = ((item["status"] as? String) ?? "OPEN").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let hasClosedOn = (item["closed_on"] as? String).map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+                let inlineFocus = (item["personal_focus"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let ruleFocus = Self.resolveFocusStatus(taskID: taskID, title: rawTitle, rules: focusRules)
+                let effectiveFocus = (inlineFocus?.isEmpty == false) ? inlineFocus : ruleFocus
+                let isClosedOrExcluded = Self.terminalStatuses.contains(status) || hasClosedOn || effectiveFocus == "excluded"
 
-            let status = ((item["status"] as? String) ?? "OPEN").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if Self.terminalStatuses.contains(status) { continue }
-            if let closedOn = item["closed_on"] as? String, !closedOn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                continue
-            }
+                let projectKey = (item["project"] as? String) ?? ""
+                let projectLabel = (item["project_label"] as? String) ?? ""
+                let displayProject = projectLabel.isEmpty ? projectKey : projectLabel
+                let nextStep = item["next_step"] as? String
+                let aliases = (item["aliases"] as? [Any])?.compactMap { $0 as? String } ?? []
+                let rawUpdatedAt = (item["updated_at"] as? String) ?? ""
+                let rawSourceDay = (item["source_day"] as? String) ?? ""
+                let rawFirstSeen = (item["first_seen"] as? String) ?? ""
+                let rawDue = (item["due_date"] as? String) ?? (item["due"] as? String) ?? (item["due_on"] as? String) ?? ""
+                let priority = (item["priority"] as? String)
 
-            let inlineFocus = (item["personal_focus"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let ruleFocus = Self.resolveFocusStatus(taskID: taskID, title: rawTitle, rules: focusRules)
-            let effectiveFocus = (inlineFocus?.isEmpty == false) ? inlineFocus : ruleFocus
-            if effectiveFocus == "excluded" {
-                continue
-            }
+                let effectiveDate = MemoryHubFreshness.resolveEffectiveDate(
+                    updatedAt: rawUpdatedAt,
+                    sourceDay: rawSourceDay,
+                    firstSeen: rawFirstSeen,
+                    derivedDay: nil,
+                    referenceDate: effectiveRefDate,
+                    timeZone: timeZone
+                )
+                let dueDate = MemoryHubFreshness.resolveDueDate(
+                    rawDue: rawDue,
+                    anchorDate: effectiveDate,
+                    referenceDate: effectiveRefDate,
+                    timeZone: timeZone
+                )
+                let isFresh = MemoryHubFreshness.isFresh(
+                    effectiveDate: effectiveDate,
+                    dueDate: dueDate,
+                    referenceDate: effectiveRefDate,
+                    maxAgeDays: maxAgeDays
+                )
 
-            let projectKey = (item["project"] as? String) ?? ""
-            let projectLabel = (item["project_label"] as? String) ?? ""
-            let nextStep = item["next_step"] as? String
-            let aliases = (item["aliases"] as? [Any])?.compactMap { $0 as? String } ?? []
-            let updatedAt = ((item["updated_at"] as? String) ?? (item["source_day"] as? String) ?? (item["first_seen"] as? String) ?? "")
-            let priority = (item["priority"] as? String)
-
-            candidates.append(
-                MemoryHubTaskCandidate(
+                metadataIndex[taskID] = MemoryHubDerivedLoader.TaskMetadataEntry(
                     id: taskID,
                     title: rawTitle,
-                    project: projectLabel.isEmpty ? projectKey : projectLabel,
+                    project: displayProject,
+                    projectKey: projectKey,
+                    status: status,
+                    aliases: aliases,
+                    personalFocus: effectiveFocus,
+                    isFreshInTasksFile: isFresh,
+                    isClosedOrExcluded: isClosedOrExcluded
+                )
+
+                guard !isClosedOrExcluded, isFresh, let effectiveDate else {
+                    continue
+                }
+
+                let isoDay = MemoryHubFreshness.dayKey(for: effectiveDate, timeZone: timeZone)
+                let canonicalUpdatedAt: String
+                if MemoryHubFreshness.parseFullDate(rawUpdatedAt, timeZone: timeZone) != nil {
+                    canonicalUpdatedAt = rawUpdatedAt
+                } else {
+                    canonicalUpdatedAt = isoDay
+                }
+
+                freshTasksByID[taskID] = MemoryHubTaskCandidate(
+                    id: taskID,
+                    title: rawTitle,
+                    project: displayProject,
                     projectKey: projectKey,
                     status: status,
                     nextStep: nextStep,
                     aliases: aliases,
-                    updatedAt: updatedAt,
+                    updatedAt: canonicalUpdatedAt,
                     personalFocus: effectiveFocus,
-                    priority: priority
+                    priority: priority,
+                    sourceDay: rawSourceDay.isEmpty ? isoDay : rawSourceDay,
+                    dueDate: rawDue.isEmpty ? nil : rawDue,
+                    derivedKind: nil,
+                    derivedDay: nil,
+                    effectiveDateISO: isoDay
                 )
-            )
+            }
         }
 
-        candidates.sort { lhs, rhs in
-            let lPriority = (lhs.personalFocus == "priority") ? 1 : 0
-            let rPriority = (rhs.personalFocus == "priority") ? 1 : 0
+        var merged: [MemoryHubTaskCandidate] = []
+        var mergedIDs: Set<String> = []
+
+        // Prefer recent derived synthesis items (within 7d) and merge with fresh tasks.json entries
+        if includeDerived {
+            let derivedLoader = MemoryHubDerivedLoader(
+                derivedDirectoryURL: resolvedDerivedDirectoryURL(),
+                timeZone: timeZone
+            )
+            let derivedItems = derivedLoader.loadRecentCandidates(
+                referenceDate: effectiveRefDate,
+                lookbackDays: 7,
+                maxWorkdays: 2,
+                taskMetadataIndex: metadataIndex,
+                excludedResolver: { tid, title in
+                    Self.resolveFocusStatus(taskID: tid, title: title, rules: focusRules) == "excluded"
+                }
+            )
+            for dItem in derivedItems {
+                if let existing = freshTasksByID[dItem.id] {
+                    // Combine fresh tasks.json metadata with latest derived next_step/kind
+                    let newerISO = max(existing.effectiveDateISO ?? "", dItem.effectiveDateISO ?? "")
+                    let combined = MemoryHubTaskCandidate(
+                        id: existing.id,
+                        title: existing.title,
+                        project: existing.project,
+                        projectKey: existing.projectKey,
+                        status: existing.status,
+                        nextStep: dItem.nextStep ?? existing.nextStep,
+                        aliases: Array(Set(existing.aliases + dItem.aliases)).sorted(),
+                        updatedAt: newerISO.isEmpty ? existing.updatedAt : newerISO,
+                        personalFocus: existing.personalFocus ?? dItem.personalFocus,
+                        priority: existing.priority ?? dItem.priority,
+                        sourceDay: newerISO.isEmpty ? existing.sourceDay : newerISO,
+                        dueDate: existing.dueDate,
+                        derivedKind: dItem.derivedKind,
+                        derivedDay: dItem.derivedDay,
+                        effectiveDateISO: newerISO.isEmpty ? existing.effectiveDateISO : newerISO
+                    )
+                    merged.append(combined)
+                    mergedIDs.insert(existing.id)
+                } else {
+                    merged.append(dItem)
+                    mergedIDs.insert(dItem.id)
+                }
+            }
+        }
+
+        for (tid, freshTask) in freshTasksByID where !mergedIDs.contains(tid) {
+            merged.append(freshTask)
+            mergedIDs.insert(tid)
+        }
+
+        merged.sort { lhs, rhs in
+            let lPriority = (lhs.personalFocus == "priority" || lhs.derivedKind == "priority") ? 1 : 0
+            let rPriority = (rhs.personalFocus == "priority" || rhs.derivedKind == "priority") ? 1 : 0
             if lPriority != rPriority { return lPriority > rPriority }
+            let lDate = lhs.effectiveDateISO ?? ""
+            let rDate = rhs.effectiveDateISO ?? ""
+            if lDate != rDate { return lDate > rDate }
             let lBlocked = (lhs.status == "BLOCKED") ? 1 : 0
             let rBlocked = (rhs.status == "BLOCKED") ? 1 : 0
             if lBlocked != rBlocked { return lBlocked > rBlocked }
@@ -276,7 +982,7 @@ public final class MemoryHubContextLoader {
             return lhs.id < rhs.id
         }
 
-        return Array(candidates.prefix(limit))
+        return Array(merged.prefix(limit))
     }
 
     public static func sanitizeShortText(_ raw: String, maxLength: Int) -> String {
@@ -354,15 +1060,6 @@ public final class MemoryHubContextLoader {
             }
         }
         return nil
-    }
-
-    private static func todayDayKey() -> String {
-        let df = DateFormatter()
-        df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = .current
-        df.dateFormat = "yyyy-MM-dd"
-        return df.string(from: Date())
     }
 }
 
