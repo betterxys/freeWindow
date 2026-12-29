@@ -14,7 +14,10 @@ let package = Package(
     targets: [
         .target(
             name: "FreeWindowNextCore",
-            path: "Sources/FreeWindowNextCore"
+            path: "Sources/FreeWindowNextCore",
+            resources: [
+                .copy("Resources/SnoopySprites")
+            ]
         ),
         .executableTarget(
             name: "FreeWindowNext",

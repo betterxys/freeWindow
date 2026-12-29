@@ -11,10 +11,24 @@ enum PetMood: Equatable {
     case meetingPaused
     case awayPaused
     case postureAlert
+
+    var coreKind: SnoopyPetMoodKind {
+        switch self {
+        case .focused: return .focused
+        case .warning15s: return .warning15s
+        case .breaking: return .breaking
+        case .postBreakBuffer: return .postBreakBuffer
+        case .commsMode: return .commsMode
+        case .meetingPaused: return .meetingPaused
+        case .awayPaused: return .awayPaused
+        case .postureAlert: return .postureAlert
+        }
+    }
 }
 
 final class PetHUDModel: ObservableObject {
     @Published var mood: PetMood = .focused
+    @Published var isInFlowGrace: Bool = false
     @Published var countdownText: String = "45:00"
     @Published var remainingFraction: Double = 1.0
     @Published var statusLabel: String = "专注中"
@@ -34,29 +48,39 @@ final class PetHUDModel: ObservableObject {
     @Published var manualDND: Bool = false
     @Published var todayFullFocusCycles: Int = 0
 
-    var accentColor: Color {
-        switch mood {
-        case .focused: return Color(red: 0.24, green: 0.86, blue: 0.65)
-        case .warning15s: return Color(red: 0.99, green: 0.54, blue: 0.20)
-        case .breaking: return Color(red: 0.36, green: 0.70, blue: 1.0)
-        case .postBreakBuffer: return Color(red: 0.24, green: 0.80, blue: 0.92)
-        case .commsMode: return Color(red: 0.96, green: 0.74, blue: 0.30)
-        case .meetingPaused: return Color(red: 0.68, green: 0.56, blue: 0.98)
-        case .awayPaused: return Color(red: 0.56, green: 0.64, blue: 0.75)
-        case .postureAlert: return Color(red: 0.98, green: 0.40, blue: 0.42)
-        }
-    }
+    // Dynamic Snoopy sprite playback & interactive FX states (never trigger NSWindow resize)
+    @Published var spriteState: SnoopySpriteState = .focused
+    @Published var spriteFrameIndex: Int = 0
+    @Published var fxTick: Int = 0
+    @Published var isDraggingVisual: Bool = false
+    @Published var isPettingActive: Bool = false
+    @Published var isRestoredCelebrating: Bool = false
+    @Published var restoredMiniWindowsConverged: Bool = false
+    @Published var presentationDecision: SnoopyPetPresentationDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot())
 
-    var secondaryAccentColor: Color {
-        switch mood {
-        case .focused: return Color(red: 0.09, green: 0.62, blue: 0.48)
-        case .warning15s: return Color(red: 0.88, green: 0.26, blue: 0.18)
-        case .breaking: return Color(red: 0.18, green: 0.46, blue: 0.88)
-        case .postBreakBuffer: return Color(red: 0.12, green: 0.56, blue: 0.72)
-        case .commsMode: return Color(red: 0.78, green: 0.52, blue: 0.16)
-        case .meetingPaused: return Color(red: 0.48, green: 0.36, blue: 0.82)
-        case .awayPaused: return Color(red: 0.38, green: 0.46, blue: 0.58)
-        case .postureAlert: return Color(red: 0.80, green: 0.22, blue: 0.28)
+    var accentColor: Color {
+        if presentationDecision.isSubtleDriftHint {
+            return Color(red: 0.96, green: 0.72, blue: 0.28)
+        }
+        switch spriteState {
+        case .focused:
+            return Color(red: 0.24, green: 0.86, blue: 0.65)
+        case .flow:
+            return Color(red: 0.28, green: 0.82, blue: 0.95)
+        case .scattered:
+            return Color(red: 0.36, green: 0.72, blue: 1.0)
+        case .restored:
+            return Color(red: 0.32, green: 0.88, blue: 0.62)
+        case .posture:
+            return Color(red: 0.98, green: 0.42, blue: 0.44)
+        case .warning:
+            return Color(red: 0.99, green: 0.56, blue: 0.22)
+        case .breaking:
+            return Color(red: 0.48, green: 0.70, blue: 0.98)
+        case .drag:
+            return Color(red: 0.96, green: 0.74, blue: 0.32)
+        case .pet:
+            return Color(red: 0.98, green: 0.44, blue: 0.58)
         }
     }
 
@@ -75,217 +99,324 @@ final class PetHUDModel: ObservableObject {
         )
     }
 
-    func currentMetrics() -> PetHUDCapsuleMetrics {
-        let isSubtleDrift = (mood == .focused && isIntentionDrifting && !isAwaitingIntention)
-        let effectiveStatus: String
-        let effectiveTag: String
-        if isAwaitingIntention {
-            effectiveStatus = "待选焦点"
-            effectiveTag = "点击开始"
-        } else if isSubtleDrift, let hint = intentionDriftHint, !hint.isEmpty {
-            effectiveStatus = ""
-            effectiveTag = hint
-        } else {
-            effectiveStatus = statusLabel
-            effectiveTag = lockedIntentionLabel ?? taskTag
-        }
-        return PetHUDAdaptiveLayout.panelMetrics(
-            statusLabel: effectiveStatus,
-            taskTag: effectiveTag,
+    func currentPanelSize() -> CGSize {
+        let sz = SnoopyPetPanelLayout.panelSize(
             hasBubble: bubbleText != nil,
             hasSnooze: showWarningSnooze,
             hasHandoff: resumeHandoffCard != nil,
             hasSceneNudge: sceneNudge != nil
         )
+        return CGSize(width: sz.width, height: sz.height)
+    }
+
+    var hasInteractiveUpperOverlay: Bool {
+        showWarningSnooze || resumeHandoffCard != nil || sceneNudge != nil
+    }
+
+    var hasAnyUpperOverlay: Bool {
+        bubbleText != nil || hasInteractiveUpperOverlay
     }
 }
 
-/// Time Timer style solid pie sector starting at 12 o'clock (-90°) and sweeping clockwise by `sweepDegrees`.
-/// As remaining time shrinks, the trailing edge recedes counter-clockwise back toward 12 o'clock.
-private struct PieSector: Shape {
-    var sweepDegrees: Double
-
-    var animatableData: Double {
-        get { sweepDegrees }
-        set { sweepDegrees = newValue }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        let sweep = max(0.0, min(360.0, sweepDegrees))
-        guard sweep > 0.05 else { return Path() }
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let radius = min(rect.width, rect.height) / 2.0
-        if sweep >= 359.95 {
-            return Path(ellipseIn: CGRect(
-                x: center.x - radius,
-                y: center.y - radius,
-                width: radius * 2.0,
-                height: radius * 2.0
-            ))
-        }
-        var p = Path()
-        p.move(to: center)
-        p.addArc(
-            center: center,
-            radius: radius,
-            startAngle: .degrees(-90.0),
-            endAngle: .degrees(-90.0 + sweep),
-            clockwise: false
-        )
-        p.closeSubpath()
-        return p
-    }
-}
-
-private struct AnalogClockDialView: View {
-    let remainingFraction: Double
+/// Tiny decorative macOS window tile orbiting Snoopy when windows are scattered,
+/// then converging into a tidy 2x2 grid during the 2.5s restored tap-dance celebration.
+private struct MiniFloatingWindowTile: View {
     let accent: Color
-    let accentSecondary: Color
-    let badgeSymbol: String
 
-    private var sweepDegrees: Double {
-        WindowGeometry.pieCountdownSweepDegrees(remainingFraction: remainingFraction)
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                Circle().fill(Color(red: 1.0, green: 0.38, blue: 0.35)).frame(width: 2.6, height: 2.6)
+                Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.25)).frame(width: 2.6, height: 2.6)
+                Circle().fill(Color(red: 0.24, green: 0.80, blue: 0.40)).frame(width: 2.6, height: 2.6)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 3)
+            .frame(height: 5.5)
+            .background(Color(red: 0.16, green: 0.20, blue: 0.28).opacity(0.95))
+
+            VStack(alignment: .leading, spacing: 2) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(accent.opacity(0.75))
+                    .frame(width: 11, height: 2)
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 14, height: 1.8)
+            }
+            .padding(.horizontal, 3)
+            .padding(.top, 2.5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(red: 0.11, green: 0.15, blue: 0.22).opacity(0.92))
+        }
+        .frame(width: 22, height: 16)
+        .clipShape(RoundedRectangle(cornerRadius: 3.5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                .stroke(Color.white.opacity(0.55), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.32), radius: 2.5, y: 1)
+    }
+}
+
+/// Frameless transparent Snoopy character stage with grounded shadow, subtle state FX, and ultra-light timer pill.
+private struct SnoopyPetStageView: View {
+    @ObservedObject var model: PetHUDModel
+    let spriteCache: SnoopySpriteCache
+
+    private var currentFrameImage: NSImage? {
+        spriteCache.frame(for: model.spriteState, index: model.spriteFrameIndex)
+    }
+
+    private var timerDisplayText: String {
+        if model.isAwaitingIntention {
+            return "选焦点"
+        }
+        return model.countdownText
+    }
+
+    private var progressFraction: Double {
+        max(0.0, min(1.0, model.remainingFraction))
+    }
+
+    private var phaseAngle: Double {
+        Double(model.fxTick % 8) * (.pi / 4.0)
     }
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color(red: 0.13, green: 0.17, blue: 0.24),
-                            Color(red: 0.07, green: 0.09, blue: 0.14)
-                        ],
-                        center: .center,
-                        startRadius: 2,
-                        endRadius: 24
-                    )
-                )
-                .frame(width: 46, height: 46)
+        let decision = model.presentationDecision
+        let accent = model.accentColor
 
-            PieSector(sweepDegrees: sweepDegrees)
-                .fill(
-                    RadialGradient(
-                        colors: [accent.opacity(0.95), accentSecondary.opacity(0.88)],
-                        center: .center,
-                        startRadius: 2,
-                        endRadius: 22
-                    )
-                )
-                .frame(width: 42, height: 42)
-
-            Circle()
-                .stroke(Color.white.opacity(0.22), lineWidth: 1.1)
-                .frame(width: 45, height: 45)
-
-            ForEach(0..<12, id: \.self) { i in
-                let major = (i % 3 == 0)
-                Rectangle()
-                    .fill(Color.white.opacity(major ? 0.86 : 0.42))
-                    .frame(width: major ? 1.5 : 1.0, height: major ? 4.5 : 2.5)
-                    .offset(y: -18.5)
-                    .rotationEffect(.degrees(Double(i) * 30.0))
-            }
-
-            if sweepDegrees > 0.5 && sweepDegrees < 359.5 {
-                Rectangle()
-                    .fill(Color.white.opacity(0.38))
-                    .frame(width: 1.0, height: 20.5)
-                    .offset(y: -10.25)
-            }
-
-            if sweepDegrees > 0.5 {
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(Color.white)
-                    .frame(width: 1.8, height: 19.5)
-                    .offset(y: -9.75)
-                    .rotationEffect(.degrees(sweepDegrees))
-                    .shadow(color: Color.black.opacity(0.45), radius: 1.5)
-            }
-
-            Circle()
-                .fill(Color.white)
-                .frame(width: 5.5, height: 5.5)
-                .overlay(Circle().stroke(Color(red: 0.08, green: 0.10, blue: 0.15), lineWidth: 1.2))
-                .shadow(color: Color.black.opacity(0.35), radius: 1.5)
-
+        VStack(spacing: SnoopyPetPanelLayout.stageToPillSpacing) {
             ZStack {
-                Circle()
-                    .fill(Color(red: 0.09, green: 0.12, blue: 0.18))
-                    .frame(width: 16, height: 16)
-                    .overlay(Circle().stroke(accent.opacity(0.90), lineWidth: 1.1))
-                Image(systemName: badgeSymbol)
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundColor(accent)
+                // Soft ground contact shadow for crisp separation on both pure-white and dark wallpapers
+                Ellipse()
+                    .fill(Color.black.opacity(model.isDraggingVisual ? 0.12 : 0.24))
+                    .frame(
+                        width: model.isDraggingVisual ? 44 : 64,
+                        height: model.isDraggingVisual ? 8 : 11
+                    )
+                    .blur(radius: model.isDraggingVisual ? 5.0 : 3.2)
+                    .offset(y: 41)
+
+                // Scattered orbiting mini-windows OR tidy 2x2 converged grid on restore celebration
+                if decision.showScatteredMiniWindows || decision.showConvergedMiniWindows {
+                    miniWindowsOverlay(
+                        converged: decision.showConvergedMiniWindows && model.restoredMiniWindowsConverged,
+                        accent: accent
+                    )
+                }
+
+                // High-DPI Retina Snoopy sprite frame (zero runtime disk I/O)
+                if let img = currentFrameImage {
+                    Image(nsImage: img)
+                        .interpolation(.high)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(
+                            width: SnoopyPetPanelLayout.spriteRenderSize,
+                            height: SnoopyPetPanelLayout.spriteRenderSize
+                        )
+                        // Dual soft ambient halo + crisp drop shadow keeps white fur crisp on pure-white backgrounds
+                        .shadow(color: Color.black.opacity(0.20), radius: 2.2, x: 0, y: 1.2)
+                        .offset(y: model.isDraggingVisual ? -5 : 0)
+                } else {
+                    Image(systemName: "pawprint.fill")
+                        .font(.system(size: 38))
+                        .foregroundColor(accent)
+                }
+
+                // Tap-dance musical notes (♪ ♫) during 2.5s restored celebration
+                if decision.showRestoredNotes {
+                    restoredMusicNotesOverlay(accent: accent)
+                }
+
+                // Gentle drifting Zzz while sleeping on the red doghouse roof
+                if decision.showSleepZzz {
+                    sleepZzzOverlay()
+                }
+
+                // Rising heart FX when user pets Snoopy
+                if decision.showPetHeart {
+                    petHeartOverlay()
+                }
             }
-            .offset(x: 17.5, y: 17.5)
+            .frame(width: SnoopyPetPanelLayout.stageWidth, height: SnoopyPetPanelLayout.stageHeight)
+            .help(model.canonicalTaskTitle ?? model.taskTag)
+
+            // Ultra-light, non-intrusive translucent timer pill + hairline progress bar beneath Snoopy's paws
+            timerPillView(accent: accent, decision: decision)
         }
-        .frame(width: 48, height: 48)
+        .frame(
+            width: SnoopyPetPanelLayout.stageWidth,
+            height: SnoopyPetPanelLayout.stageHeight + SnoopyPetPanelLayout.stageToPillSpacing + SnoopyPetPanelLayout.timerPillHeight
+        )
+    }
+
+    @ViewBuilder
+    private func miniWindowsOverlay(converged: Bool, accent: Color) -> some View {
+        let wobble = sin(phaseAngle)
+        let wobbleCos = cos(phaseAngle)
+
+        // 4 scattered coordinates around Snoopy -> neatly snapped 2x2 grid on restore
+        let scatteredOffsets: [(CGFloat, CGFloat, Double)] = [
+            (-52 + CGFloat(wobble * 3.0), -26 + CGFloat(wobbleCos * 2.5), -11 + wobble * 4),
+            (51 + CGFloat(wobbleCos * 3.0), -28 - CGFloat(wobble * 2.5), 10 - wobble * 4),
+            (-53 - CGFloat(wobbleCos * 2.5), 16 + CGFloat(wobble * 2.5), 8 + wobbleCos * 4),
+            (52 + CGFloat(wobble * 2.5), 18 - CGFloat(wobbleCos * 2.5), -9 - wobbleCos * 4)
+        ]
+        let convergedOffsets: [(CGFloat, CGFloat, Double)] = [
+            (31, -39, 0),
+            (55, -39, 0),
+            (31, -21, 0),
+            (55, -21, 0)
+        ]
+
+        ZStack {
+            ForEach(0..<4, id: \.self) { idx in
+                let target = converged ? convergedOffsets[idx] : scatteredOffsets[idx]
+                MiniFloatingWindowTile(accent: accent)
+                    .rotationEffect(.degrees(target.2))
+                    .scaleEffect(converged ? 0.84 : 1.0)
+                    .offset(x: target.0, y: target.1)
+                    .opacity(converged ? 0.92 : 0.96)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.78), value: converged)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func restoredMusicNotesOverlay(accent: Color) -> some View {
+        let step = model.fxTick % 4
+        let liftA = CGFloat(step) * 3.2
+        let liftB = CGFloat((step + 2) % 4) * 3.2
+        ZStack {
+            Text("♪")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(accent)
+                .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
+                .offset(x: -44 + CGFloat(step % 2 == 0 ? -2 : 2), y: -26 - liftA)
+                .opacity(step == 3 ? 0.55 : 0.96)
+
+            Text("♫")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(Color(red: 1.0, green: 0.82, blue: 0.30))
+                .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
+                .offset(x: 42 + CGFloat(step % 2 == 0 ? 2 : -2), y: -22 - liftB)
+                .opacity((step + 2) % 4 == 3 ? 0.55 : 0.96)
+        }
+    }
+
+    @ViewBuilder
+    private func sleepZzzOverlay() -> some View {
+        let step = model.fxTick % 4
+        let drift = CGFloat(step) * 2.8
+        ZStack {
+            Text("z")
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .foregroundColor(Color(red: 0.78, green: 0.88, blue: 1.0))
+                .shadow(color: Color.black.opacity(0.55), radius: 2, y: 1)
+                .offset(x: 24 + drift * 0.4, y: -28 - drift * 0.7)
+                .opacity(0.75)
+
+            Text("Z")
+                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                .foregroundColor(Color.white.opacity(0.95))
+                .shadow(color: Color.black.opacity(0.55), radius: 2, y: 1)
+                .offset(x: 34 + drift * 0.6, y: -38 - drift)
+                .opacity(step == 3 ? 0.45 : 0.92)
+        }
+    }
+
+    @ViewBuilder
+    private func petHeartOverlay() -> some View {
+        let step = model.fxTick % 4
+        let lift = CGFloat(step) * 4.0
+        ZStack {
+            if let heart = spriteCache.heartImage {
+                Image(nsImage: heart)
+                    .interpolation(.high)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 24, height: 24)
+                    .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
+                    .offset(x: 26, y: -30 - lift)
+                    .scaleEffect(1.0 + CGFloat(step % 2) * 0.08)
+
+                Image(nsImage: heart)
+                    .interpolation(.high)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 15, height: 15)
+                    .opacity(0.86)
+                    .offset(x: -26, y: -24 - lift * 0.75)
+            } else {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 14))
+                    .foregroundColor(Color(red: 0.98, green: 0.36, blue: 0.48))
+                    .offset(x: 24, y: -32 - lift)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timerPillView(accent: Color, decision: SnoopyPetPresentationDecision) -> some View {
+        let pillWidth: CGFloat = model.isAwaitingIntention ? 98 : 82
+        VStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 5.5, height: 5.5)
+                    .opacity(decision.isSubtleDriftHint ? (model.fxTick % 2 == 0 ? 1.0 : 0.40) : 1.0)
+
+                Text(timerDisplayText)
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+
+            // Ultra-thin 2pt progress bar tucked neatly at the bottom of the pill
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.16))
+                    Capsule()
+                        .fill(accent.opacity(0.92))
+                        .frame(width: max(2, geo.size.width * CGFloat(progressFraction)))
+                }
+            }
+            .frame(height: 2)
+            .padding(.horizontal, 7)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .frame(width: pillWidth, height: SnoopyPetPanelLayout.timerPillHeight)
+        .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.74))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(
+                    decision.isSubtleDriftHint ? accent.opacity(0.72) : Color.white.opacity(0.22),
+                    lineWidth: decision.isSubtleDriftHint ? 0.9 : 0.65
+                )
+        )
+        .shadow(color: Color.black.opacity(0.26), radius: 3, y: 1)
     }
 }
 
 private struct PetHUDView: View {
     @ObservedObject var model: PetHUDModel
+    let spriteCache: SnoopySpriteCache
     let panelWidth: CGFloat
     let panelHeight: CGFloat
     let onSnooze15m: () -> Void
+    let onBreakNow: () -> Void
     let onResumeHandoffTapped: (ResumeHandoffCard) -> Void
     let onResumeHandoffDismissed: (ResumeHandoffCard) -> Void
     let onSceneNudgeAccepted: (WorkspaceSceneNudge) -> Void
     let onSceneNudgeDismissed: (WorkspaceSceneNudge) -> Void
-    @State private var driftPulse: Bool = false
-
-    private var isSubtleDriftActive: Bool {
-        model.mood == .focused && model.isIntentionDrifting && !model.isAwaitingIntention
-    }
-
-    private var petColor: Color {
-        if isSubtleDriftActive {
-            return Color(red: 0.96, green: 0.72, blue: 0.28)
-        }
-        return model.accentColor
-    }
-
-    private var petSecondaryColor: Color {
-        if isSubtleDriftActive {
-            return Color(red: 0.82, green: 0.52, blue: 0.16)
-        }
-        return model.secondaryAccentColor
-    }
-
-    private var capsuleSubtitleText: String {
-        if model.isAwaitingIntention {
-            return "待选焦点 · 点击开始"
-        }
-        if isSubtleDriftActive, let hint = model.intentionDriftHint, !hint.isEmpty {
-            return hint
-        }
-        let focusText = model.lockedIntentionLabel ?? model.taskTag
-        return "\(model.statusLabel) · \(focusText)"
-    }
-
-    private var petSymbol: String {
-        switch model.mood {
-        case .focused: return "hare.fill"
-        case .warning15s: return "bell.badge.fill"
-        case .breaking: return "cup.and.saucer.fill"
-        case .postBreakBuffer: return "tray.full.fill"
-        case .commsMode: return "bubble.left.and.bubble.right.fill"
-        case .meetingPaused: return "mic.fill"
-        case .awayPaused: return "moon.zzz.fill"
-        case .postureAlert: return "figure.stand"
-        }
-    }
-
-    private var capsuleMetrics: PetHUDCapsuleMetrics {
-        model.currentMetrics()
-    }
 
     var body: some View {
-        let metrics = capsuleMetrics
-        let capsuleWidth = CGFloat(metrics.capsuleWidth)
-        let textColumnWidth = CGFloat(metrics.textColumnWidth)
-
         VStack(alignment: .trailing, spacing: 6) {
             Spacer(minLength: 0)
 
@@ -295,32 +426,46 @@ private struct PetHUDView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.94))
+                    .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.92))
                     .cornerRadius(10)
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+                    .shadow(color: Color.black.opacity(0.26), radius: 4, y: 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: panelWidth - 16, alignment: .trailing)
             }
 
             if model.showWarningSnooze {
-                VStack(spacing: 5) {
-                    Text("即将进入强制休息（\(model.countdownText)）")
+                VStack(spacing: 6) {
+                    Text("即将休息（\(model.countdownText)）")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.white)
-                    Button(action: onSnooze15m) {
-                        Text("正忙/开会，推迟 15 分钟")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.white)
-                            .foregroundColor(Color(red: 0.88, green: 0.42, blue: 0.08))
-                            .cornerRadius(6)
+                    HStack(spacing: 6) {
+                        Button(action: onSnooze15m) {
+                            Text("推迟 15 分")
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.white)
+                                .foregroundColor(Color(red: 0.86, green: 0.40, blue: 0.08))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: onBreakNow) {
+                            Text("立即休息")
+                                .font(.system(size: 11, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.20))
+                                .foregroundColor(.white)
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .background(Color(red: 0.92, green: 0.48, blue: 0.12).opacity(0.96))
+                .background(Color(red: 0.90, green: 0.46, blue: 0.12).opacity(0.95))
                 .cornerRadius(12)
                 .shadow(color: Color.black.opacity(0.28), radius: 6, y: 2)
             } else if let card = model.resumeHandoffCard {
@@ -344,12 +489,12 @@ private struct PetHUDView: View {
                     }
 
                     Button(action: { onResumeHandoffTapped(card) }) {
-                        VStack(alignment: .leading, spacing: 7) {
+                        VStack(alignment: .leading, spacing: 6) {
                             Text(card.headline)
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(.white.opacity(0.95))
-                                .lineLimit(3)
-                                .lineSpacing(2)
+                                .lineLimit(2)
+                                .lineSpacing(1.8)
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
 
@@ -378,8 +523,8 @@ private struct PetHUDView: View {
                 .background(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.08, green: 0.12, blue: 0.19).opacity(0.96),
-                            Color(red: 0.11, green: 0.17, blue: 0.25).opacity(0.96)
+                            Color(red: 0.08, green: 0.12, blue: 0.19).opacity(0.95),
+                            Color(red: 0.11, green: 0.17, blue: 0.25).opacity(0.95)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
@@ -391,49 +536,42 @@ private struct PetHUDView: View {
                         .stroke(Color(red: 0.24, green: 0.86, blue: 0.65).opacity(0.55), lineWidth: 1.0)
                 )
                 .shadow(color: Color.black.opacity(0.32), radius: 7, y: 3)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let nudge = model.sceneNudge {
+                // Lightweight scattered-window nudge pill with direct "归位 / 忽略" actions
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "rectangle.split.2x1.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(Color(red: 0.42, green: 0.76, blue: 1.0))
-                        Text("双屏归位建议")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(Color(red: 0.78, green: 0.89, blue: 1.0))
-                        Spacer(minLength: 4)
-                        Button(action: { onSceneNudgeDismissed(nudge) }) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundColor(.white.opacity(0.55))
-                                .padding(3)
-                        }
-                        .buttonStyle(.plain)
-                        .help("暂不归位")
-                    }
-
                     Text(nudge.message)
-                        .font(.system(size: 11.2, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.white.opacity(0.94))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Button(action: { onSceneNudgeAccepted(nudge) }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("一键归位「\(nudge.preset.name)」")
-                                .font(.system(size: 11, weight: .semibold))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                    HStack(spacing: 6) {
+                        Button(action: { onSceneNudgeAccepted(nudge) }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("归位")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color(red: 0.36, green: 0.72, blue: 1.0))
+                            .foregroundColor(Color(red: 0.04, green: 0.11, blue: 0.18))
+                            .cornerRadius(7)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color(red: 0.36, green: 0.72, blue: 1.0))
-                        .foregroundColor(Color(red: 0.04, green: 0.11, blue: 0.18))
-                        .cornerRadius(7)
+                        .buttonStyle(.plain)
+
+                        Button(action: { onSceneNudgeDismissed(nudge) }) {
+                            Text("忽略")
+                                .font(.system(size: 11, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.12))
+                                .foregroundColor(.white.opacity(0.80))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8)
@@ -441,139 +579,26 @@ private struct PetHUDView: View {
                 .background(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.08, green: 0.11, blue: 0.18).opacity(0.96),
-                            Color(red: 0.10, green: 0.15, blue: 0.24).opacity(0.96)
+                            Color(red: 0.08, green: 0.11, blue: 0.18).opacity(0.94),
+                            Color(red: 0.10, green: 0.15, blue: 0.24).opacity(0.94)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
-                .cornerRadius(13)
+                .cornerRadius(12)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 13)
+                    RoundedRectangle(cornerRadius: 12)
                         .stroke(Color(red: 0.36, green: 0.72, blue: 1.0).opacity(0.50), lineWidth: 1.0)
                 )
-                .shadow(color: Color.black.opacity(0.30), radius: 6, y: 2)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .shadow(color: Color.black.opacity(0.28), radius: 6, y: 2)
             }
 
-            // High-contrast adaptive-width clock-style Pomodoro pet capsule
-            HStack(spacing: 11) {
-                AnalogClockDialView(
-                    remainingFraction: model.remainingFraction,
-                    accent: petColor,
-                    accentSecondary: petSecondaryColor,
-                    badgeSymbol: petSymbol
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.countdownText)
-                        .font(.system(size: 21, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: true)
-
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(petColor)
-                            .frame(width: 6, height: 6)
-                            .opacity(isSubtleDriftActive ? (driftPulse ? 1.0 : 0.45) : 1.0)
-                        Text(capsuleSubtitleText)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(
-                                isSubtleDriftActive
-                                    ? Color(red: 0.99, green: 0.87, blue: 0.62)
-                                    : Color(red: 0.80, green: 0.85, blue: 0.92)
-                            )
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .help(model.canonicalTaskTitle ?? model.taskTag)
-                    }
-                }
-                .frame(width: textColumnWidth, alignment: .leading)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(width: capsuleWidth, height: CGFloat(PetHUDAdaptiveLayout.capsuleHeight), alignment: .leading)
-            .background(
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.09, green: 0.12, blue: 0.18).opacity(0.93),
-                        Color(red: 0.13, green: 0.17, blue: 0.24).opacity(0.93)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [
-                                petColor.opacity(isSubtleDriftActive ? (driftPulse ? 0.95 : 0.42) : 0.75),
-                                Color.white.opacity(0.20)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: isSubtleDriftActive ? 1.8 : 1.4
-                    )
-            )
-            .shadow(
-                color: isSubtleDriftActive
-                    ? petColor.opacity(driftPulse ? 0.35 : 0.12)
-                    : Color.black.opacity(0.32),
-                radius: 7,
-                y: 3
-            )
-            .onChange(of: isSubtleDriftActive) { active in
-                if active {
-                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                        driftPulse = true
-                    }
-                } else {
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        driftPulse = false
-                    }
-                }
-            }
-            .onAppear {
-                if isSubtleDriftActive {
-                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                        driftPulse = true
-                    }
-                }
-            }
-
-            // Compact daily full-45m focus cycles badge aligned cleanly beneath the clock dial
-            HStack(spacing: 0) {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(petColor)
-                    Text("今日 \(model.todayFullFocusCycles) 轮")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundColor(Color(red: 0.86, green: 0.90, blue: 0.96))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 18)
-                .background(Color(red: 0.09, green: 0.12, blue: 0.18).opacity(0.88))
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(petColor.opacity(0.40), lineWidth: 0.9)
-                )
-                .shadow(color: Color.black.opacity(0.24), radius: 3, y: 1)
-                Spacer(minLength: 0)
-            }
-            .padding(.leading, 8)
-            .frame(width: capsuleWidth, alignment: .leading)
+            // Frameless transparent Snoopy character stage + lightweight timer pill
+            SnoopyPetStageView(model: model, spriteCache: spriteCache)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, SnoopyPetPanelLayout.horizontalInset)
+        .padding(.vertical, SnoopyPetPanelLayout.verticalInset)
         .frame(width: panelWidth, height: panelHeight, alignment: .bottomTrailing)
     }
 }
@@ -737,18 +762,17 @@ private final class NonActivatingHoverPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Custom NSHostingView that allows effortless dragging from anywhere on the clock capsule
-/// even inside a non-activating borderless NSPanel, plus reliable AppKit right-click menu
-/// and activeAlways NSTrackingArea hover detection over the main card.
+/// Custom NSHostingView supporting transparent hit-testing, effortless dragging with lift-up animation,
+/// zero-delay double-click to toggle task board, single-tap petting, right-click context menu, and hover tracking.
 private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
     var shouldPassClickToSwiftUI: ((NSPoint) -> Bool)?
+    var hasActiveUpperOverlay: (() -> Bool)?
     var onCapsuleTapped: (() -> Void)?
     var onCapsuleDoubleClicked: (() -> Void)?
     var buildContextMenu: (() -> NSMenu)?
     var onMainCardHoverChanged: ((Bool) -> Void)?
     var onInteractionStarted: (() -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
-    var mainCardWidth: CGFloat = CGFloat(PetHUDAdaptiveLayout.minCapsuleWidth)
 
     private var hoverTrackingArea: NSTrackingArea?
     private var isHoveringMainCard: Bool = false
@@ -774,12 +798,19 @@ private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
     }
 
     func mainCardLocalRect() -> NSRect {
-        let rightInset: CGFloat = 8
-        let bottomInset: CGFloat = 6
-        let mainCardHeight: CGFloat = 88 // 64pt clock capsule + 6pt gap + 18pt cycle badge
-        let width = min(bounds.width - rightInset * 2, mainCardWidth)
-        let x = max(rightInset, bounds.width - rightInset - width)
-        return NSRect(x: x, y: bottomInset, width: max(0, width), height: mainCardHeight)
+        SnoopyPetPanelLayout.petStageLocalRect(panelWidth: bounds.width, panelHeight: bounds.height)
+    }
+
+    /// Pass clicks through transparent empty margins when an expanded upper overlay is shown.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPt = superview != nil ? convert(point, from: superview) : point
+        if mainCardLocalRect().contains(localPt) {
+            return super.hitTest(point) ?? self
+        }
+        if hasActiveUpperOverlay?() == true && localPt.y >= SnoopyPetPanelLayout.upperCardMinY - 4 {
+            return super.hitTest(point)
+        }
+        return nil
     }
 
     private func updateHoverState(for event: NSEvent) {
@@ -870,6 +901,8 @@ private final class DraggablePetHostingView: NSHostingView<PetHUDView> {
 
 final class PetHUDController: NSObject {
     let model = PetHUDModel()
+    let spriteCache = SnoopySpriteCache.shared
+
     private var panel: NonActivatingPetPanel?
     private var hostingView: DraggablePetHostingView?
     private var hoverPanel: NonActivatingHoverPanel?
@@ -879,25 +912,33 @@ final class PetHUDController: NSObject {
     private var hoverAnimationToken: UInt64 = 0
     private var isHoverPopoverVisible: Bool = false
     private var isDraggingPanel: Bool = false
+    private var dragStartOrigin: CGPoint?
     private var isProgrammaticFrameUpdate: Bool = false
+    private var isScreenLockedOrAsleep: Bool = false
+
     private var bubbleTimer: Timer?
     private var handoffTimer: Timer?
     private var sceneNudgeTimer: Timer?
+    private var petFeedbackTimer: Timer?
+    private var restoredCelebrationTimer: Timer?
+    private var spriteTimer: Timer?
+    private var activeSpriteTimerInterval: TimeInterval = 0
+
     private var moveObserver: NSObjectProtocol?
     private var moveSaveWorkItem: DispatchWorkItem?
     private var isHiddenState: Bool = false
     private var lastPanelSize: CGSize = .zero
 
-    private var currentPanelMetrics: PetHUDCapsuleMetrics {
-        model.currentMetrics()
+    var spriteTelemetrySummary: String {
+        spriteCache.telemetrySummary
     }
 
     private var currentPanelSize: CGSize {
-        let m = currentPanelMetrics
-        return CGSize(width: m.panelWidth, height: m.panelHeight)
+        model.currentPanelSize()
     }
 
     var onSnooze15m: (() -> Void)?
+    var onBreakNow: (() -> Void)?
     var onResumeHandoffTapped: ((ResumeHandoffCard) -> Void)?
     var onResumeHandoffDismissed: ((ResumeHandoffCard, String) -> Void)?
     var onSceneNudgeAccepted: ((WorkspaceSceneNudge) -> Void)?
@@ -918,6 +959,9 @@ final class PetHUDController: NSObject {
         bubbleTimer?.invalidate()
         handoffTimer?.invalidate()
         sceneNudgeTimer?.invalidate()
+        petFeedbackTimer?.invalidate()
+        restoredCelebrationTimer?.invalidate()
+        stopSpriteTimer()
         hoverShowWorkItem?.cancel()
         moveSaveWorkItem?.cancel()
         if let moveObserver {
@@ -925,6 +969,113 @@ final class PetHUDController: NSObject {
         }
         hoverPanel?.orderOut(nil)
     }
+
+    // MARK: - Sprite State & Low-CPU Animation Timer
+
+    private func buildSignalSnapshot() -> SnoopyPetSignalSnapshot {
+        let panelVisible = (panel?.isVisible ?? false) && !isHiddenState
+        return SnoopyPetSignalSnapshot(
+            mood: model.mood.coreKind,
+            isInFlowGrace: model.isInFlowGrace,
+            hasSceneNudge: model.sceneNudge != nil,
+            isAwaitingIntention: model.isAwaitingIntention,
+            isIntentionDrifting: model.isIntentionDrifting,
+            hasResumeHandoff: model.resumeHandoffCard != nil,
+            isDragging: model.isDraggingVisual,
+            isPettingActive: model.isPettingActive,
+            isRestoredCelebrating: model.isRestoredCelebrating,
+            isHiddenOrMeeting: !panelVisible,
+            isScreenLockedOrAsleep: isScreenLockedOrAsleep
+        )
+    }
+
+    private func syncSpriteAnimationState() {
+        let decision = SnoopyPetStateResolver.resolve(buildSignalSnapshot())
+        let stateChanged = (model.spriteState != decision.spriteState)
+        if model.presentationDecision != decision {
+            model.presentationDecision = decision
+        }
+        if stateChanged {
+            model.spriteState = decision.spriteState
+            model.spriteFrameIndex = 0
+            model.fxTick = 0
+        }
+
+        guard decision.shouldRunAnimationTimer else {
+            stopSpriteTimer()
+            return
+        }
+
+        let targetInterval = decision.spriteState.frameInterval
+        if spriteTimer == nil || abs(activeSpriteTimerInterval - targetInterval) > 0.002 {
+            stopSpriteTimer()
+            activeSpriteTimerInterval = targetInterval
+            let timer = Timer(timeInterval: targetInterval, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let count = max(1, self.model.spriteState.expectedFrameCount)
+                self.model.spriteFrameIndex = (self.model.spriteFrameIndex + 1) % count
+                self.model.fxTick &+= 1
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            spriteTimer = timer
+        }
+    }
+
+    private func stopSpriteTimer() {
+        spriteTimer?.invalidate()
+        spriteTimer = nil
+        activeSpriteTimerInterval = 0
+    }
+
+    func setScreenLockedOrAsleep(_ lockedOrAsleep: Bool) {
+        guard isScreenLockedOrAsleep != lockedOrAsleep else { return }
+        isScreenLockedOrAsleep = lockedOrAsleep
+        syncSpriteAnimationState()
+    }
+
+    /// Triggers short happy pet feedback (`pet` 2-frame animation + rising heart FX) without delaying double-click.
+    private func triggerPetInteraction() {
+        petFeedbackTimer?.invalidate()
+        petFeedbackTimer = nil
+        model.isPettingActive = true
+        syncSpriteAnimationState()
+
+        let timer = Timer(timeInterval: SnoopyPetStateResolver.petFeedbackDurationSeconds, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.petFeedbackTimer = nil
+            self.model.isPettingActive = false
+            self.syncSpriteAnimationState()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        petFeedbackTimer = timer
+    }
+
+    /// Plays the 2.5s happy tap-dance (`restored` 4-frame loop + ♪♫ notes + converging mini-window grid)
+    /// right after the user clicks "归位" to restore scattered dual-screen windows.
+    func triggerRestoredCelebration(duration: TimeInterval = SnoopyPetStateResolver.restoredCelebrationDurationSeconds) {
+        restoredCelebrationTimer?.invalidate()
+        restoredCelebrationTimer = nil
+        model.restoredMiniWindowsConverged = false
+        model.isRestoredCelebrating = true
+        syncSpriteAnimationState()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self, self.model.isRestoredCelebrating else { return }
+            self.model.restoredMiniWindowsConverged = true
+        }
+
+        let timer = Timer(timeInterval: max(0.5, duration), repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.restoredCelebrationTimer = nil
+            self.model.isRestoredCelebrating = false
+            self.model.restoredMiniWindowsConverged = false
+            self.syncSpriteAnimationState()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        restoredCelebrationTimer = timer
+    }
+
+    // MARK: - Metadata & State Synchronization
 
     /// Lightweight optional metadata setter for Memory Hub authoritative task context.
     func setTaskMetadata(_ metadata: PetHUDTaskMetadata?) {
@@ -939,17 +1090,16 @@ final class PetHUDController: NSObject {
         setTaskMetadata(candidate.map { PetHUDTaskMetadata(from: $0) })
     }
 
-    /// Synchronizes cycle-opening intention & subtle drift state while keeping adaptive capsule width and hover fresh.
+    /// Synchronizes cycle-opening intention & subtle drift state while keeping hover fresh.
     func updateCycleIntentionState(
         lockedLabel: String?,
         fullLabels: [String],
         isAwaiting: Bool
     ) {
-        var needsLayoutSync = false
         var needsHoverRefresh = false
+        var needsSpriteSync = false
         if model.lockedIntentionLabel != lockedLabel {
             model.lockedIntentionLabel = lockedLabel
-            needsLayoutSync = true
             needsHoverRefresh = true
         }
         if model.lockedIntentionFullLabels != fullLabels {
@@ -958,11 +1108,11 @@ final class PetHUDController: NSObject {
         }
         if model.isAwaitingIntention != isAwaiting {
             model.isAwaitingIntention = isAwaiting
-            needsLayoutSync = true
             needsHoverRefresh = true
+            needsSpriteSync = true
         }
-        if needsLayoutSync {
-            syncPanelLayoutIfNeeded()
+        if needsSpriteSync {
+            syncSpriteAnimationState()
         }
         if needsHoverRefresh {
             refreshHoverPopoverIfVisible()
@@ -970,23 +1120,23 @@ final class PetHUDController: NSObject {
     }
 
     func updateCycleIntentionDrift(isDrifting: Bool, hint: String?) {
-        var needsLayoutSync = false
+        var needsSpriteSync = false
         if model.isIntentionDrifting != isDrifting {
             model.isIntentionDrifting = isDrifting
-            needsLayoutSync = true
+            needsSpriteSync = true
         }
         if model.intentionDriftHint != hint {
             model.intentionDriftHint = hint
-            needsLayoutSync = true
         }
-        if needsLayoutSync {
-            syncPanelLayoutIfNeeded()
+        if needsSpriteSync {
+            syncSpriteAnimationState()
         }
     }
 
     /// Backward-compatible unified state updater; all parameters are optional with defaults.
     func update(
         mood: PetMood? = nil,
+        isInFlowGrace: Bool? = nil,
         countdownText: String? = nil,
         remainingFraction: Double? = nil,
         statusLabel: String? = nil,
@@ -996,14 +1146,21 @@ final class PetHUDController: NSObject {
         showWarningSnooze: Bool? = nil,
         isElapsedTime: Bool? = nil,
         taskMetadata: PetHUDTaskMetadata? = nil,
-        updateTaskMetadata: Bool = false
+        updateTaskMetadata: Bool = false,
+        isScreenLockedOrAsleep: Bool? = nil
     ) {
         var needsLayoutSync = false
         var needsHoverRefresh = false
+        var needsSpriteSync = false
 
         if let mood, model.mood != mood {
             model.mood = mood
             needsHoverRefresh = true
+            needsSpriteSync = true
+        }
+        if let isInFlowGrace, model.isInFlowGrace != isInFlowGrace {
+            model.isInFlowGrace = isInFlowGrace
+            needsSpriteSync = true
         }
         if let countdownText, model.countdownText != countdownText {
             model.countdownText = countdownText
@@ -1014,12 +1171,10 @@ final class PetHUDController: NSObject {
         }
         if let statusLabel, model.statusLabel != statusLabel {
             model.statusLabel = statusLabel
-            needsLayoutSync = true
             needsHoverRefresh = true
         }
         if let taskTag, model.taskTag != taskTag {
             model.taskTag = taskTag
-            needsLayoutSync = true
             needsHoverRefresh = true
         }
         if let todayFullFocusCycles, model.todayFullFocusCycles != todayFullFocusCycles {
@@ -1037,6 +1192,10 @@ final class PetHUDController: NSObject {
             model.isElapsedTime = isElapsedTime
             needsHoverRefresh = true
         }
+        if let locked = isScreenLockedOrAsleep, self.isScreenLockedOrAsleep != locked {
+            self.isScreenLockedOrAsleep = locked
+            needsSpriteSync = true
+        }
         if updateTaskMetadata {
             let normalized = (taskMetadata?.isEmpty == true) ? nil : taskMetadata
             if model.taskMetadata != normalized {
@@ -1045,6 +1204,9 @@ final class PetHUDController: NSObject {
             }
         }
 
+        if needsSpriteSync {
+            syncSpriteAnimationState()
+        }
         if needsLayoutSync {
             syncPanelLayoutIfNeeded()
         }
@@ -1053,37 +1215,43 @@ final class PetHUDController: NSObject {
         }
     }
 
+    // MARK: - Panel Lifecycle & Fixed Geometry
+
     func show(savedOrigin: CGPoint?) {
         if let panel {
             if !panel.isVisible && !isHiddenState {
                 panel.orderFrontRegardless()
             }
+            syncSpriteAnimationState()
             return
         }
-        let metrics = currentPanelMetrics
-        let size = CGSize(width: metrics.panelWidth, height: metrics.panelHeight)
+        let size = currentPanelSize
         lastPanelSize = size
         let view = makeView(size: size)
         let hosting = DraggablePetHostingView(rootView: view)
         hosting.sizingOptions = []
-        hosting.mainCardWidth = CGFloat(metrics.capsuleWidth)
         hosting.frame = NSRect(origin: .zero, size: size)
         hosting.autoresizingMask = [.width, .height]
+        hosting.hasActiveUpperOverlay = { [weak self] in
+            self?.model.hasAnyUpperOverlay ?? false
+        }
         hosting.shouldPassClickToSwiftUI = { [weak self] localPoint in
             guard let self else { return false }
-            let hasInteractiveUpperCard = self.model.showWarningSnooze
-                || self.model.resumeHandoffCard != nil
-                || self.model.sceneNudge != nil
-            return hasInteractiveUpperCard && localPoint.y > 96
+            return self.model.hasInteractiveUpperOverlay && localPoint.y >= SnoopyPetPanelLayout.upperCardMinY - 4
         }
         hosting.onCapsuleTapped = { [weak self] in
-            guard let self, self.model.isAwaitingIntention else { return }
-            if self.isCycleIntentionOverlayVisible?() == true {
-                return
+            guard let self else { return }
+            if self.model.isAwaitingIntention {
+                if self.isCycleIntentionOverlayVisible?() == true {
+                    return
+                }
+                self.hideHoverPopover(animated: false)
+                self.lastOpenedOverlayBySingleTapAt = ProcessInfo.processInfo.systemUptime
+                self.onOpenCycleIntention?()
+            } else {
+                // Happy single-tap petting without ever blocking or delaying double-click task board toggle
+                self.triggerPetInteraction()
             }
-            self.hideHoverPopover(animated: false)
-            self.lastOpenedOverlayBySingleTapAt = ProcessInfo.processInfo.systemUptime
-            self.onOpenCycleIntention?()
         }
         hosting.onCapsuleDoubleClicked = { [weak self] in
             self?.handleCapsuleDoubleClicked()
@@ -1098,9 +1266,17 @@ final class PetHUDController: NSObject {
             self?.hideHoverPopover(animated: false)
         }
         hosting.onDragStateChanged = { [weak self] active in
-            self?.isDraggingPanel = active
+            guard let self else { return }
+            self.isDraggingPanel = active
             if active {
-                self?.hideHoverPopover(animated: false)
+                self.dragStartOrigin = self.panel?.frame.origin
+                self.hideHoverPopover(animated: false)
+            } else {
+                self.dragStartOrigin = nil
+                if self.model.isDraggingVisual {
+                    self.model.isDraggingVisual = false
+                    self.syncSpriteAnimationState()
+                }
             }
         }
 
@@ -1134,6 +1310,14 @@ final class PetHUDController: NSObject {
             if self.isProgrammaticFrameUpdate {
                 return
             }
+            // Only enter lift-up `drag` sprite once actual movement >= 2pt occurs (never flickers on clicks)
+            if self.isDraggingPanel, !self.model.isDraggingVisual {
+                let start = self.dragStartOrigin ?? origin
+                if hypot(origin.x - start.x, origin.y - start.y) >= CGFloat(PetHUDClickGestureClassifier.dragDistanceThreshold) {
+                    self.model.isDraggingVisual = true
+                    self.syncSpriteAnimationState()
+                }
+            }
             self.hideHoverPopover(animated: false)
             self.moveSaveWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
@@ -1147,14 +1331,14 @@ final class PetHUDController: NSObject {
         p.orderFrontRegardless()
         self.hostingView = hosting
         self.panel = p
+        syncSpriteAnimationState()
     }
 
-    /// Keep panel tight around the adaptive clock capsule when idle, and expand smoothly for wider tags or upper cards.
+    /// Strict fixed-size layout update ONLY when upper transient cards/bubbles appear or disappear.
+    /// Sprite frame playback NEVER invokes this method or mutates `NSWindow.frame`.
     func syncPanelLayoutIfNeeded() {
         guard let panel, let hostingView else { return }
-        let metrics = currentPanelMetrics
-        let newSize = CGSize(width: metrics.panelWidth, height: metrics.panelHeight)
-        hostingView.mainCardWidth = CGFloat(metrics.capsuleWidth)
+        let newSize = currentPanelSize
 
         guard abs(newSize.width - lastPanelSize.width) > 0.5 || abs(newSize.height - lastPanelSize.height) > 0.5 else {
             return
@@ -1195,11 +1379,16 @@ final class PetHUDController: NSObject {
     private func makeView(size: CGSize) -> PetHUDView {
         PetHUDView(
             model: model,
+            spriteCache: spriteCache,
             panelWidth: size.width,
             panelHeight: size.height,
             onSnooze15m: { [weak self] in
                 self?.hideHoverPopover(animated: false)
                 self?.onSnooze15m?()
+            },
+            onBreakNow: { [weak self] in
+                self?.hideHoverPopover(animated: false)
+                self?.onBreakNow?()
             },
             onResumeHandoffTapped: { [weak self] card in
                 self?.hideHoverPopover(animated: false)
@@ -1223,20 +1412,19 @@ final class PetHUDController: NSObject {
     private func handleSceneNudgeAccepted(_ nudge: WorkspaceSceneNudge) {
         sceneNudgeTimer?.invalidate()
         sceneNudgeTimer = nil
-        withAnimation(.easeInOut(duration: 0.2)) {
-            model.sceneNudge = nil
-        }
+        model.sceneNudge = nil
         syncPanelLayoutIfNeeded()
+        // Trigger real dual-screen restore + 2.5s happy tap-dance celebration
+        triggerRestoredCelebration()
         onSceneNudgeAccepted?(nudge)
     }
 
     private func handleResumeHandoffTapped(_ card: ResumeHandoffCard) {
         handoffTimer?.invalidate()
         handoffTimer = nil
-        withAnimation(.easeInOut(duration: 0.2)) {
-            model.resumeHandoffCard = nil
-        }
+        model.resumeHandoffCard = nil
         syncPanelLayoutIfNeeded()
+        syncSpriteAnimationState()
         onResumeHandoffTapped?(card)
     }
 
@@ -1270,6 +1458,13 @@ final class PetHUDController: NSObject {
     }
 
     private func handleCapsuleDoubleClicked() {
+        // Cancel transient pet heart feedback immediately so double-click feels snappy
+        petFeedbackTimer?.invalidate()
+        petFeedbackTimer = nil
+        if model.isPettingActive {
+            model.isPettingActive = false
+            syncSpriteAnimationState()
+        }
         hideHoverPopover(animated: false)
         hostingView?.resetHoverState()
         let now = ProcessInfo.processInfo.systemUptime
@@ -1358,7 +1553,8 @@ final class PetHUDController: NSObject {
         return CGPoint(x: safe.x, y: safe.y)
     }
 
-    /// Avoids calling orderFrontRegardless() every second when visibility has not changed.
+    /// Avoids calling orderFrontRegardless() every second when visibility has not changed,
+    /// and stops the sprite animation timer immediately whenever hidden (e.g. during meetings).
     func setHidden(_ hidden: Bool) {
         guard let panel else { return }
         if hidden {
@@ -1368,11 +1564,13 @@ final class PetHUDController: NSObject {
             if panel.isVisible {
                 panel.orderOut(nil)
             }
+            syncSpriteAnimationState()
         } else {
             isHiddenState = false
             if !panel.isVisible {
                 panel.orderFrontRegardless()
             }
+            syncSpriteAnimationState()
         }
     }
 
@@ -1394,10 +1592,9 @@ final class PetHUDController: NSObject {
         handoffTimer?.invalidate()
         handoffTimer = nil
         hideHoverPopover(animated: false)
-        withAnimation(.easeInOut(duration: 0.22)) {
-            model.resumeHandoffCard = card
-        }
+        model.resumeHandoffCard = card
         syncPanelLayoutIfNeeded()
+        syncSpriteAnimationState()
 
         let fadeDuration = max(1.0, duration)
         let timer = Timer(timeInterval: fadeDuration, repeats: false) { [weak self] _ in
@@ -1418,10 +1615,9 @@ final class PetHUDController: NSObject {
         if let expectedCard, active != expectedCard {
             return
         }
-        withAnimation(.easeInOut(duration: 0.22)) {
-            model.resumeHandoffCard = nil
-        }
+        model.resumeHandoffCard = nil
         syncPanelLayoutIfNeeded()
+        syncSpriteAnimationState()
         if notify {
             onResumeHandoffDismissed?(active, reason)
         }
@@ -1431,10 +1627,9 @@ final class PetHUDController: NSObject {
         sceneNudgeTimer?.invalidate()
         sceneNudgeTimer = nil
         hideHoverPopover(animated: false)
-        withAnimation(.easeInOut(duration: 0.22)) {
-            model.sceneNudge = nudge
-        }
+        model.sceneNudge = nudge
         syncPanelLayoutIfNeeded()
+        syncSpriteAnimationState()
 
         let fadeDuration = max(2.0, duration)
         let timer = Timer(timeInterval: fadeDuration, repeats: false) { [weak self] _ in
@@ -1455,10 +1650,9 @@ final class PetHUDController: NSObject {
         if let expectedNudge, active != expectedNudge {
             return
         }
-        withAnimation(.easeInOut(duration: 0.22)) {
-            model.sceneNudge = nil
-        }
+        model.sceneNudge = nil
         syncPanelLayoutIfNeeded()
+        syncSpriteAnimationState()
         if notify {
             onSceneNudgeDismissed?(active, reason)
         }
@@ -1569,25 +1763,21 @@ final class PetHUDController: NSObject {
     private func computeHoverAnchorRect() -> WMRect? {
         guard let panel, let hostingView else { return nil }
         let mainRect = hostingView.mainCardLocalRect()
-        let hasUpperOverlay = (model.bubbleText != nil)
-            || model.showWarningSnooze
-            || (model.resumeHandoffCard != nil)
-            || (model.sceneNudge != nil)
 
-        if hasUpperOverlay {
+        if model.hasAnyUpperOverlay {
             // Avoid overlapping visible upper bubble/handoff/snooze/nudge cards.
             return WMRect(
                 x: Int(round(panel.frame.origin.x + 8)),
                 y: Int(round(panel.frame.origin.y + mainRect.origin.y)),
                 w: max(120, Int(round(panel.frame.size.width - 16))),
-                h: max(88, Int(round(panel.frame.size.height - 12)))
+                h: max(120, Int(round(panel.frame.size.height - 10)))
             )
         }
         return WMRect(
             x: Int(round(panel.frame.origin.x + mainRect.origin.x)),
             y: Int(round(panel.frame.origin.y + mainRect.origin.y)),
             w: max(120, Int(round(mainRect.size.width))),
-            h: max(80, Int(round(mainRect.size.height)))
+            h: max(120, Int(round(mainRect.size.height)))
         )
     }
 
@@ -1619,13 +1809,13 @@ final class PetHUDController: NSObject {
                     popoverSize: (w: totalWidth, h: totalHeight),
                     visibleFrames: vfs,
                     primaryFrame: primaryRect,
-                    gap: max(2, PetHUDHoverLayout.defaultGap - Int(inset))
+                    gap: max(4, PetHUDHoverLayout.defaultGap - Int(inset))
                 )
             } else {
                 placement = PetHUDHoverPlacement(
                     frame: WMRect(
                         x: anchorRect.centerX - totalWidth / 2,
-                        y: anchorRect.maxY + 2,
+                        y: anchorRect.maxY + 4,
                         w: totalWidth,
                         h: totalHeight
                     ),

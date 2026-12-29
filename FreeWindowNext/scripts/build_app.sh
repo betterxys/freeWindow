@@ -11,7 +11,8 @@ swift run FreeWindowNextTests
 
 echo "[2/5] Building release binary (FreeWindowNext)..."
 swift build -c release --product FreeWindowNext
-BIN_PATH="$(swift build -c release --show-bin-path)/FreeWindowNext"
+RELEASE_BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_PATH="$RELEASE_BIN_DIR/FreeWindowNext"
 
 echo "[3/5] Assembling $APP_DIR ..."
 rm -rf "$APP_DIR"
@@ -20,6 +21,24 @@ cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/FreeWindowNext"
 cp "$ROOT_DIR/Info.plist" "$APP_DIR/Contents/Info.plist"
 chmod +x "$APP_DIR/Contents/MacOS/FreeWindowNext"
 
+# Bundle SwiftPM resource bundle & direct SnoopySprites directory for zero-absolute-path loading
+CORE_BUNDLE="$RELEASE_BIN_DIR/FreeWindowNext_FreeWindowNextCore.bundle"
+if [ -d "$CORE_BUNDLE" ]; then
+    cp -R "$CORE_BUNDLE" "$APP_DIR/Contents/Resources/"
+fi
+SPRITE_SRC="$ROOT_DIR/Sources/FreeWindowNextCore/Resources/SnoopySprites"
+if [ ! -d "$SPRITE_SRC" ]; then
+    echo "ERROR: Missing SnoopySprites asset directory at $SPRITE_SRC" >&2
+    exit 1
+fi
+cp -R "$SPRITE_SRC" "$APP_DIR/Contents/Resources/SnoopySprites"
+BUNDLED_PNG_COUNT="$(find "$APP_DIR/Contents/Resources/SnoopySprites" -name '*.png' | wc -l | tr -d ' ')"
+if [ "$BUNDLED_PNG_COUNT" -lt 35 ]; then
+    echo "ERROR: Expected >= 35 Snoopy sprite PNGs in app bundle, got $BUNDLED_PNG_COUNT" >&2
+    exit 1
+fi
+echo "Bundled $BUNDLED_PNG_COUNT Snoopy sprite PNGs into $APP_DIR/Contents/Resources/SnoopySprites."
+
 echo "[4/5] Verifying Info.plist purity (zero ScreenRecording / EventKit keys)..."
 if grep -E "NSCalendarsUsageDescription|NSRemindersUsageDescription|NSScreenCapture" "$APP_DIR/Contents/Info.plist"; then
     echo "ERROR: Forbidden permission key found in Info.plist!" >&2
@@ -27,7 +46,7 @@ if grep -E "NSCalendarsUsageDescription|NSRemindersUsageDescription|NSScreenCapt
 fi
 echo "Info.plist purity OK."
 
-SIGN_IDENTITY="${FREEWINDOW_SIGN_IDENTITY:-FreeWindow Local Dev}"
+SIGN_IDENTITY="${FREEWINDOW_SIGN_IDENTITY:-${CODESIGN_IDENTITY:-FreeWindow Local Dev}}"
 SIGN_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk -v id="$SIGN_IDENTITY" '$0 ~ "\"" id "\"" {print $2; exit}')"
 
 if [ -n "$SIGN_HASH" ]; then

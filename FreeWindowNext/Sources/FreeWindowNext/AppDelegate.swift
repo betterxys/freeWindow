@@ -125,7 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "camera_enabled": "\(config.cameraPostureEnabled)",
                 "on_ac_power": "\(powerMonitor.isOnACPower)",
                 "work_minutes": "\(config.workMinutes)",
-                "hotkey_conflicts": "\(HotkeyService.shared.conflicts.count)"
+                "hotkey_conflicts": "\(HotkeyService.shared.conflicts.count)",
+                "snoopy_sprites_loaded": pet.spriteTelemetrySummary
             ]
         )
 
@@ -233,6 +234,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.processEngineEvents(events, live: self.lastLiveSignals)
             self.pet.showBubble("已推迟 15 分钟，专心处理眼前事")
+        }
+        pet.onBreakNow = { [weak self] in
+            guard let self else { return }
+            let events = self.engine.forceStartBreakNow()
+            self.processEngineEvents(events, live: self.lastLiveSignals)
         }
         pet.onResumeHandoffTapped = { [weak self] card in
             guard let self else { return }
@@ -608,9 +614,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let now = Date().timeIntervalSince1970
             if let issue = self.postureEval.evaluate(sample: sample, at: now) {
                 self.stats.postureAlerts += 1
-                self.postureAlertUntil = now + 6.0
+                self.postureAlertUntil = now + SnoopyPetStateResolver.postureDemoDurationSeconds
                 if self.pet.model.mood != .postureAlert {
-                    self.pet.model.mood = .postureAlert
+                    self.pet.update(mood: .postureAlert)
                 }
                 let msg: String
                 switch issue {
@@ -641,6 +647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.isSystemAsleep = true
+            self.pet.setScreenLockedOrAsleep(true)
             self.sleepStartedAt = Date().timeIntervalSince1970
             self.camera.stopImmediately()
             BusySignalService.shared.resetDebouncer()
@@ -653,6 +660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.isSystemAsleep = false
+            self.pet.setScreenLockedOrAsleep(self.isScreenLocked || self.isScreenAsleep)
             _ = self.powerMonitor.refresh()
             let now = Date().timeIntervalSince1970
             let gap = self.sleepStartedAt.map { max(0, Int(round(now - $0))) } ?? 0
@@ -667,11 +675,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.isScreenAsleep = true
+            self.pet.setScreenLockedOrAsleep(true)
             self.camera.stopImmediately()
         }
         nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.isScreenAsleep = false
+            self.pet.setScreenLockedOrAsleep(self.isScreenLocked || self.isSystemAsleep)
             self.handleTick()
         }
 
@@ -679,11 +689,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.isScreenLocked = true
+            self.pet.setScreenLockedOrAsleep(true)
             self.camera.stopImmediately()
         }
         dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.isScreenLocked = false
+            self.pet.setScreenLockedOrAsleep(self.isScreenAsleep || self.isSystemAsleep)
             self.handleTick()
         }
     }
@@ -1881,6 +1893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pet.update(
             mood: nextMood,
+            isInFlowGrace: engine.isInFlowGrace,
             countdownText: clock,
             remainingFraction: frac,
             statusLabel: nextLabel,
@@ -1888,7 +1901,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             todayFullFocusCycles: todayFullFocusCycles,
             manualDND: manualDND,
             showWarningSnooze: showWarning,
-            isElapsedTime: false
+            isElapsedTime: false,
+            isScreenLockedOrAsleep: isScreenLocked || isScreenAsleep || isSystemAsleep
         )
         menuBar.updateTitle(nextMenuTitle)
 
