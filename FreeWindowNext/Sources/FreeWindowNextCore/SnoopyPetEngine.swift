@@ -78,6 +78,7 @@ public struct SnoopyPetSignalSnapshot: Equatable, Sendable {
     public var mood: SnoopyPetMoodKind
     public var isInFlowGrace: Bool
     public var hasSceneNudge: Bool
+    public var isSceneNudgeAnimating: Bool
     public var isAwaitingIntention: Bool
     public var isIntentionDrifting: Bool
     public var hasResumeHandoff: Bool
@@ -91,6 +92,7 @@ public struct SnoopyPetSignalSnapshot: Equatable, Sendable {
         mood: SnoopyPetMoodKind = .focused,
         isInFlowGrace: Bool = false,
         hasSceneNudge: Bool = false,
+        isSceneNudgeAnimating: Bool = true,
         isAwaitingIntention: Bool = false,
         isIntentionDrifting: Bool = false,
         hasResumeHandoff: Bool = false,
@@ -103,6 +105,7 @@ public struct SnoopyPetSignalSnapshot: Equatable, Sendable {
         self.mood = mood
         self.isInFlowGrace = isInFlowGrace
         self.hasSceneNudge = hasSceneNudge
+        self.isSceneNudgeAnimating = isSceneNudgeAnimating
         self.isAwaitingIntention = isAwaitingIntention
         self.isIntentionDrifting = isIntentionDrifting
         self.hasResumeHandoff = hasResumeHandoff
@@ -161,12 +164,14 @@ public struct SnoopyPetPresentationDecision: Equatable, Sendable {
 }
 
 /// Pure deterministic resolver mapping real FreeWindowNext runtime signals 1:1 to Snoopy animations & FX.
-/// Deep-work steady states stay completely still on `frame_0` with the frame timer stopped; animation runs
-/// only for attention cues, explicit state reminders, active breaks, or direct user interaction.
+/// Deep-work steady states (including subtle drift/awaiting/handoff hints) stay completely still on `frame_0`
+/// with the frame timer stopped; animation runs ONLY for explicit bounded action reminders (`scattered` 4s burst,
+/// `restored` 2.5s dance, `posture` 6s stretch, `warning` 15s tea), active breaks, or direct user interaction (`drag`/`pet`).
 public enum SnoopyPetStateResolver {
     public static let restoredCelebrationDurationSeconds: TimeInterval = 2.5
     public static let petFeedbackDurationSeconds: TimeInterval = 0.95
     public static let postureDemoDurationSeconds: TimeInterval = 6.0
+    public static let sceneNudgeAttentionDurationSeconds: TimeInterval = 4.0
 
     public static func resolve(_ signals: SnoopyPetSignalSnapshot) -> SnoopyPetPresentationDecision {
         let canRunTimer = !signals.isHiddenOrMeeting && !signals.isScreenLockedOrAsleep
@@ -225,11 +230,14 @@ public enum SnoopyPetStateResolver {
         }
 
         if signals.hasSceneNudge {
+            // Play a bounded attention burst (~4s) when windows first scatter, then settle calmly onto static frame_0
+            // while keeping the static mini-windows & "归位 / 忽略" nudge buttons visible.
+            let animateScattered = signals.isSceneNudgeAnimating
             return SnoopyPetPresentationDecision(
                 spriteState: .scattered,
-                shouldAnimate: true,
-                framesPerSecond: SnoopySpriteState.scattered.framesPerSecond,
-                shouldRunAnimationTimer: canRunTimer,
+                shouldAnimate: animateScattered,
+                framesPerSecond: animateScattered ? SnoopySpriteState.scattered.framesPerSecond : 0.0,
+                shouldRunAnimationTimer: animateScattered && canRunTimer,
                 showScatteredMiniWindows: true
             )
         }
@@ -259,17 +267,7 @@ public enum SnoopyPetStateResolver {
                 shouldRunAnimationTimer: false
             )
         case .focused:
-            let needsGentleAttention = signals.isAwaitingIntention || signals.isIntentionDrifting || signals.hasResumeHandoff
-            if needsGentleAttention {
-                return SnoopyPetPresentationDecision(
-                    spriteState: .focused,
-                    shouldAnimate: true,
-                    framesPerSecond: SnoopySpriteState.focused.framesPerSecond,
-                    shouldRunAnimationTimer: canRunTimer,
-                    isSubtleDriftHint: subtleDrift
-                )
-            }
-            if signals.isInFlowGrace {
+            if signals.isInFlowGrace && !signals.isAwaitingIntention {
                 return SnoopyPetPresentationDecision(
                     spriteState: .flow,
                     shouldAnimate: false,
@@ -277,11 +275,14 @@ public enum SnoopyPetStateResolver {
                     shouldRunAnimationTimer: false
                 )
             }
+            // All deep-work focus states (including subtle drift/awaiting/handoff hints) keep Snoopy completely still
+            // on frame_0 with the frame timer stopped—drift is signaled via a steady gold badge border, never motion.
             return SnoopyPetPresentationDecision(
                 spriteState: .focused,
                 shouldAnimate: false,
                 framesPerSecond: 0.0,
-                shouldRunAnimationTimer: false
+                shouldRunAnimationTimer: false,
+                isSubtleDriftHint: subtleDrift
             )
         case .warning15s, .postureAlert:
             return SnoopyPetPresentationDecision(

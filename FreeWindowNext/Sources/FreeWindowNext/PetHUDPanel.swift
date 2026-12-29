@@ -55,6 +55,7 @@ final class PetHUDModel: ObservableObject {
     @Published var isDraggingVisual: Bool = false
     @Published var isPettingActive: Bool = false
     @Published var isRestoredCelebrating: Bool = false
+    @Published var isSceneNudgeAnimating: Bool = false
     @Published var restoredMiniWindowsConverged: Bool = false
     @Published var presentationDecision: SnoopyPetPresentationDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot())
 
@@ -454,7 +455,7 @@ private struct SnoopyPetStageView: View {
             .overlay(
                 Capsule()
                     .stroke(
-                        strokeColor.opacity(decision.isSubtleDriftHint ? (model.fxTick % 2 == 0 ? 1.0 : 0.55) : 0.98),
+                        strokeColor.opacity(0.98),
                         lineWidth: SnoopyPetPanelLayout.timerBadgeStrokeWidth
                     )
             )
@@ -977,6 +978,7 @@ final class PetHUDController: NSObject {
     private var bubbleTimer: Timer?
     private var handoffTimer: Timer?
     private var sceneNudgeTimer: Timer?
+    private var sceneNudgeAnimationTimer: Timer?
     private var petFeedbackTimer: Timer?
     private var restoredCelebrationTimer: Timer?
     private var spriteTimer: Timer?
@@ -1017,6 +1019,7 @@ final class PetHUDController: NSObject {
         bubbleTimer?.invalidate()
         handoffTimer?.invalidate()
         sceneNudgeTimer?.invalidate()
+        sceneNudgeAnimationTimer?.invalidate()
         petFeedbackTimer?.invalidate()
         restoredCelebrationTimer?.invalidate()
         stopSpriteTimer()
@@ -1036,6 +1039,7 @@ final class PetHUDController: NSObject {
             mood: model.mood.coreKind,
             isInFlowGrace: model.isInFlowGrace,
             hasSceneNudge: model.sceneNudge != nil,
+            isSceneNudgeAnimating: model.isSceneNudgeAnimating,
             isAwaitingIntention: model.isAwaitingIntention,
             isIntentionDrifting: model.isIntentionDrifting,
             hasResumeHandoff: model.resumeHandoffCard != nil,
@@ -1476,6 +1480,9 @@ final class PetHUDController: NSObject {
     private func handleSceneNudgeAccepted(_ nudge: WorkspaceSceneNudge) {
         sceneNudgeTimer?.invalidate()
         sceneNudgeTimer = nil
+        sceneNudgeAnimationTimer?.invalidate()
+        sceneNudgeAnimationTimer = nil
+        model.isSceneNudgeAnimating = false
         model.sceneNudge = nil
         syncPanelLayoutIfNeeded()
         // Trigger real dual-screen restore + 2.5s happy tap-dance celebration
@@ -1690,10 +1697,26 @@ final class PetHUDController: NSObject {
     func showSceneNudge(_ nudge: WorkspaceSceneNudge, duration: TimeInterval = 16.0) {
         sceneNudgeTimer?.invalidate()
         sceneNudgeTimer = nil
+        sceneNudgeAnimationTimer?.invalidate()
+        sceneNudgeAnimationTimer = nil
         hideHoverPopover(animated: false)
         model.sceneNudge = nudge
+        model.isSceneNudgeAnimating = true
         syncPanelLayoutIfNeeded()
         syncSpriteAnimationState()
+
+        // Bounded attention burst (~4s) so scattered windows never animate indefinitely while the card remains visible.
+        let burstDuration = min(max(1.0, duration), SnoopyPetStateResolver.sceneNudgeAttentionDurationSeconds)
+        let burstTimer = Timer(timeInterval: burstDuration, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.sceneNudgeAnimationTimer = nil
+            if self.model.isSceneNudgeAnimating {
+                self.model.isSceneNudgeAnimating = false
+                self.syncSpriteAnimationState()
+            }
+        }
+        RunLoop.main.add(burstTimer, forMode: .common)
+        sceneNudgeAnimationTimer = burstTimer
 
         let fadeDuration = max(2.0, duration)
         let timer = Timer(timeInterval: fadeDuration, repeats: false) { [weak self] _ in
@@ -1710,6 +1733,9 @@ final class PetHUDController: NSObject {
     ) {
         sceneNudgeTimer?.invalidate()
         sceneNudgeTimer = nil
+        sceneNudgeAnimationTimer?.invalidate()
+        sceneNudgeAnimationTimer = nil
+        model.isSceneNudgeAnimating = false
         guard let active = model.sceneNudge else { return }
         if let expectedNudge, active != expectedNudge {
             return

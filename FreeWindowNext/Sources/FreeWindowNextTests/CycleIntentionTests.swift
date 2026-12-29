@@ -571,6 +571,40 @@ func runCycleIntentionTests() {
     check("CycleIntentionDriftMonitor stays silent when user skipped opening intention",
           !driftMonitor.isDrifting && driftMonitor.totalDriftEventsInCycle == 0)
 
+    // 6h. Regression (2026-12-29 15:57 incident): AI coding/work tools (Grok Build, ChatGPT) are recognized as work apps,
+    // and returning from off-focus IM to auxiliary/browser tools for >= 30s clears stale drift instead of sticking for 26 minutes.
+    driftMonitor.setLockedIntention(codingIntention)
+    let grokCat = CycleIntentionDriftMonitor.classifyApp(appName: "Grok Build")
+    let chatgptCat = CycleIntentionDriftMonitor.classifyApp(appName: "ChatGPT")
+    for _ in 1...19 {
+        dt += 10
+        _ = driftMonitor.observe(DriftObservationSample(now: dt, appName: "企业微信", sanitizedWindowTitle: "企业微信"))
+    }
+    let driftedAfterIM = driftMonitor.isDrifting
+    // Returning to Google Chrome (auxiliary browser) for 30s clears stale IM drift
+    var clearedOnBrowser = false
+    for _ in 1...3 {
+        dt += 10
+        let st = driftMonitor.observe(DriftObservationSample(now: dt, appName: "Google Chrome", sanitizedWindowTitle: "Dashboard"))
+        clearedOnBrowser = !st.isDrifting
+    }
+    // Re-trigger IM drift, then return to Grok Build -> clears immediately as IDE aligned work
+    for _ in 1...19 {
+        dt += 10
+        _ = driftMonitor.observe(DriftObservationSample(now: dt, appName: "企业微信", sanitizedWindowTitle: "企业微信"))
+    }
+    let driftedAgain = driftMonitor.isDrifting
+    dt += 5
+    let backToGrok = driftMonitor.observe(DriftObservationSample(now: dt, appName: "Grok Build", sanitizedWindowTitle: "freewindow-next"))
+    check("AI work apps (Grok Build/ChatGPT) classify cleanly and returning to work/browser tools clears stale IM drift without sticking",
+          grokCat == .ide
+          && chatgptCat == .docs
+          && driftedAfterIM
+          && clearedOnBrowser
+          && driftedAgain
+          && !backToGrok.isDrifting
+          && driftMonitor.continuousDriftSeconds == 0)
+
     // 7. Regression: Launch while locked/away (12:27 -> 14:10 incident) MUST present opening bar and hold workElapsed=0 on return
     do {
         let awayEng = AutoPomodoroEngine(settings: AutoPomodoroSettings(workSeconds: 2700, idlePauseThresholdSeconds: 60, naturalBreakResetSeconds: 300))

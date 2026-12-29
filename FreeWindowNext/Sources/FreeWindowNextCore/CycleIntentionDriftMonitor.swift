@@ -147,6 +147,8 @@ public final class CycleIntentionDriftMonitor {
     private var lastObserveAt: TimeInterval?
     private var lastEventEmittedAt: TimeInterval = -.infinity
     private var nonAlignedStreakSeconds: TimeInterval = 0
+    private var nonDriftRecoverySeconds: TimeInterval = 0
+    private static let auxiliaryRecoveryResetSeconds: TimeInterval = 30
 
     public init(config: CycleIntentionDriftConfig = CycleIntentionDriftConfig()) {
         self.config = config
@@ -170,6 +172,7 @@ public final class CycleIntentionDriftMonitor {
         lastObserveAt = nil
         lastEventEmittedAt = -.infinity
         nonAlignedStreakSeconds = 0
+        nonDriftRecoverySeconds = 0
     }
 
     @discardableResult
@@ -229,12 +232,20 @@ public final class CycleIntentionDriftMonitor {
             isDrifting = false
             continuousDriftSeconds = 0
             nonAlignedStreakSeconds = 0
+            nonDriftRecoverySeconds = 0
 
         case .auxiliary, .neutral:
-            // Reasonable helper tools neither trigger drift nor reset an active long drift unless user returns to focus
-            break
+            // Brief helper switches do not reset an in-progress distraction streak, but staying on
+            // non-distracting work tools continuously (>= 30s) cleanly clears stale drift instead of sticking forever.
+            nonAlignedStreakSeconds = 0
+            nonDriftRecoverySeconds += dt
+            if nonDriftRecoverySeconds >= Self.auxiliaryRecoveryResetSeconds {
+                isDrifting = false
+                continuousDriftSeconds = 0
+            }
 
         case .drifting(let reason, let category):
+            nonDriftRecoverySeconds = 0
             nonAlignedStreakSeconds += dt
             if nonAlignedStreakSeconds > config.shortSwitchGraceSeconds {
                 let effectiveDt = (continuousDriftSeconds == 0)
@@ -292,7 +303,8 @@ public final class CycleIntentionDriftMonitor {
 
         let ideKeywords = [
             "cursor", "xcode", "visual studio code", "vscode", "intellij", "pycharm",
-            "goland", "webstorm", "clion", "zed", "android studio", "sublime", "neovim", "vim"
+            "goland", "webstorm", "clion", "zed", "android studio", "sublime", "neovim", "vim",
+            "grok build", "grokbuild", "codex", "windsurf", "trae", "antigravity", "claude code"
         ]
         if lowerApp == "code" || ideKeywords.contains(where: { lowerApp.contains($0) || lowerBundle.contains($0) }) {
             return .ide
@@ -315,7 +327,8 @@ public final class CycleIntentionDriftMonitor {
 
         let docsKeywords = [
             "notion", "obsidian", "typora", "bear", "pages", "word", "wps",
-            "notes", "备忘录", "craft", "logseq", "ulysses", "keynote", "powerpoint", "linear"
+            "notes", "备忘录", "craft", "logseq", "ulysses", "keynote", "powerpoint", "linear",
+            "chatgpt", "claude", "deepseek", "kimi", "yuanbao", "元宝", "perplexity"
         ]
         if docsKeywords.contains(where: { lowerApp.contains($0) || lowerBundle.contains($0) }) {
             return .docs
