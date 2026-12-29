@@ -24,13 +24,15 @@ public enum SnoopySpriteState: String, CaseIterable, Equatable, Hashable, Sendab
         }
     }
 
-    /// Target frame playback cadence tuned to each animation's visual weight and low-CPU budget.
+    /// Target frame playback cadence when the state actively animates.
+    /// Deep-work steady states (`focused`, `flow`, `commsMode`, `postBreakBuffer`) remain still on `frame_0` with the timer stopped.
     public var framesPerSecond: Double {
         switch self {
         case .focused:
-            return 6.0
+            // Gentle cadence used only when an attention cue (awaiting intention / drift / handoff) is active.
+            return 3.5
         case .flow:
-            return 4.5
+            return 3.5
         case .scattered:
             return 8.0
         case .restored:
@@ -41,7 +43,8 @@ public enum SnoopySpriteState: String, CaseIterable, Equatable, Hashable, Sendab
         case .warning:
             return 6.0
         case .breaking:
-            return 3.5
+            // Ultra-slow doghouse-roof breathing loop during active breaks (2-3 fps); away/hidden/locked stay stopped.
+            return 2.5
         case .drag:
             return 8.0
         case .pet:
@@ -114,6 +117,8 @@ public struct SnoopyPetSignalSnapshot: Equatable, Sendable {
 /// Resolved presentation decision for a single frame tick.
 public struct SnoopyPetPresentationDecision: Equatable, Sendable {
     public let spriteState: SnoopySpriteState
+    public let staticFrameIndex: Int
+    public let shouldAnimate: Bool
     public let framesPerSecond: Double
     public let shouldRunAnimationTimer: Bool
     public let showScatteredMiniWindows: Bool
@@ -123,8 +128,15 @@ public struct SnoopyPetPresentationDecision: Equatable, Sendable {
     public let showPetHeart: Bool
     public let isSubtleDriftHint: Bool
 
+    public var animationInterval: TimeInterval? {
+        guard shouldRunAnimationTimer, framesPerSecond > 0 else { return nil }
+        return 1.0 / framesPerSecond
+    }
+
     public init(
         spriteState: SnoopySpriteState,
+        staticFrameIndex: Int = 0,
+        shouldAnimate: Bool,
         framesPerSecond: Double,
         shouldRunAnimationTimer: Bool,
         showScatteredMiniWindows: Bool = false,
@@ -135,6 +147,8 @@ public struct SnoopyPetPresentationDecision: Equatable, Sendable {
         isSubtleDriftHint: Bool = false
     ) {
         self.spriteState = spriteState
+        self.staticFrameIndex = staticFrameIndex
+        self.shouldAnimate = shouldAnimate
         self.framesPerSecond = framesPerSecond
         self.shouldRunAnimationTimer = shouldRunAnimationTimer
         self.showScatteredMiniWindows = showScatteredMiniWindows
@@ -147,13 +161,15 @@ public struct SnoopyPetPresentationDecision: Equatable, Sendable {
 }
 
 /// Pure deterministic resolver mapping real FreeWindowNext runtime signals 1:1 to Snoopy animations & FX.
+/// Deep-work steady states stay completely still on `frame_0` with the frame timer stopped; animation runs
+/// only for attention cues, explicit state reminders, active breaks, or direct user interaction.
 public enum SnoopyPetStateResolver {
     public static let restoredCelebrationDurationSeconds: TimeInterval = 2.5
     public static let petFeedbackDurationSeconds: TimeInterval = 0.95
     public static let postureDemoDurationSeconds: TimeInterval = 6.0
 
     public static func resolve(_ signals: SnoopyPetSignalSnapshot) -> SnoopyPetPresentationDecision {
-        let shouldRunTimer = !signals.isHiddenOrMeeting && !signals.isScreenLockedOrAsleep
+        let canRunTimer = !signals.isHiddenOrMeeting && !signals.isScreenLockedOrAsleep
         let subtleDrift = (signals.mood == .focused
                            && signals.isIntentionDrifting
                            && !signals.isAwaitingIntention
@@ -163,16 +179,18 @@ public enum SnoopyPetStateResolver {
         if signals.isDragging {
             return SnoopyPetPresentationDecision(
                 spriteState: .drag,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.drag.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer
+                shouldRunAnimationTimer: canRunTimer
             )
         }
 
         if signals.isPettingActive {
             return SnoopyPetPresentationDecision(
                 spriteState: .pet,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.pet.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer,
+                shouldRunAnimationTimer: canRunTimer,
                 showPetHeart: true
             )
         }
@@ -180,8 +198,9 @@ public enum SnoopyPetStateResolver {
         if signals.isRestoredCelebrating {
             return SnoopyPetPresentationDecision(
                 spriteState: .restored,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.restored.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer,
+                shouldRunAnimationTimer: canRunTimer,
                 showConvergedMiniWindows: true,
                 showRestoredNotes: true
             )
@@ -190,62 +209,86 @@ public enum SnoopyPetStateResolver {
         if signals.mood == .warning15s {
             return SnoopyPetPresentationDecision(
                 spriteState: .warning,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.warning.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer
+                shouldRunAnimationTimer: canRunTimer
             )
         }
 
         if signals.mood == .postureAlert {
             return SnoopyPetPresentationDecision(
                 spriteState: .posture,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.posture.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer
+                shouldRunAnimationTimer: canRunTimer
             )
         }
 
         if signals.hasSceneNudge {
             return SnoopyPetPresentationDecision(
                 spriteState: .scattered,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.scattered.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer,
+                shouldRunAnimationTimer: canRunTimer,
                 showScatteredMiniWindows: true
             )
         }
 
         switch signals.mood {
-        case .breaking, .awayPaused, .meetingPaused:
+        case .breaking:
             return SnoopyPetPresentationDecision(
                 spriteState: .breaking,
+                shouldAnimate: true,
                 framesPerSecond: SnoopySpriteState.breaking.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer,
+                shouldRunAnimationTimer: canRunTimer,
                 showSleepZzz: true
+            )
+        case .awayPaused, .meetingPaused:
+            return SnoopyPetPresentationDecision(
+                spriteState: .breaking,
+                shouldAnimate: false,
+                framesPerSecond: 0.0,
+                shouldRunAnimationTimer: false,
+                showSleepZzz: false
             )
         case .commsMode, .postBreakBuffer:
             return SnoopyPetPresentationDecision(
                 spriteState: .flow,
-                framesPerSecond: SnoopySpriteState.flow.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer
+                shouldAnimate: false,
+                framesPerSecond: 0.0,
+                shouldRunAnimationTimer: false
             )
         case .focused:
-            if signals.isInFlowGrace && !signals.isAwaitingIntention {
+            let needsGentleAttention = signals.isAwaitingIntention || signals.isIntentionDrifting || signals.hasResumeHandoff
+            if needsGentleAttention {
+                return SnoopyPetPresentationDecision(
+                    spriteState: .focused,
+                    shouldAnimate: true,
+                    framesPerSecond: SnoopySpriteState.focused.framesPerSecond,
+                    shouldRunAnimationTimer: canRunTimer,
+                    isSubtleDriftHint: subtleDrift
+                )
+            }
+            if signals.isInFlowGrace {
                 return SnoopyPetPresentationDecision(
                     spriteState: .flow,
-                    framesPerSecond: SnoopySpriteState.flow.framesPerSecond,
-                    shouldRunAnimationTimer: shouldRunTimer
+                    shouldAnimate: false,
+                    framesPerSecond: 0.0,
+                    shouldRunAnimationTimer: false
                 )
             }
             return SnoopyPetPresentationDecision(
                 spriteState: .focused,
-                framesPerSecond: SnoopySpriteState.focused.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer,
-                isSubtleDriftHint: subtleDrift
+                shouldAnimate: false,
+                framesPerSecond: 0.0,
+                shouldRunAnimationTimer: false
             )
         case .warning15s, .postureAlert:
-            // Handled above; unreachable fallback
             return SnoopyPetPresentationDecision(
                 spriteState: .focused,
-                framesPerSecond: SnoopySpriteState.focused.framesPerSecond,
-                shouldRunAnimationTimer: shouldRunTimer
+                shouldAnimate: false,
+                framesPerSecond: 0.0,
+                shouldRunAnimationTimer: false
             )
         }
     }

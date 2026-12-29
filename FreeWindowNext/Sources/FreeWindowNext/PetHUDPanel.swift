@@ -164,7 +164,9 @@ private struct SnoopyPetStageView: View {
     let spriteCache: SnoopySpriteCache
 
     private var currentFrameImage: NSImage? {
-        spriteCache.frame(for: model.spriteState, index: model.spriteFrameIndex)
+        let decision = model.presentationDecision
+        let frameIndex = decision.shouldAnimate ? model.spriteFrameIndex : decision.staticFrameIndex
+        return spriteCache.frame(for: model.spriteState, index: frameIndex)
     }
 
     private var timerDisplayText: String {
@@ -997,16 +999,22 @@ final class PetHUDController: NSObject {
         }
         if stateChanged {
             model.spriteState = decision.spriteState
-            model.spriteFrameIndex = 0
-            model.fxTick = 0
+        }
+        // Always lock onto static frame_0 when entering a calm non-animated state or switching states.
+        if stateChanged || !decision.shouldAnimate {
+            if model.spriteFrameIndex != decision.staticFrameIndex {
+                model.spriteFrameIndex = decision.staticFrameIndex
+            }
+            if model.fxTick != 0 {
+                model.fxTick = 0
+            }
         }
 
-        guard decision.shouldRunAnimationTimer else {
+        guard decision.shouldRunAnimationTimer, let targetInterval = decision.animationInterval else {
             stopSpriteTimer()
             return
         }
 
-        let targetInterval = decision.spriteState.frameInterval
         if spriteTimer == nil || abs(activeSpriteTimerInterval - targetInterval) > 0.002 {
             stopSpriteTimer()
             activeSpriteTimerInterval = targetInterval

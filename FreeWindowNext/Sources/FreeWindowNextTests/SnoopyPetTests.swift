@@ -39,42 +39,48 @@ func runSnoopyPetTests() {
           && cache.frame(for: .focused, index: 99) != nil
           && cache.frame(for: .pet, index: -1) != nil)
 
-    // 2. 1:1 mapping from real FreeWindowNext runtime signals to Snoopy sprite state, FPS & FX
+    // 2. Calm deep-work stillness policy: steady focus / flow / comms / post-break buffer / away stay completely still on frame_0 with timer stopped
     let focusedDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused))
     let flowDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, isInFlowGrace: true))
+    let commsDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .commsMode))
+    let bufferDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .postBreakBuffer))
+    let awayDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .awayPaused))
+
+    check("Deep-work steady states (focused/flow/commsMode/postBreakBuffer/awayPaused) lock to static frame_0 with shouldAnimate == false and timer stopped",
+          focusedDecision.spriteState == .focused && !focusedDecision.shouldAnimate && !focusedDecision.shouldRunAnimationTimer && focusedDecision.staticFrameIndex == 0 && focusedDecision.animationInterval == nil
+          && flowDecision.spriteState == .flow && !flowDecision.shouldAnimate && !flowDecision.shouldRunAnimationTimer && flowDecision.staticFrameIndex == 0 && flowDecision.animationInterval == nil
+          && commsDecision.spriteState == .flow && !commsDecision.shouldAnimate && !commsDecision.shouldRunAnimationTimer
+          && bufferDecision.spriteState == .flow && !bufferDecision.shouldAnimate && !bufferDecision.shouldRunAnimationTimer
+          && awayDecision.spriteState == .breaking && !awayDecision.shouldAnimate && !awayDecision.shouldRunAnimationTimer && !awayDecision.showSleepZzz)
+
+    // 3. Attention reminders, active breaks, and celebrations animate at tuned FPS and fall back to static frame_0 once done
     let scatteredDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, hasSceneNudge: true))
     let restoredDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, isRestoredCelebrating: true))
     let afterRestoredDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, hasSceneNudge: false, isRestoredCelebrating: false))
     let postureDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .postureAlert))
+    let afterPostureDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused))
     let warningDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .warning15s))
     let breakingDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .breaking))
-    let awayDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .awayPaused))
 
-    check("Core states map 1:1 to Snoopy sprites, tuned FPS, and FX flags (focused/flow/scattered/restored/posture/warning/breaking)",
-          focusedDecision.spriteState == .focused && focusedDecision.framesPerSecond == 6.0 && focusedDecision.shouldRunAnimationTimer
-          && flowDecision.spriteState == .flow && flowDecision.framesPerSecond == 4.5
-          && scatteredDecision.spriteState == .scattered && scatteredDecision.framesPerSecond == 8.0 && scatteredDecision.showScatteredMiniWindows
-          && restoredDecision.spriteState == .restored && restoredDecision.framesPerSecond == 9.0 && restoredDecision.showConvergedMiniWindows && restoredDecision.showRestoredNotes
-          && afterRestoredDecision.spriteState == .focused && !afterRestoredDecision.showRestoredNotes
-          && postureDecision.spriteState == .posture && postureDecision.framesPerSecond == 2.5 && SnoopyPetStateResolver.postureDemoDurationSeconds == 6.0
-          && warningDecision.spriteState == .warning && warningDecision.framesPerSecond == 6.0
-          && breakingDecision.spriteState == .breaking && breakingDecision.framesPerSecond == 3.5 && breakingDecision.showSleepZzz
-          && awayDecision.spriteState == .breaking && awayDecision.showSleepZzz)
+    check("Reminder and active-break states (scattered/restored/posture/warning/breaking) animate at tuned FPS and return to static focused frame_0 afterward",
+          scatteredDecision.spriteState == .scattered && scatteredDecision.shouldAnimate && scatteredDecision.shouldRunAnimationTimer && scatteredDecision.framesPerSecond == 8.0 && scatteredDecision.showScatteredMiniWindows
+          && restoredDecision.spriteState == .restored && restoredDecision.shouldAnimate && restoredDecision.shouldRunAnimationTimer && restoredDecision.framesPerSecond == 9.0 && restoredDecision.showConvergedMiniWindows && restoredDecision.showRestoredNotes
+          && afterRestoredDecision.spriteState == .focused && !afterRestoredDecision.shouldAnimate && !afterRestoredDecision.shouldRunAnimationTimer && afterRestoredDecision.staticFrameIndex == 0 && !afterRestoredDecision.showRestoredNotes
+          && postureDecision.spriteState == .posture && postureDecision.shouldAnimate && postureDecision.shouldRunAnimationTimer && postureDecision.framesPerSecond == 2.5 && SnoopyPetStateResolver.postureDemoDurationSeconds == 6.0
+          && afterPostureDecision.spriteState == .focused && !afterPostureDecision.shouldAnimate && !afterPostureDecision.shouldRunAnimationTimer
+          && warningDecision.spriteState == .warning && warningDecision.shouldAnimate && warningDecision.shouldRunAnimationTimer && warningDecision.framesPerSecond == 6.0
+          && breakingDecision.spriteState == .breaking && breakingDecision.shouldAnimate && breakingDecision.shouldRunAnimationTimer && breakingDecision.framesPerSecond == 2.5 && breakingDecision.showSleepZzz)
 
-    // 3. Remaining real states map cleanly without ever falling back to legacy clock capsule
+    // 4. Attention-seeking focus cues (awaiting intention / intention drift / resume handoff) animate gently, then return to still focus
     let awaitingDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, isInFlowGrace: true, isAwaitingIntention: true))
     let driftingDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, isIntentionDrifting: true))
-    let commsDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .commsMode))
-    let bufferDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .postBreakBuffer))
     let handoffDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, hasResumeHandoff: true))
-    check("Secondary states (awaitingIntention/drifting/commsMode/postBreakBuffer/resumeHandoff) map cleanly to Snoopy actions",
-          awaitingDecision.spriteState == .focused && !awaitingDecision.isSubtleDriftHint
-          && driftingDecision.spriteState == .focused && driftingDecision.isSubtleDriftHint
-          && commsDecision.spriteState == .flow
-          && bufferDecision.spriteState == .flow
-          && handoffDecision.spriteState == .focused)
+    check("Attention cues (awaitingIntention/drifting/resumeHandoff) animate gently and stop once resolved back to steady focus",
+          awaitingDecision.spriteState == .focused && awaitingDecision.shouldAnimate && awaitingDecision.shouldRunAnimationTimer && !awaitingDecision.isSubtleDriftHint
+          && driftingDecision.spriteState == .focused && driftingDecision.shouldAnimate && driftingDecision.shouldRunAnimationTimer && driftingDecision.isSubtleDriftHint
+          && handoffDecision.spriteState == .focused && handoffDecision.shouldAnimate && handoffDecision.shouldRunAnimationTimer)
 
-    // 4. Interaction priority: drag > pet > restored celebration > warning > posture > scattered > base
+    // 5. Direct user interaction priority: drag > pet > restored celebration > warning > posture > scattered > base (and returns to still focus)
     let dragOverridesAll = SnoopyPetStateResolver.resolve(
         SnoopyPetSignalSnapshot(
             mood: .warning15s,
@@ -98,18 +104,20 @@ func runSnoopyPetTests() {
             isRestoredCelebrating: true
         )
     )
-    check("Interaction priority enforces drag > pet (with heart FX) > restored celebration (2.5s) > background states",
-          dragOverridesAll.spriteState == .drag && !dragOverridesAll.showPetHeart
-          && petOverridesBase.spriteState == .pet && petOverridesBase.showPetHeart
-          && restoredOverridesScattered.spriteState == .restored && restoredOverridesScattered.showRestoredNotes
+    check("Interaction priority enforces drag > pet (with heart FX) > restored celebration (2.5s) and all actively animate",
+          dragOverridesAll.spriteState == .drag && dragOverridesAll.shouldAnimate && dragOverridesAll.shouldRunAnimationTimer && !dragOverridesAll.showPetHeart
+          && petOverridesBase.spriteState == .pet && petOverridesBase.shouldAnimate && petOverridesBase.shouldRunAnimationTimer && petOverridesBase.showPetHeart
+          && restoredOverridesScattered.spriteState == .restored && restoredOverridesScattered.shouldAnimate && restoredOverridesScattered.shouldRunAnimationTimer && restoredOverridesScattered.showRestoredNotes
           && abs(SnoopyPetStateResolver.restoredCelebrationDurationSeconds - 2.5) < 0.001)
 
-    // 5. Low-CPU animation timer shutdown guards (meeting/hidden/lock/sleep)
+    // 6. Low-CPU animation timer shutdown guards (meeting/hidden/lock/sleep even during otherwise animated states)
     let hiddenMeeting = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .meetingPaused, isHiddenOrMeeting: true))
-    let lockedScreen = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, isScreenLockedOrAsleep: true))
-    check("Animation timer stops completely when hidden, in meeting, or screen locked/asleep",
-          !hiddenMeeting.shouldRunAnimationTimer
-          && !lockedScreen.shouldRunAnimationTimer)
+    let hiddenScattered = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .focused, hasSceneNudge: true, isHiddenOrMeeting: true))
+    let lockedWarning = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot(mood: .warning15s, isScreenLockedOrAsleep: true))
+    check("Animation timer stops completely when hidden, in meeting, or screen locked/asleep even for active reminder states",
+          !hiddenMeeting.shouldAnimate && !hiddenMeeting.shouldRunAnimationTimer
+          && hiddenScattered.shouldAnimate && !hiddenScattered.shouldRunAnimationTimer
+          && lockedWarning.shouldAnimate && !lockedWarning.shouldRunAnimationTimer)
 
     // 6. Strict fixed-dimension panel geometry (animation frames never resize NSWindow)
     let compactSize = SnoopyPetPanelLayout.panelSize(hasBubble: false, hasSnooze: false, hasHandoff: false, hasSceneNudge: false)
