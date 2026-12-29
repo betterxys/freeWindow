@@ -27,6 +27,8 @@ public struct TaskTriageRecord: Codable, Equatable, Sendable {
     public var previousFormalPriority: String?
     public var previousFormalNextStep: String?
     public var previousFormalDayKey: String?
+    public var previousFormalSourceDateISO: String?
+    public var previousFormalAddedAtISO: String?
 
     public init(
         taskID: String,
@@ -40,7 +42,9 @@ public struct TaskTriageRecord: Codable, Equatable, Sendable {
         previousFormalProject: String? = nil,
         previousFormalPriority: String? = nil,
         previousFormalNextStep: String? = nil,
-        previousFormalDayKey: String? = nil
+        previousFormalDayKey: String? = nil,
+        previousFormalSourceDateISO: String? = nil,
+        previousFormalAddedAtISO: String? = nil
     ) {
         self.taskID = taskID
         self.title = title
@@ -54,6 +58,8 @@ public struct TaskTriageRecord: Codable, Equatable, Sendable {
         self.previousFormalPriority = previousFormalPriority
         self.previousFormalNextStep = previousFormalNextStep
         self.previousFormalDayKey = previousFormalDayKey
+        self.previousFormalSourceDateISO = previousFormalSourceDateISO
+        self.previousFormalAddedAtISO = previousFormalAddedAtISO
     }
 }
 
@@ -134,7 +140,10 @@ public struct LocalCustomTask: Codable, Equatable, Identifiable, Sendable {
     }
 
     public func toMemoryHubCandidate(referenceDate: Date = Date(), timeZone: TimeZone = .current) -> MemoryHubTaskCandidate {
-        let dayKey = MemoryHubFreshness.dayKey(for: referenceDate, timeZone: timeZone)
+        let anchorDate = MemoryHubFreshness.parseFullDate(createdAtISO, timeZone: timeZone)
+            ?? MemoryHubFreshness.parseFullDate(updatedAtISO, timeZone: timeZone)
+            ?? referenceDate
+        let dayKey = MemoryHubFreshness.dayKey(for: anchorDate, timeZone: timeZone)
         let normPriority = priority.lowercased()
         let focus = (pinned || normPriority == "p0") ? "priority" : "active"
         return MemoryHubTaskCandidate(
@@ -152,7 +161,7 @@ public struct LocalCustomTask: Codable, Equatable, Identifiable, Sendable {
             dueDate: nil,
             derivedKind: nil,
             derivedDay: nil,
-            effectiveDateISO: updatedAtISO
+            effectiveDateISO: createdAtISO.isEmpty ? updatedAtISO : createdAtISO
         )
     }
 }
@@ -241,8 +250,10 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
     /// `"custom"` | `"promoted_candidate"` | `"confirmed_plan"`
     public var source: String
     public var originTaskID: String?
-    /// Local `YYYY-MM-DD` day key this formal item belongs to.
+    /// Local `YYYY-MM-DD` day key when this formal item was originally created or added (anchor date, preserved across days).
     public var dayKey: String
+    /// Optional original source anchor date (`YYYY-MM-DD`) when promoted from a candidate recorded on an earlier day.
+    public var sourceDateISO: String?
     public var addedAtISO: String
     public var updatedAtISO: String
 
@@ -256,6 +267,7 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
         source: String = "promoted_candidate",
         originTaskID: String? = nil,
         dayKey: String,
+        sourceDateISO: String? = nil,
         addedAtISO: String? = nil,
         updatedAtISO: String? = nil
     ) {
@@ -270,8 +282,28 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
         self.source = source
         self.originTaskID = originTaskID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.dayKey = dayKey
+        let cleanedSourceDate = sourceDateISO?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sourceDateISO = (cleanedSourceDate?.isEmpty == false) ? cleanedSourceDate : nil
         self.addedAtISO = addedAtISO ?? nowISO
         self.updatedAtISO = updatedAtISO ?? nowISO
+    }
+
+    /// Original recording anchor date used for deterministic relative-date recalculation across midnight.
+    public func resolvedAnchorDate(timeZone: TimeZone = .current) -> Date? {
+        for raw in [sourceDateISO, dayKey, addedAtISO] {
+            guard let text = raw, !text.isEmpty else { continue }
+            if let parsed = MemoryHubFreshness.parseFullDate(text, timeZone: timeZone) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    public func resolvedAnchorDayKey(timeZone: TimeZone = .current) -> String? {
+        guard let date = resolvedAnchorDate(timeZone: timeZone) else {
+            return dayKey.isEmpty ? nil : dayKey
+        }
+        return MemoryHubFreshness.dayKey(for: date, timeZone: timeZone)
     }
 
     public func toIntentionCandidate(score: Double = 100.0) -> IntentionCandidate {
@@ -293,7 +325,8 @@ public struct FormalTodoItem: Codable, Equatable, Identifiable, Sendable {
             source: candSource,
             score: score,
             isFormalTodo: true,
-            originalTitle: originalTitle
+            originalTitle: originalTitle,
+            sourceDateISO: sourceDateISO ?? (dayKey.isEmpty ? nil : dayKey)
         )
     }
 }
@@ -360,13 +393,20 @@ public struct TaskTriageState: Codable, Equatable, Sendable {
         self.formalTodos = (try? c.decodeIfPresent([FormalTodoItem].self, forKey: .formalTodos)) ?? []
     }
 
-    /// Active, non-hidden formal Todo items belonging to `todayKey` (strictly preserving user order, zero auto-backfill).
+    /// Active, non-hidden formal Todo items across days (strictly preserving user order, zero auto-backfill).
+    /// Unfinished & unarchived items automatically carry over across midnight until explicitly completed or archived.
     public func activeFormalTodos(onDayKey todayKey: String) -> [FormalTodoItem] {
         var result: [FormalTodoItem] = []
         var seenIDs: Set<String> = []
         var seenNormTitles: Set<String> = []
-        for item in formalTodos where item.dayKey == todayKey {
-            guard !isCandidateHidden(id: item.id, taskID: item.originTaskID, title: item.title, onDayKey: todayKey) else {
+        for item in formalTodos {
+            guard !isCandidateHidden(
+                id: item.id,
+                taskID: item.originTaskID,
+                title: item.title,
+                additionalTitles: item.originalTitle.map { [$0] } ?? [],
+                onDayKey: todayKey
+            ) else {
                 continue
             }
             let key = Self.normalizeKey(item.id)
@@ -580,9 +620,21 @@ public enum TaskTTLDecayEvaluator {
         let normRuleIDs = Set(matchedRuleTaskIDs.map { TaskTriageState.normalizeKey($0) })
         let normAdoptedLabels = recentlyAdoptedLabels.map { $0.lowercased() }.filter { !$0.isEmpty }
         let wsTokens = activeWorkspaceNames.map { $0.lowercased() }.filter { $0.count >= 2 }
+        let todayKey = MemoryHubFreshness.dayKey(for: referenceDate, timeZone: timeZone)
 
         for candidate in candidates {
             let key = TaskTriageState.normalizeKey(candidate.id)
+
+            // 0. User-owned formal checklist items NEVER auto-decay across days until explicitly completed or archived.
+            if triageState.isInFormalTodos(
+                id: candidate.id,
+                taskID: candidate.id,
+                title: candidate.title,
+                onDayKey: todayKey
+            ) {
+                active.append(candidate)
+                continue
+            }
 
             // 1. Pinned tasks are exempt from TTL auto-decay.
             if triageState.isPinned(candidate.id) {
@@ -822,9 +874,9 @@ public final class TaskTriageStore {
         let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
         let nowISO = ISO8601DateFormatter().string(from: now)
 
-        // Capture Formal Todo origin metadata before removing so cross-restart restoration preserves exact placement & titles.
-        let todayFormals = before.formalTodos.filter { $0.dayKey == todayKey }
-        let formalMatchIndex = todayFormals.firstIndex(where: { item in
+        // Capture Formal Todo origin metadata across all active carried-over items before removing so cross-restart restoration preserves exact placement, titles, and original anchor date.
+        let activeFormals = before.activeFormalTodos(onDayKey: todayKey)
+        let formalMatchIndex = activeFormals.firstIndex(where: { item in
             let iKey = TaskTriageState.normalizeKey(item.id)
             let oKey = item.originTaskID.map { TaskTriageState.normalizeKey($0) }
             let iTitle = TaskTriageState.normalizeTitleKey(item.title)
@@ -834,11 +886,14 @@ public final class TaskTriageStore {
                 || (normTitle.count >= 2 && (iTitle == normTitle || iOrig == normTitle))
                 || (normOrigTitle.count >= 2 && (iTitle == normOrigTitle || iOrig == normOrigTitle))
         })
-        let matchedFormal = formalMatchIndex.map { todayFormals[$0] }
+        let matchedFormal = formalMatchIndex.map { activeFormals[$0] }
         let matchedCustom = before.customTasks.first(where: { TaskTriageState.normalizeKey($0.id) == key })
         let wasFormal = (matchedFormal != nil) || (matchedCustom != nil)
         let storedTitle = matchedFormal?.title ?? title
         let storedOriginalTitle = matchedFormal?.originalTitle ?? originalTitle ?? (storedTitle != title ? title : nil)
+        let customAnchorDayKey: String? = matchedCustom.flatMap {
+            MemoryHubFreshness.parseFullDate($0.createdAtISO, timeZone: timeZone)
+        }.map { MemoryHubFreshness.dayKey(for: $0, timeZone: timeZone) }
 
         after.completed[key] = TaskTriageRecord(
             taskID: taskID,
@@ -852,7 +907,9 @@ public final class TaskTriageStore {
             previousFormalProject: matchedFormal?.project ?? matchedCustom?.project,
             previousFormalPriority: matchedFormal?.priority ?? matchedCustom?.priority,
             previousFormalNextStep: matchedFormal?.nextStep ?? matchedCustom?.nextStep,
-            previousFormalDayKey: matchedFormal?.dayKey ?? (wasFormal ? todayKey : nil)
+            previousFormalDayKey: matchedFormal?.dayKey ?? customAnchorDayKey ?? (wasFormal ? todayKey : nil),
+            previousFormalSourceDateISO: matchedFormal?.sourceDateISO,
+            previousFormalAddedAtISO: matchedFormal?.addedAtISO ?? matchedCustom?.createdAtISO
         )
         after.snoozed.removeValue(forKey: key)
         after.archived.removeValue(forKey: key)
@@ -974,9 +1031,8 @@ public final class TaskTriageStore {
         after.archived.removeValue(forKey: key)
         after.completed.removeValue(forKey: key)
 
-        // Deduplicate any existing formal entry for today by ID, original title, or compact title
+        // Deduplicate any existing formal entry across days by ID, original title, or compact title
         after.formalTodos.removeAll { existing in
-            guard existing.dayKey == todayKey else { return false }
             let eKey = TaskTriageState.normalizeKey(existing.id)
             let eOrig = existing.originTaskID.map { TaskTriageState.normalizeKey($0) }
             let eTitle = TaskTriageState.normalizeTitleKey(existing.title)
@@ -997,6 +1053,7 @@ public final class TaskTriageStore {
             source: "promoted_candidate",
             originTaskID: candidate.taskID ?? candidate.id,
             dayKey: todayKey,
+            sourceDateISO: candidate.sourceDateISO ?? todayKey,
             addedAtISO: nowISO,
             updatedAtISO: nowISO
         )
@@ -1033,7 +1090,7 @@ public final class TaskTriageStore {
         return entry
     }
 
-    /// Reorders today's formal checklist ("今日清单") in place (drag-and-drop / ⌥↑↓).
+    /// Reorders formal checklist ("今日清单") in place (drag-and-drop / ⌥↑↓), including items carried over across days.
     public func reorderFormalTodos(_ orderedIDs: [String], now: Date = Date()) {
         lock.lock()
         defer { lock.unlock() }
@@ -1044,16 +1101,7 @@ public final class TaskTriageStore {
             (TaskTriageState.normalizeKey($0.element), $0.offset)
         })
 
-        var todayItems: [FormalTodoItem] = []
-        var otherDayItems: [FormalTodoItem] = []
-        for item in state.formalTodos {
-            if item.dayKey == todayKey {
-                todayItems.append(item)
-            } else {
-                otherDayItems.append(item)
-            }
-        }
-        todayItems = todayItems.enumerated().sorted { lhs, rhs in
+        state.formalTodos = state.formalTodos.enumerated().sorted { lhs, rhs in
             let lKey = TaskTriageState.normalizeKey(lhs.element.id)
             let rKey = TaskTriageState.normalizeKey(rhs.element.id)
             let lRank = rankMap[lKey] ?? (lhs.element.originTaskID.flatMap { rankMap[TaskTriageState.normalizeKey($0)] }) ?? Int.max
@@ -1062,7 +1110,6 @@ public final class TaskTriageStore {
             return lhs.offset < rhs.offset
         }.map(\.element)
 
-        state.formalTodos = otherDayItems + todayItems
         var plan = state.dailyPlan?.dayKey == todayKey ? state.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
         plan.orderedTaskIDs = orderedIDs
         state.dailyPlan = plan
@@ -1221,13 +1268,22 @@ public final class TaskTriageStore {
         let shouldRestoreToFormal = record.wasFormalTodo ?? (matchedCustom != nil)
 
         if shouldRestoreToFormal {
-            // Avoid duplicates in today's formal checklist
+            // Avoid duplicates across the entire formal checklist (including carried-over items)
             after.formalTodos.removeAll { existing in
-                guard existing.dayKey == todayKey else { return false }
                 let eKey = TaskTriageState.normalizeKey(existing.id)
                 let eOrig = existing.originTaskID.map { TaskTriageState.normalizeKey($0) }
                 return eKey == key || eOrig == key || eKey == matchedKey || eOrig == matchedKey
             }
+            let preservedDayKey: String = {
+                if let prevDay = record.previousFormalDayKey, !prevDay.isEmpty {
+                    return prevDay
+                }
+                if let custom = matchedCustom,
+                   let created = MemoryHubFreshness.parseFullDate(custom.createdAtISO, timeZone: timeZone) {
+                    return MemoryHubFreshness.dayKey(for: created, timeZone: timeZone)
+                }
+                return todayKey
+            }()
             let restoredItem = FormalTodoItem(
                 id: canonicalID,
                 title: record.title,
@@ -1237,24 +1293,14 @@ public final class TaskTriageStore {
                 nextStep: record.previousFormalNextStep ?? matchedCustom?.nextStep ?? "",
                 source: record.previousFormalSource ?? (matchedCustom != nil ? "custom" : "promoted"),
                 originTaskID: canonicalID,
-                dayKey: todayKey,
-                addedAtISO: nowISO,
+                dayKey: preservedDayKey,
+                sourceDateISO: record.previousFormalSourceDateISO,
+                addedAtISO: record.previousFormalAddedAtISO ?? matchedCustom?.createdAtISO ?? nowISO,
                 updatedAtISO: nowISO
             )
 
-            // Split other days vs today so `previousFormalIndex` maps cleanly to today's list
-            var otherDayItems: [FormalTodoItem] = []
-            var todayItems: [FormalTodoItem] = []
-            for item in after.formalTodos {
-                if item.dayKey == todayKey {
-                    todayItems.append(item)
-                } else {
-                    otherDayItems.append(item)
-                }
-            }
-            let targetIndex = max(0, min(todayItems.count, record.previousFormalIndex ?? 0))
-            todayItems.insert(restoredItem, at: targetIndex)
-            after.formalTodos = otherDayItems + todayItems
+            let targetIndex = max(0, min(after.formalTodos.count, record.previousFormalIndex ?? 0))
+            after.formalTodos.insert(restoredItem, at: targetIndex)
 
             var plan = after.dailyPlan?.dayKey == todayKey ? after.dailyPlan! : DailyTaskPlan(dayKey: todayKey)
             plan.orderedTaskIDs.removeAll {
@@ -1582,10 +1628,15 @@ public final class TaskTriageStore {
         lock.lock()
         defer { lock.unlock() }
         var state = loadStateLocked()
+        let todayKey = MemoryHubFreshness.dayKey(for: now, timeZone: timeZone)
         let nowISO = ISO8601DateFormatter().string(from: now)
         var changed = false
         for candidate in candidates {
             let key = TaskTriageState.normalizeKey(candidate.id)
+            // Never auto-archive any unfinished user-owned Formal Todo item
+            if state.isInFormalTodos(id: candidate.id, taskID: candidate.id, title: candidate.title, onDayKey: todayKey) {
+                continue
+            }
             if state.archived[key] == nil && state.completed[key] == nil {
                 state.archived[key] = TaskTriageRecord(
                     taskID: candidate.id,

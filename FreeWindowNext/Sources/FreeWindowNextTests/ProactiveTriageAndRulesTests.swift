@@ -2389,4 +2389,212 @@ func runProactiveTriageAndRulesTests() {
           metricsCompCollapsed.panelHeight > metricsNoComp.panelHeight
           && metricsCompExpanded.panelHeight > metricsCompCollapsed.panelHeight
           && metricsCompExpanded.listContentHeight > metricsCompCollapsed.listContentHeight)
+
+    // -------------------------------------------------------------------------
+    // 14. Cross-Day Carry-Over of Unfinished Formal Todos & Midnight Anchor Recalculation
+    // -------------------------------------------------------------------------
+    do {
+        let carryDir = FileManager.default.temporaryDirectory.appendingPathComponent("fw-crossday-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: carryDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: carryDir) }
+
+        let tz = TimeZone(identifier: "Asia/Shanghai")!
+        let dayDec20 = ISO8601DateFormatter().date(from: "2026-12-20T09:30:00+08:00")!
+        let dayDec28 = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00+08:00")!
+        let dayDec29 = ISO8601DateFormatter().date(from: "2026-12-29T09:15:00+08:00")!
+        let dayDec30 = ISO8601DateFormatter().date(from: "2026-12-30T09:15:00+08:00")!
+
+        let carryStore = TaskTriageStore(fileURL: carryDir.appendingPathComponent("task-triage.json"), timeZone: tz)
+
+        // 14a. Add a 9-day-old custom task (Dec 20, beyond 5-workday / 7-calendar-day TTL),
+        //      a yesterday custom task with relative date (Dec 28),
+        //      and promote a yesterday MemoryHub candidate containing a relative date (Dec 28).
+        let oldCustom = carryStore.addCustomTask(title: "整理季度容量评估文档", insertAtTop: false, now: dayDec20)!
+        let yestCustom = carryStore.addCustomTask(title: "明天 20:00 执行灰测切流", insertAtTop: false, now: dayDec28)!
+
+        let mhPromo = MemoryHubTaskCandidate(
+            id: "mh-carry-promo",
+            title: "2.4 灰度方案明天 20:00 切流",
+            project: "Release",
+            status: "IN_PROGRESS",
+            nextStep: "确认灰度名单",
+            updatedAt: "2026-12-28T09:40:00+08:00",
+            personalFocus: "priority",
+            priority: "P0",
+            sourceDay: "2026-12-28"
+        )
+        let mhOther = MemoryHubTaskCandidate(
+            id: "mh-carry-rec",
+            title: "常规监控脚本巡检",
+            project: "Ops",
+            status: "OPEN",
+            updatedAt: "2026-12-29T08:30:00+08:00",
+            priority: "P1",
+            sourceDay: "2026-12-29"
+        )
+
+        let planDec28 = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [mhPromo, mhOther],
+                triageState: carryStore.loadState(),
+                manualMorningPlannerRequest: true,
+                now: dayDec28,
+                timeZone: tz
+            )
+        )
+        let recPromoDec28 = planDec28.recommendedCandidates.first(where: { $0.taskID == "mh-carry-promo" })!
+        _ = carryStore.promoteCandidateToFormalTodo(candidate: recPromoDec28, insertAtTop: false, now: dayDec28)
+
+        // Simulate TTL decay sweep on Dec 29: unfinished formalTodos MUST NEVER be auto-archived by TTL
+        let mergedDec29 = TaskTriageStore.mergeActiveCandidates(
+            memoryHubTasks: [mhPromo, mhOther],
+            triageState: carryStore.loadState(),
+            applyTTLDecay: true,
+            referenceDate: dayDec29,
+            timeZone: tz
+        )
+        carryStore.persistTTLAutoArchived(mergedDec29.autoArchivedCandidates, now: dayDec29)
+
+        // Build DualSectionPlan on Dec 29 (today): all 3 unfinished formalTodos must carry over intact & deduped from recommendations
+        let planDec29 = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [mhPromo, mhOther],
+                triageState: carryStore.loadState(),
+                manualMorningPlannerRequest: true,
+                now: dayDec29,
+                timeZone: tz
+            )
+        )
+        let formalIDsDec29 = planDec29.formalTodos.map { $0.taskID ?? $0.id }
+        let recIDsDec29 = planDec29.recommendedCandidates.map { $0.taskID ?? $0.id }
+        let yestCustomDec29 = planDec29.formalTodos.first(where: { $0.id == yestCustom.id })
+        let promoDec29 = planDec29.formalTodos.first(where: { $0.taskID == "mh-carry-promo" })
+        check("Unfinished custom (9d & 1d old) and promoted formalTodos automatically carry over to today, exempt from TTL decay, and stay deduped from recommendations",
+              formalIDsDec29 == [oldCustom.id, yestCustom.id, "mh-carry-promo"]
+              && !recIDsDec29.contains("mh-carry-promo")
+              && !recIDsDec29.contains(oldCustom.id)
+              && !recIDsDec29.contains(yestCustom.id)
+              && recIDsDec29.contains("mh-carry-rec")
+              && !carryStore.loadState().isArchived(oldCustom.id))
+
+        // 14b. Verify original anchor dates are preserved (never mutated) and relative dates dynamically recalculate across days
+        let persistedFormals = carryStore.loadState().formalTodos
+        let persistedYest = persistedFormals.first(where: { $0.id == yestCustom.id })
+        let persistedPromo = persistedFormals.first(where: { $0.id == "mh-carry-promo" })
+        let refreshedAtDec30 = ProactiveCyclePlanner.refreshFormalTodoCandidateForNewDay(yestCustomDec29!, now: dayDec30, timeZone: tz)
+        let refreshedPromoAtDec30 = ProactiveCyclePlanner.refreshFormalTodoCandidateForNewDay(promoDec29!, now: dayDec30, timeZone: tz)
+        check("Cross-day carried-over formalTodos preserve original anchor dates and recalculate relative dates across midnight (Dec 28 '明天' -> Dec 29 '今天（12/29）' -> Dec 30 '昨天（12/29）')",
+              persistedYest?.dayKey == "2026-12-28"
+              && persistedPromo?.dayKey == "2026-12-28"
+              && yestCustomDec29?.sourceDateISO == "2026-12-28"
+              && (yestCustomDec29?.displayTitle?.contains("今天（12/29）") == true)
+              && yestCustomDec29?.title == "明天 20:00 执行灰测切流"
+              && (promoDec29?.formattedCompactLine.contains("今天（12/29）") == true)
+              && (refreshedAtDec30.displayTitle?.contains("昨天（12/29）") == true)
+              && (refreshedPromoAtDec30.formattedCompactLine.contains("昨天（12/29）") == true))
+
+        // 14c. Cross-day reorder works seamlessly across carried-over items and newly added today items
+        let todayCustom = carryStore.addCustomTask(title: "今日新增回归检查", insertAtTop: false, now: dayDec29)!
+        carryStore.reorderFormalTodos([todayCustom.id, "mh-carry-promo", oldCustom.id, yestCustom.id], now: dayDec29)
+        let reorderedIDs = carryStore.loadState().activeFormalTodos(onDayKey: "2026-12-29").map(\.id)
+        check("Reordering formalTodos works seamlessly across carried-over yesterday items and today's new items",
+              reorderedIDs == [todayCustom.id, "mh-carry-promo", oldCustom.id, yestCustom.id])
+
+        // 14d. Completing or archiving a carried-over formalTodo hides it persistently (no rebound on reload),
+        //      and Cmd+Z Undo or restoring from '已完成' puts it back into today's visible formalTodos with original anchor intact
+        _ = carryStore.markCompleted(taskID: yestCustom.id, title: yestCustom.title, now: dayDec29)
+        _ = carryStore.archiveTask(taskID: oldCustom.id, title: oldCustom.title, now: dayDec29)
+        let reloadedCarryStore = TaskTriageStore(fileURL: carryDir.appendingPathComponent("task-triage.json"), timeZone: tz)
+        let planAfterHide = ProactiveCyclePlanner.buildDualSectionPlan(
+            ProactiveCycleEvaluationInput(
+                memoryHubTasks: [mhPromo, mhOther],
+                triageState: reloadedCarryStore.loadState(),
+                manualMorningPlannerRequest: true,
+                now: dayDec29,
+                timeZone: tz
+            )
+        )
+        let hiddenIDs = Set(planAfterHide.formalTodos.map { $0.taskID ?? $0.id })
+        check("Explicitly completing or archiving carried-over formalTodos hides them persistently across reloads with zero rebound",
+              !hiddenIDs.contains(yestCustom.id)
+              && !hiddenIDs.contains(oldCustom.id)
+              && hiddenIDs.contains("mh-carry-promo")
+              && hiddenIDs.contains(todayCustom.id))
+
+        // Undo archive (in-memory LIFO) restores oldCustom into visible list
+        _ = carryStore.undoLastAction(at: dayDec29.addingTimeInterval(120))
+        check("Cmd+Z Undo restores archived carried-over formalTodo back into today's visible formalTodos",
+              carryStore.loadState().activeFormalTodos(onDayKey: "2026-12-29").contains(where: { $0.id == oldCustom.id }))
+
+        // Cross-restart restore of yesterday/today completed formalTodo from '已完成' puts it back with original 2026-12-28 anchor
+        let restoredStore = TaskTriageStore(fileURL: carryDir.appendingPathComponent("task-triage.json"), timeZone: tz)
+        _ = restoredStore.restoreCompletedTask(taskID: yestCustom.id, now: dayDec29.addingTimeInterval(3600))
+        let restoredItem = restoredStore.loadState().activeFormalTodos(onDayKey: "2026-12-29").first(where: { $0.id == yestCustom.id })
+        check("Restoring a completed carried-over formalTodo from '已完成' returns it to today's visible list with original anchor dayKey preserved",
+              restoredItem != nil && restoredItem?.dayKey == "2026-12-28")
+
+        // 14e. Legacy task-triage.json (without sourceDateISO / previousFormalSourceDateISO) carries over & restores cleanly
+        let legacyCrossURL = carryDir.appendingPathComponent("legacy-crossday.json")
+        let legacyCrossJSON = """
+        {
+          "schemaVersion": 2,
+          "updatedAtISO": "2026-12-28T20:00:00+08:00",
+          "completed": {
+            "local:yestdone": {
+              "taskID": "local:yestdone",
+              "title": "昨天误点完成的任务",
+              "reason": "manual",
+              "updatedAtISO": "2026-12-28T19:30:00+08:00",
+              "wasFormalTodo": true,
+              "previousFormalIndex": 0,
+              "previousFormalDayKey": "2026-12-28"
+            }
+          },
+          "snoozed": {},
+          "archived": {},
+          "pinnedIDs": [],
+          "customTasks": [
+            {
+              "id": "local:yestopen",
+              "title": "昨天未完成的旧格式事项",
+              "project": "",
+              "priority": "P1",
+              "nextStep": "",
+              "pinned": false,
+              "createdAtISO": "2026-12-28T11:00:00+08:00",
+              "updatedAtISO": "2026-12-28T11:00:00+08:00"
+            }
+          ],
+          "overrides": {},
+          "lastAdoptedAtByKey": {},
+          "formalTodos": [
+            {
+              "id": "local:yestopen",
+              "title": "昨天未完成的旧格式事项",
+              "project": "",
+              "priority": "P1",
+              "nextStep": "",
+              "source": "custom",
+              "originTaskID": "local:yestopen",
+              "dayKey": "2026-12-28",
+              "addedAtISO": "2026-12-28T11:00:00+08:00",
+              "updatedAtISO": "2026-12-28T11:00:00+08:00"
+            }
+          ]
+        }
+        """
+        try legacyCrossJSON.data(using: .utf8)!.write(to: legacyCrossURL)
+        let legacyCrossStore = TaskTriageStore(fileURL: legacyCrossURL, timeZone: tz)
+        let carriedLegacy = legacyCrossStore.loadState().activeFormalTodos(onDayKey: "2026-12-29")
+        let yestCompletedItems = legacyCrossStore.recentCompletedTasks(now: dayDec29)
+        _ = legacyCrossStore.restoreCompletedTask(taskID: "local:yestdone", now: dayDec29)
+        let afterLegacyRestore = legacyCrossStore.loadState().activeFormalTodos(onDayKey: "2026-12-29")
+        check("Legacy task-triage.json carries over yesterday's unfinished formalTodos to today and restores yesterday's completed item cleanly",
+              carriedLegacy.map(\.id) == ["local:yestopen"]
+              && yestCompletedItems.map(\.id) == ["local:yestdone"]
+              && afterLegacyRestore.map(\.id) == ["local:yestdone", "local:yestopen"]
+              && afterLegacyRestore.first?.dayKey == "2026-12-28")
+    } catch {
+        check("Cross-day carry-over test setup succeeded", false)
+    }
 }

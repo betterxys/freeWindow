@@ -145,6 +145,81 @@ public struct DualSectionPlan: Equatable {
 /// 3. Smart Per-Cycle Proactive Recommendation (only on workspace change, high-priority insert, or missing active task)
 /// 4. Silent auto-continuation when nothing changed (protecting deep flow)
 public enum ProactiveCyclePlanner {
+    /// Resolves visual display fields for a Formal Todo item while keeping the stored `rawTitle` intact.
+    /// Dynamically recalculates relative dates (e.g. yesterday's `明天（12/29）` -> today's `今天（12/29）`)
+    /// anchored to the item's original recording date (`anchorDate`).
+    public static func resolveFormalDisplay(
+        rawTitle: String,
+        anchorDate: Date?,
+        now: Date,
+        timeZone: TimeZone = .current
+    ) -> (displayTitle: String?, displaySummary: String?, shortLabel: String?) {
+        let annotatedTitle: String
+        if let anchor = anchorDate {
+            annotatedTitle = RelativeDateAnnotator.annotate(
+                rawTitle,
+                anchorDate: anchor,
+                now: now,
+                timeZone: timeZone
+            )
+        } else {
+            annotatedTitle = rawTitle
+        }
+
+        let separators = ["：", ": "]
+        for sep in separators {
+            if let range = annotatedTitle.range(of: sep) {
+                let head = String(annotatedTitle[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(annotatedTitle[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !head.isEmpty && CandidateSummaryEngine.displayUnits(head) <= CandidateSummaryEngine.maxTitleUnits {
+                    return (head, tail.isEmpty ? nil : tail, head)
+                }
+            }
+        }
+
+        if annotatedTitle != rawTitle {
+            return (annotatedTitle, nil, nil)
+        }
+        return (nil, nil, nil)
+    }
+
+    /// Pure in-memory refresh of a Formal Todo candidate when the clock crosses midnight (`00:00`),
+    /// recalculating relative dates from its preserved `sourceDateISO` anchor without touching disk or mutating `title`.
+    public static func refreshFormalTodoCandidateForNewDay(
+        _ candidate: IntentionCandidate,
+        now: Date,
+        timeZone: TimeZone = .current
+    ) -> IntentionCandidate {
+        let anchorDate = candidate.resolvedSourceAnchorDate(timeZone: timeZone)
+        let display = resolveFormalDisplay(
+            rawTitle: candidate.title,
+            anchorDate: anchorDate,
+            now: now,
+            timeZone: timeZone
+        )
+        return IntentionCandidate(
+            id: candidate.id,
+            taskID: candidate.taskID,
+            title: candidate.title,
+            shortLabel: display.shortLabel,
+            reason: candidate.reason,
+            nextStep: candidate.nextStep,
+            project: candidate.project,
+            priority: candidate.priority,
+            aliases: candidate.aliases,
+            source: candidate.source,
+            score: candidate.score,
+            priorityTier: candidate.priorityTier,
+            urgencyScore: candidate.urgencyScore,
+            importanceScore: candidate.importanceScore,
+            isFormalTodo: candidate.isFormalTodo,
+            displayTitle: display.displayTitle,
+            displaySummary: display.displaySummary,
+            originalTitle: candidate.originalTitle,
+            sourceDateISO: candidate.sourceDateISO
+        )
+    }
+
     /// Builds the strictly separated Dual-Section Plan:
     /// - Top section (`formalTodos`): ONLY user-added, promoted, or confirmed formal items for today (zero silent auto-backfill).
     /// - Bottom section (`recommendedCandidates`): Importance × Urgency ranked recommendations strictly excluding
@@ -226,23 +301,9 @@ public enum ProactiveCyclePlanner {
             )
         }
 
-        /// For user-owned Formal Todos, preserve user-written titles intact, and split `短标题：短介绍`
-        /// into consistent two-part visual styling whenever the prefix is <= 5 visual units.
-        func parseFormalDisplayParts(_ title: String) -> (displayTitle: String?, displaySummary: String?) {
-            let separators = ["：", ": "]
-            for sep in separators {
-                if let range = title.range(of: sep) {
-                    let head = String(title[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let tail = String(title[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !head.isEmpty && CandidateSummaryEngine.displayUnits(head) <= CandidateSummaryEngine.maxTitleUnits {
-                        return (head, tail.isEmpty ? nil : tail)
-                    }
-                }
-            }
-            return (nil, nil)
-        }
+        /// Helper moved to `ProactiveCyclePlanner.resolveFormalDisplay` so both planner and midnight in-memory refresh share identical logic.
 
-        // 1. Top Section: Formal Today's Checklist (finite, user-owned, zero silent auto-backfill)
+        // 1. Top Section: Formal Today's Checklist (finite, user-owned, automatically carried over across days until completed/archived)
         let activeFormalItems = input.triageState.activeFormalTodos(onDayKey: todayKey)
         let formalTodos: [IntentionCandidate] = activeFormalItems.enumerated().map { idx, item in
             let key = TaskTriageState.normalizeKey(item.originTaskID ?? item.id)
@@ -253,14 +314,25 @@ public enum ProactiveCyclePlanner {
             let priority = item.priority.isEmpty ? matchedRaw?.priority : item.priority
             let source: IntentionCandidateSource = item.source == "custom" ? .custom : .memoryHub
             let origTitle = item.originalTitle ?? (matchedRaw?.title != title ? matchedRaw?.title : nil)
-            let parts = parseFormalDisplayParts(title)
+            let anchorDate = item.resolvedAnchorDate(timeZone: input.timeZone)
+                ?? matchedRaw?.resolvedAnchorDate(timeZone: input.timeZone)
+            let anchorDayISO = item.resolvedAnchorDayKey(timeZone: input.timeZone)
+                ?? matchedRaw?.resolvedAnchorDayKey(timeZone: input.timeZone)
+                ?? (item.dayKey.isEmpty ? nil : item.dayKey)
+            let display = Self.resolveFormalDisplay(
+                rawTitle: title,
+                anchorDate: anchorDate,
+                now: input.now,
+                timeZone: input.timeZone
+            )
             var aliasSet = Set([title] + (matchedRaw?.aliases ?? []))
             if let origTitle, !origTitle.isEmpty { aliasSet.insert(origTitle) }
+            if let dt = display.displayTitle, !dt.isEmpty { aliasSet.insert(dt) }
             return IntentionCandidate(
                 id: item.id,
                 taskID: item.originTaskID ?? item.id,
                 title: title,
-                shortLabel: parts.displayTitle,
+                shortLabel: display.shortLabel,
                 reason: item.source == "custom" ? "自建事项" : "今日清单",
                 nextStep: nextStep,
                 project: project,
@@ -269,9 +341,10 @@ public enum ProactiveCyclePlanner {
                 source: source,
                 score: 200.0 - Double(idx),
                 isFormalTodo: true,
-                displayTitle: parts.displayTitle,
-                displaySummary: parts.displaySummary,
-                originalTitle: origTitle
+                displayTitle: display.displayTitle,
+                displaySummary: display.displaySummary,
+                originalTitle: origTitle,
+                sourceDateISO: anchorDayISO
             )
         }
 

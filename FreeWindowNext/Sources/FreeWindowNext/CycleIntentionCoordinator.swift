@@ -37,6 +37,7 @@ final class CycleIntentionCoordinator {
     private var cachedSnapshotDayKey: String?
     private var asyncRefreshGeneration: UInt64 = 0
     private var prebuiltPresentationSnapshot: (snapshot: TaskBoardCachedSnapshot, highPriorityIDs: [String])?
+    private var dayChangedObserver: NSObjectProtocol?
 
     var configProvider: () -> AppConfig = { AppConfig() }
     var fallbackTaskTagProvider: () -> String = { "常规专注" }
@@ -73,6 +74,29 @@ final class CycleIntentionCoordinator {
         self.overlayController = CycleIntentionOverlayController()
 
         wireOverlayCallbacks()
+        dayChangedObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleCalendarDayChanged()
+        }
+    }
+
+    deinit {
+        if let observer = dayChangedObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Seamlessly carries over all unfinished Formal Todos across midnight (00:00), recalculating relative dates
+    /// from each task's preserved anchor date and refreshing background/visible snapshots without dropping items.
+    private func handleCalendarDayChanged(nowDate: Date = Date()) {
+        if overlayController.isVisible {
+            refreshVisibleOverlay(nowDate: nowDate)
+        } else {
+            prewarmSnapshotInBackground(nowDate: nowDate)
+        }
     }
 
     var isEnabled: Bool { stateMachine.config.enabled }
@@ -544,9 +568,14 @@ final class CycleIntentionCoordinator {
 
         if let cached = cachedSnapshot {
             let todayKey = MemoryHubFreshness.dayKey(for: nowDate)
+            let freshFormalTodos: [IntentionCandidate]
             let freshRecommended: [IntentionCandidate]
             if cachedSnapshotDayKey != todayKey {
-                // Midnight crossed since snapshot was cached: re-annotate relative dates purely in memory (< 0.5 ms).
+                // Midnight crossed since snapshot was cached: carry over all unfinished formal todos and
+                // re-annotate relative dates purely in memory (< 0.5 ms) from each item's original anchor date.
+                freshFormalTodos = cached.formalTodos.map { cand in
+                    ProactiveCyclePlanner.refreshFormalTodoCandidateForNewDay(cand, now: nowDate)
+                }
                 freshRecommended = cached.recommendedCandidates.map { cand in
                     let base = summaryCacheStore.lookupInMemoryOnly(hash: cand.summaryCacheKey, now: nowDate)
                         ?? CandidateSummaryEngine.summarizeDeterministic(
@@ -562,10 +591,11 @@ final class CycleIntentionCoordinator {
                     return cand.withCompactSummary(annotated)
                 }
             } else {
+                freshFormalTodos = cached.formalTodos
                 freshRecommended = cached.recommendedCandidates
             }
             let snapshot = TaskBoardCachedSnapshot(
-                formalTodos: cached.formalTodos,
+                formalTodos: freshFormalTodos,
                 recommendedCandidates: freshRecommended,
                 defaultVisibleRecommendedCount: defaultVisible,
                 pinnedIDs: cached.pinnedIDs,

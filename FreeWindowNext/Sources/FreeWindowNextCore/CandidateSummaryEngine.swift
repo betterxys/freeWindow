@@ -1094,7 +1094,7 @@ public enum RelativeDateAnnotator {
         options: []
     )
     private static let immediateParenDateRegex = try! NSRegularExpression(
-        pattern: #"^\s*[（(]\s*\d{1,2}\s*[/\-月]\s*\d{1,2}日?\s*[）)]"#,
+        pattern: #"^\s*[（(]\s*(\d{1,2})\s*[/\-月]\s*(\d{1,2})日?\s*[）)]"#,
         options: []
     )
 
@@ -1123,28 +1123,43 @@ public enum RelativeDateAnnotator {
             let word = String(result[range])
             guard let kind = classifyToken(word) else { continue }
 
-            // Guard: if immediately followed by a parenthesized date like `明天（12/29）` or `明天(12/29)`, skip.
-            let trailingText = String(result[range.upperBound...])
-            let trailingNS = trailingText as NSString
-            if immediateParenDateRegex.firstMatch(in: trailingText, range: NSRange(location: 0, length: trailingNS.length)) != nil {
-                continue
-            }
-
             guard let targetDay = resolveTargetDay(kind: kind, anchorDay: anchorDay, calendar: cal) else {
                 continue
             }
             let targetComps = cal.dateComponents([.month, .day], from: targetDay)
             guard let month = targetComps.month, let day = targetComps.day else { continue }
 
+            // Check whether immediately followed by a parenthesized date like `明天（12/29）` or `明天(12/29)`.
+            let trailingText = String(result[range.upperBound...])
+            let trailingNS = trailingText as NSString
+            var replaceRange = range
+            var effectiveTrailing = trailingText
+            var matchedImmediateParen = false
+            if let parenMatch = immediateParenDateRegex.firstMatch(in: trailingText, range: NSRange(location: 0, length: trailingNS.length)) {
+                matchedImmediateParen = true
+                let pMonth = Int(trailingNS.substring(with: parenMatch.range(at: 1)))
+                let pDay = Int(trailingNS.substring(with: parenMatch.range(at: 2)))
+                // Same-day viewing or mismatched manual date -> keep verbatim (idempotent, anti-duplication).
+                guard nowDay != anchorDay, pMonth == month, pDay == day else {
+                    continue
+                }
+                // Cross-day refresh: replace the entire `明天（12/29）` token with the recalculated view (`今天（12/29）`).
+                let combinedNSRange = NSRange(location: match.range.location, length: match.range.length + parenMatch.range.length)
+                guard let combinedRange = Range(combinedNSRange, in: result) else { continue }
+                replaceRange = combinedRange
+                effectiveTrailing = String(result[combinedRange.upperBound...])
+            }
+
             // Guard: if the text already contains this exact explicit date (`12/29`, `12-29`, `12月29日`), do not duplicate.
-            if textAlreadyContainsExplicitDate(result, month: month, day: day) {
+            if !matchedImmediateParen && textAlreadyContainsExplicitDate(result, month: month, day: day) {
                 continue
             }
 
             let daysFromNow = cal.dateComponents([.day], from: nowDay, to: targetDay).day ?? 0
+            let effectiveTrailingNS = effectiveTrailing as NSString
             let hasClockRightAfter = explicitClockAfterRegex.firstMatch(
-                in: trailingText,
-                range: NSRange(location: 0, length: trailingNS.length)
+                in: effectiveTrailing,
+                range: NSRange(location: 0, length: effectiveTrailingNS.length)
             ) != nil
 
             let replacement = renderAnnotatedToken(
@@ -1159,7 +1174,7 @@ public enum RelativeDateAnnotator {
                 hasClockRightAfter: hasClockRightAfter,
                 calendar: cal
             )
-            result.replaceSubrange(range, with: replacement)
+            result.replaceSubrange(replaceRange, with: replacement)
         }
         return result
     }
