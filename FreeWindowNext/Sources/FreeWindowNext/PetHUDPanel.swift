@@ -58,30 +58,17 @@ final class PetHUDModel: ObservableObject {
     @Published var restoredMiniWindowsConverged: Bool = false
     @Published var presentationDecision: SnoopyPetPresentationDecision = SnoopyPetStateResolver.resolve(SnoopyPetSignalSnapshot())
 
+    var dialPalette: SnoopyWatchDialPalette {
+        SnoopyWatchDialTheme.resolve(
+            mood: mood.coreKind,
+            isInFlowGrace: isInFlowGrace,
+            spriteState: spriteState,
+            isSubtleDriftHint: presentationDecision.isSubtleDriftHint
+        )
+    }
+
     var accentColor: Color {
-        if presentationDecision.isSubtleDriftHint {
-            return Color(red: 0.96, green: 0.72, blue: 0.28)
-        }
-        switch spriteState {
-        case .focused:
-            return Color(red: 0.24, green: 0.86, blue: 0.65)
-        case .flow:
-            return Color(red: 0.28, green: 0.82, blue: 0.95)
-        case .scattered:
-            return Color(red: 0.36, green: 0.72, blue: 1.0)
-        case .restored:
-            return Color(red: 0.32, green: 0.88, blue: 0.62)
-        case .posture:
-            return Color(red: 0.98, green: 0.42, blue: 0.44)
-        case .warning:
-            return Color(red: 0.99, green: 0.56, blue: 0.22)
-        case .breaking:
-            return Color(red: 0.48, green: 0.70, blue: 0.98)
-        case .drag:
-            return Color(red: 0.96, green: 0.74, blue: 0.32)
-        case .pet:
-            return Color(red: 0.98, green: 0.44, blue: 0.58)
-        }
+        dialPalette.badgeStrokeColor.swiftUIColor
     }
 
     func makeHoverContent() -> PetHUDHoverContent {
@@ -158,10 +145,55 @@ private struct MiniFloatingWindowTile: View {
     }
 }
 
-/// Frameless transparent Snoopy character stage with grounded shadow, subtle state FX, and ultra-light timer pill.
+private extension SnoopyWatchDialRGB {
+    var swiftUIColor: Color {
+        Color(red: red, green: green, blue: blue)
+    }
+}
+
+/// Classic remaining-time pie sector starting from 12 o'clock (-90 deg) and sweeping clockwise.
+private struct WatchDialPieSectorShape: Shape {
+    var fraction: Double
+
+    func path(in rect: CGRect) -> Path {
+        let clamped = SnoopyWatchDialGeometry.clampedFraction(fraction)
+        var path = Path()
+        guard SnoopyWatchDialGeometry.hasVisibleSector(remainingFraction: clamped) else {
+            return path
+        }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2.0
+        if SnoopyWatchDialGeometry.isFullCircle(remainingFraction: clamped) {
+            path.addEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+            return path
+        }
+        let startDeg = SnoopyWatchDialGeometry.startAngleDegrees
+        let endDeg = SnoopyWatchDialGeometry.sectorEndAngleDegrees(remainingFraction: clamped)
+        path.move(to: center)
+        // In SwiftUI screen coordinates (y downward), clockwise: false sweeps visually clockwise (12 -> 3 -> 6 -> 9).
+        path.addArc(
+            center: center,
+            radius: radius,
+            startAngle: .degrees(startDeg),
+            endAngle: .degrees(endDeg),
+            clockwise: false
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Scheme A ("史努比漫画表盘"): cream comic watch dial + 12 crisp hour ticks + classic remaining pie sector
+/// + Retina Snoopy seated in the lower-middle dial with subtle depth breakout + 6-o'clock embedded countdown badge.
 private struct SnoopyPetStageView: View {
     @ObservedObject var model: PetHUDModel
     let spriteCache: SnoopySpriteCache
+
+    private static let hourTicks: [SnoopyWatchDialTickMark] = SnoopyWatchDialGeometry.twelveHourTicks(
+        centerX: Double(SnoopyPetPanelLayout.watchDialDiameter / 2.0),
+        centerY: Double(SnoopyPetPanelLayout.watchDialDiameter / 2.0),
+        ringRadius: Double(SnoopyPetPanelLayout.watchTickRingRadius)
+    )
 
     private var currentFrameImage: NSImage? {
         let decision = model.presentationDecision
@@ -177,7 +209,7 @@ private struct SnoopyPetStageView: View {
     }
 
     private var progressFraction: Double {
-        max(0.0, min(1.0, model.remainingFraction))
+        SnoopyWatchDialGeometry.clampedFraction(model.remainingFraction)
     }
 
     private var phaseAngle: Double {
@@ -186,72 +218,115 @@ private struct SnoopyPetStageView: View {
 
     var body: some View {
         let decision = model.presentationDecision
-        let accent = model.accentColor
+        let palette = model.dialPalette
+        let sectorColor = palette.sectorColor.swiftUIColor
+        let badgeStroke = palette.badgeStrokeColor.swiftUIColor
+        let dialCenter = CGPoint(x: SnoopyPetPanelLayout.watchDialCenterX, y: SnoopyPetPanelLayout.watchDialCenterY)
+        let spriteY = SnoopyPetPanelLayout.spriteCenterY(for: model.spriteState) + (model.isDraggingVisual ? -5 : 0)
 
-        VStack(spacing: SnoopyPetPanelLayout.stageToPillSpacing) {
-            ZStack {
-                // Soft ground contact shadow for crisp separation on both pure-white and dark wallpapers
-                Ellipse()
-                    .fill(Color.black.opacity(model.isDraggingVisual ? 0.12 : 0.24))
+        ZStack {
+            // 1. Cream comic watch dial + classic pie countdown + 12 crisp hour dots
+            watchDialFaceView(sectorColor: sectorColor)
+                .position(dialCenter)
+
+            // 2. High-DPI Retina Snoopy sprite seated inside lower-middle dial with subtle ear breakout depth
+            if let img = currentFrameImage {
+                Image(nsImage: img)
+                    .interpolation(.high)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
                     .frame(
-                        width: model.isDraggingVisual ? 44 : 64,
-                        height: model.isDraggingVisual ? 8 : 11
+                        width: SnoopyPetPanelLayout.spriteRenderSize,
+                        height: SnoopyPetPanelLayout.spriteRenderSize
                     )
-                    .blur(radius: model.isDraggingVisual ? 5.0 : 3.2)
-                    .offset(y: 41)
-
-                // Scattered orbiting mini-windows OR tidy 2x2 converged grid on restore celebration
-                if decision.showScatteredMiniWindows || decision.showConvergedMiniWindows {
-                    miniWindowsOverlay(
-                        converged: decision.showConvergedMiniWindows && model.restoredMiniWindowsConverged,
-                        accent: accent
-                    )
-                }
-
-                // High-DPI Retina Snoopy sprite frame (zero runtime disk I/O)
-                if let img = currentFrameImage {
-                    Image(nsImage: img)
-                        .interpolation(.high)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(
-                            width: SnoopyPetPanelLayout.spriteRenderSize,
-                            height: SnoopyPetPanelLayout.spriteRenderSize
-                        )
-                        // Dual soft ambient halo + crisp drop shadow keeps white fur crisp on pure-white backgrounds
-                        .shadow(color: Color.black.opacity(0.20), radius: 2.2, x: 0, y: 1.2)
-                        .offset(y: model.isDraggingVisual ? -5 : 0)
-                } else {
-                    Image(systemName: "pawprint.fill")
-                        .font(.system(size: 38))
-                        .foregroundColor(accent)
-                }
-
-                // Tap-dance musical notes (♪ ♫) during 2.5s restored celebration
-                if decision.showRestoredNotes {
-                    restoredMusicNotesOverlay(accent: accent)
-                }
-
-                // Gentle drifting Zzz while sleeping on the red doghouse roof
-                if decision.showSleepZzz {
-                    sleepZzzOverlay()
-                }
-
-                // Rising heart FX when user pets Snoopy
-                if decision.showPetHeart {
-                    petHeartOverlay()
-                }
+                    .shadow(color: Color.black.opacity(0.16), radius: 1.6, x: 0, y: 1.0)
+                    .position(x: dialCenter.x, y: spriteY)
+            } else {
+                Image(systemName: "pawprint.fill")
+                    .font(.system(size: 36))
+                    .foregroundColor(sectorColor)
+                    .position(x: dialCenter.x, y: spriteY)
             }
-            .frame(width: SnoopyPetPanelLayout.stageWidth, height: SnoopyPetPanelLayout.stageHeight)
-            .help(model.canonicalTaskTitle ?? model.taskTag)
 
-            // Ultra-light, non-intrusive translucent timer pill + hairline progress bar beneath Snoopy's paws
-            timerPillView(accent: accent, decision: decision)
+            // 3. Scattered orbiting mini-windows OR tidy 2x2 converged grid on restore celebration
+            if decision.showScatteredMiniWindows || decision.showConvergedMiniWindows {
+                miniWindowsOverlay(
+                    converged: decision.showConvergedMiniWindows && model.restoredMiniWindowsConverged,
+                    accent: badgeStroke
+                )
+                .position(dialCenter)
+            }
+
+            // 4. Tap-dance musical notes (♪ ♫) during 2.5s restored celebration
+            if decision.showRestoredNotes {
+                restoredMusicNotesOverlay(accent: badgeStroke)
+                    .position(dialCenter)
+            }
+
+            // 5. Gentle drifting Zzz during active breaks
+            if decision.showSleepZzz {
+                sleepZzzOverlay()
+                    .position(dialCenter)
+            }
+
+            // 6. Rising heart FX when user pets Snoopy
+            if decision.showPetHeart {
+                petHeartOverlay()
+                    .position(dialCenter)
+            }
+
+            // 7. Compact high-contrast 6-o'clock embedded countdown badge
+            countdownBadgeView(strokeColor: badgeStroke, decision: decision)
+                .position(x: dialCenter.x, y: SnoopyPetPanelLayout.timerBadgeCenterY)
         }
-        .frame(
-            width: SnoopyPetPanelLayout.stageWidth,
-            height: SnoopyPetPanelLayout.stageHeight + SnoopyPetPanelLayout.stageToPillSpacing + SnoopyPetPanelLayout.timerPillHeight
-        )
+        .frame(width: SnoopyPetPanelLayout.stageWidth, height: SnoopyPetPanelLayout.stageHeight)
+        .help(model.canonicalTaskTitle ?? model.taskTag)
+    }
+
+    @ViewBuilder
+    private func watchDialFaceView(sectorColor: Color) -> some View {
+        let dialSize = SnoopyPetPanelLayout.watchDialDiameter
+        let pieSize = SnoopyPetPanelLayout.watchPieDiameter
+        let faceColor = SnoopyWatchDialTheme.dialCreamFace.swiftUIColor
+        let trackColor = SnoopyWatchDialTheme.dialPieTrack.swiftUIColor
+        let inkColor = SnoopyWatchDialTheme.dialInkBlack.swiftUIColor
+
+        ZStack {
+            // Outer cream comic bezel with subtle bright halo (crisp on dark wallpapers) + soft drop shadow (crisp on light wallpapers)
+            Circle()
+                .fill(faceColor)
+                .frame(width: dialSize, height: dialSize)
+                .shadow(color: Color.white.opacity(0.28), radius: 2.2, x: 0, y: 0)
+                .shadow(color: Color.black.opacity(model.isDraggingVisual ? 0.34 : 0.24), radius: model.isDraggingVisual ? 7.0 : 4.8, x: 0, y: model.isDraggingVisual ? 4.5 : 2.2)
+
+            // Inner classic pie track + clockwise remaining sector from 12 o'clock
+            Circle()
+                .fill(trackColor)
+                .frame(width: pieSize, height: pieSize)
+
+            WatchDialPieSectorShape(fraction: progressFraction)
+                .fill(sectorColor)
+                .frame(width: pieSize, height: pieSize)
+
+            // Inner pie ink outline
+            Circle()
+                .stroke(inkColor, lineWidth: SnoopyPetPanelLayout.watchInnerStrokeWidth)
+                .frame(width: pieSize, height: pieSize)
+
+            // 12 crisp comic hour tick dots (12 / 3 / 6 / 9 emphasized)
+            ForEach(Self.hourTicks, id: \.index) { tick in
+                Circle()
+                    .fill(inkColor)
+                    .frame(width: CGFloat(tick.radius * 2.0), height: CGFloat(tick.radius * 2.0))
+                    .position(x: CGFloat(tick.x), y: CGFloat(tick.y))
+            }
+
+            // Bold outer comic ink outline
+            Circle()
+                .stroke(inkColor, lineWidth: SnoopyPetPanelLayout.watchOuterStrokeWidth)
+                .frame(width: dialSize, height: dialSize)
+        }
+        .frame(width: dialSize, height: dialSize)
     }
 
     @ViewBuilder
@@ -259,18 +334,18 @@ private struct SnoopyPetStageView: View {
         let wobble = sin(phaseAngle)
         let wobbleCos = cos(phaseAngle)
 
-        // 4 scattered coordinates around Snoopy -> neatly snapped 2x2 grid on restore
+        // 4 scattered coordinates orbiting outside the watch bezel -> neatly snapped 2x2 grid on restore
         let scatteredOffsets: [(CGFloat, CGFloat, Double)] = [
-            (-52 + CGFloat(wobble * 3.0), -26 + CGFloat(wobbleCos * 2.5), -11 + wobble * 4),
-            (51 + CGFloat(wobbleCos * 3.0), -28 - CGFloat(wobble * 2.5), 10 - wobble * 4),
-            (-53 - CGFloat(wobbleCos * 2.5), 16 + CGFloat(wobble * 2.5), 8 + wobbleCos * 4),
-            (52 + CGFloat(wobble * 2.5), 18 - CGFloat(wobbleCos * 2.5), -9 - wobbleCos * 4)
+            (-64 + CGFloat(wobble * 2.5), -32 + CGFloat(wobbleCos * 2.2), -11 + wobble * 4),
+            (64 + CGFloat(wobbleCos * 2.5), -34 - CGFloat(wobble * 2.2), 10 - wobble * 4),
+            (-65 - CGFloat(wobbleCos * 2.2), 20 + CGFloat(wobble * 2.2), 8 + wobbleCos * 4),
+            (65 + CGFloat(wobble * 2.2), 22 - CGFloat(wobbleCos * 2.2), -9 - wobbleCos * 4)
         ]
         let convergedOffsets: [(CGFloat, CGFloat, Double)] = [
-            (31, -39, 0),
-            (55, -39, 0),
-            (31, -21, 0),
-            (55, -21, 0)
+            (36, -48, 0),
+            (60, -48, 0),
+            (36, -30, 0),
+            (60, -30, 0)
         ]
 
         ZStack {
@@ -278,9 +353,9 @@ private struct SnoopyPetStageView: View {
                 let target = converged ? convergedOffsets[idx] : scatteredOffsets[idx]
                 MiniFloatingWindowTile(accent: accent)
                     .rotationEffect(.degrees(target.2))
-                    .scaleEffect(converged ? 0.84 : 1.0)
+                    .scaleEffect(converged ? 0.84 : 0.96)
                     .offset(x: target.0, y: target.1)
-                    .opacity(converged ? 0.92 : 0.96)
+                    .opacity(converged ? 0.94 : 0.98)
                     .animation(.spring(response: 0.42, dampingFraction: 0.78), value: converged)
             }
         }
@@ -289,21 +364,21 @@ private struct SnoopyPetStageView: View {
     @ViewBuilder
     private func restoredMusicNotesOverlay(accent: Color) -> some View {
         let step = model.fxTick % 4
-        let liftA = CGFloat(step) * 3.2
-        let liftB = CGFloat((step + 2) % 4) * 3.2
+        let liftA = CGFloat(step) * 2.6
+        let liftB = CGFloat((step + 2) % 4) * 2.6
         ZStack {
             Text("♪")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(accent)
                 .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
-                .offset(x: -44 + CGFloat(step % 2 == 0 ? -2 : 2), y: -26 - liftA)
+                .offset(x: -54 + CGFloat(step % 2 == 0 ? -2 : 2), y: -40 - liftA)
                 .opacity(step == 3 ? 0.55 : 0.96)
 
             Text("♫")
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(Color(red: 1.0, green: 0.82, blue: 0.30))
                 .shadow(color: Color.black.opacity(0.45), radius: 2, y: 1)
-                .offset(x: 42 + CGFloat(step % 2 == 0 ? 2 : -2), y: -22 - liftB)
+                .offset(x: 52 + CGFloat(step % 2 == 0 ? 2 : -2), y: -36 - liftB)
                 .opacity((step + 2) % 4 == 3 ? 0.55 : 0.96)
         }
     }
@@ -311,20 +386,20 @@ private struct SnoopyPetStageView: View {
     @ViewBuilder
     private func sleepZzzOverlay() -> some View {
         let step = model.fxTick % 4
-        let drift = CGFloat(step) * 2.8
+        let drift = CGFloat(step) * 2.4
         ZStack {
             Text("z")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
                 .foregroundColor(Color(red: 0.78, green: 0.88, blue: 1.0))
                 .shadow(color: Color.black.opacity(0.55), radius: 2, y: 1)
-                .offset(x: 24 + drift * 0.4, y: -28 - drift * 0.7)
-                .opacity(0.75)
+                .offset(x: 34 + drift * 0.4, y: -40 - drift * 0.6)
+                .opacity(0.78)
 
             Text("Z")
                 .font(.system(size: 13, weight: .heavy, design: .rounded))
                 .foregroundColor(Color.white.opacity(0.95))
                 .shadow(color: Color.black.opacity(0.55), radius: 2, y: 1)
-                .offset(x: 34 + drift * 0.6, y: -38 - drift)
+                .offset(x: 44 + drift * 0.6, y: -50 - drift * 0.8)
                 .opacity(step == 3 ? 0.45 : 0.92)
         }
     }
@@ -332,7 +407,7 @@ private struct SnoopyPetStageView: View {
     @ViewBuilder
     private func petHeartOverlay() -> some View {
         let step = model.fxTick % 4
-        let lift = CGFloat(step) * 4.0
+        let lift = CGFloat(step) * 3.2
         ZStack {
             if let heart = spriteCache.heartImage {
                 Image(nsImage: heart)
@@ -341,7 +416,7 @@ private struct SnoopyPetStageView: View {
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 24, height: 24)
                     .shadow(color: Color.black.opacity(0.28), radius: 2, y: 1)
-                    .offset(x: 26, y: -30 - lift)
+                    .offset(x: 38, y: -42 - lift)
                     .scaleEffect(1.0 + CGFloat(step % 2) * 0.08)
 
                 Image(nsImage: heart)
@@ -349,60 +424,41 @@ private struct SnoopyPetStageView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 15, height: 15)
-                    .opacity(0.86)
-                    .offset(x: -26, y: -24 - lift * 0.75)
+                    .opacity(0.88)
+                    .offset(x: -38, y: -36 - lift * 0.75)
             } else {
                 Image(systemName: "heart.fill")
                     .font(.system(size: 14))
                     .foregroundColor(Color(red: 0.98, green: 0.36, blue: 0.48))
-                    .offset(x: 24, y: -32 - lift)
+                    .offset(x: 36, y: -42 - lift)
             }
         }
     }
 
     @ViewBuilder
-    private func timerPillView(accent: Color, decision: SnoopyPetPresentationDecision) -> some View {
-        let pillWidth: CGFloat = model.isAwaitingIntention ? 98 : 82
-        VStack(spacing: 2) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(accent)
-                    .frame(width: 5.5, height: 5.5)
-                    .opacity(decision.isSubtleDriftHint ? (model.fxTick % 2 == 0 ? 1.0 : 0.40) : 1.0)
+    private func countdownBadgeView(strokeColor: Color, decision: SnoopyPetPresentationDecision) -> some View {
+        let badgeWidth = model.isAwaitingIntention
+            ? SnoopyPetPanelLayout.timerBadgeAwaitingWidth
+            : SnoopyPetPanelLayout.timerBadgeWidth
+        let fontSize: CGFloat = model.isAwaitingIntention ? 14.5 : 17.5
 
-                Text(timerDisplayText)
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.95))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: true)
-            }
-
-            // Ultra-thin 2pt progress bar tucked neatly at the bottom of the pill
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.white.opacity(0.16))
-                    Capsule()
-                        .fill(accent.opacity(0.92))
-                        .frame(width: max(2, geo.size.width * CGFloat(progressFraction)))
-                }
-            }
-            .frame(height: 2)
-            .padding(.horizontal, 7)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .frame(width: pillWidth, height: SnoopyPetPanelLayout.timerPillHeight)
-        .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.74))
-        .clipShape(Capsule())
-        .overlay(
-            Capsule()
-                .stroke(
-                    decision.isSubtleDriftHint ? accent.opacity(0.72) : Color.white.opacity(0.22),
-                    lineWidth: decision.isSubtleDriftHint ? 0.9 : 0.65
-                )
-        )
-        .shadow(color: Color.black.opacity(0.26), radius: 3, y: 1)
+        Text(timerDisplayText)
+            .font(.system(size: fontSize, weight: .heavy, design: .monospaced))
+            .monospacedDigit()
+            .foregroundColor(.white)
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
+            .frame(width: badgeWidth, height: SnoopyPetPanelLayout.timerBadgeHeight, alignment: .center)
+            .background(SnoopyWatchDialTheme.badgeBackground.swiftUIColor.opacity(0.96))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(
+                        strokeColor.opacity(decision.isSubtleDriftHint ? (model.fxTick % 2 == 0 ? 1.0 : 0.55) : 0.98),
+                        lineWidth: SnoopyPetPanelLayout.timerBadgeStrokeWidth
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.32), radius: 4, x: 0, y: 2)
     }
 }
 

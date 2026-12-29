@@ -119,7 +119,50 @@ func runSnoopyPetTests() {
           && hiddenScattered.shouldAnimate && !hiddenScattered.shouldRunAnimationTimer
           && lockedWarning.shouldAnimate && !lockedWarning.shouldRunAnimationTimer)
 
-    // 6. Strict fixed-dimension panel geometry (animation frames never resize NSWindow)
+    // 7. Scheme-A comic watch dial pie-sector geometry & 12-hour tick marks
+    let ticks = SnoopyWatchDialGeometry.twelveHourTicks(
+        centerX: Double(SnoopyPetPanelLayout.watchDialDiameter / 2.0),
+        centerY: Double(SnoopyPetPanelLayout.watchDialDiameter / 2.0),
+        ringRadius: Double(SnoopyPetPanelLayout.watchTickRingRadius)
+    )
+    let majorTickIndices = ticks.filter(\.isMajor).map(\.index)
+    let dialRadius = Double(SnoopyPetPanelLayout.watchDialDiameter / 2.0)
+    let pieRadius = Double(SnoopyPetPanelLayout.watchPieDiameter / 2.0)
+    check("Watch dial pie-sector geometry clamps safely, sweeps clockwise from 12 o'clock, and places 12 ticks cleanly in the cream bezel",
+          SnoopyWatchDialGeometry.clampedFraction(1.25) == 1.0
+          && SnoopyWatchDialGeometry.clampedFraction(-0.2) == 0.0
+          && SnoopyWatchDialGeometry.clampedFraction(.nan) == 0.0
+          && abs(SnoopyWatchDialGeometry.sectorSweepDegrees(remainingFraction: 0.85) - 306.0) < 0.001
+          && abs(SnoopyWatchDialGeometry.sectorSweepDegrees(remainingFraction: 0.25) - 90.0) < 0.001
+          && abs(SnoopyWatchDialGeometry.sectorEndAngleDegrees(remainingFraction: 0.25) - 0.0) < 0.001
+          && SnoopyWatchDialGeometry.isFullCircle(remainingFraction: 1.0)
+          && !SnoopyWatchDialGeometry.isFullCircle(remainingFraction: 0.85)
+          && SnoopyWatchDialGeometry.hasVisibleSector(remainingFraction: 0.03)
+          && !SnoopyWatchDialGeometry.hasVisibleSector(remainingFraction: 0.0)
+          && ticks.count == 12
+          && majorTickIndices == [0, 3, 6, 9]
+          && Double(SnoopyPetPanelLayout.watchTickRingRadius) > pieRadius
+          && Double(SnoopyPetPanelLayout.watchTickRingRadius) < dialRadius)
+
+    // 8. Scheme-A comic watch dial status color semantics
+    let focusPalette = SnoopyWatchDialTheme.resolve(mood: .focused, isInFlowGrace: false, spriteState: .focused, isSubtleDriftHint: false)
+    let warningPalette = SnoopyWatchDialTheme.resolve(mood: .warning15s, isInFlowGrace: false, spriteState: .warning, isSubtleDriftHint: false)
+    let flowPalette = SnoopyWatchDialTheme.resolve(mood: .focused, isInFlowGrace: true, spriteState: .flow, isSubtleDriftHint: false)
+    let breakingPalette = SnoopyWatchDialTheme.resolve(mood: .breaking, isInFlowGrace: false, spriteState: .breaking, isSubtleDriftHint: false)
+    let posturePalette = SnoopyWatchDialTheme.resolve(mood: .postureAlert, isInFlowGrace: false, spriteState: .posture, isSubtleDriftHint: false)
+    let bufferPalette = SnoopyWatchDialTheme.resolve(mood: .postBreakBuffer, isInFlowGrace: false, spriteState: .flow, isSubtleDriftHint: false)
+    let awayPalette = SnoopyWatchDialTheme.resolve(mood: .awayPaused, isInFlowGrace: false, spriteState: .breaking, isSubtleDriftHint: false)
+    let petDuringFocus = SnoopyWatchDialTheme.resolve(mood: .focused, isInFlowGrace: false, spriteState: .pet, isSubtleDriftHint: false)
+    check("Watch dial palette distinguishes focus (emerald), warning (amber), flow & breaking (sky blue), posture (coral), neutral buffer/paused, and keeps sector steady during pet",
+          focusPalette.tone == .focusEmerald && focusPalette.sectorColor == SnoopyWatchDialTheme.emerald && focusPalette.badgeStrokeColor == SnoopyWatchDialTheme.emerald
+          && warningPalette.tone == .warningAmber && warningPalette.sectorColor == SnoopyWatchDialTheme.amber && warningPalette.badgeStrokeColor == SnoopyWatchDialTheme.amber
+          && flowPalette.tone == .flowSkyBlue && flowPalette.sectorColor == SnoopyWatchDialTheme.skyBlue
+          && breakingPalette.tone == .flowSkyBlue && breakingPalette.sectorColor == SnoopyWatchDialTheme.skyBlue
+          && posturePalette.tone == .postureCoral && posturePalette.sectorColor == SnoopyWatchDialTheme.coral
+          && bufferPalette.tone == .neutralBuffer && awayPalette.tone == .pausedSlate
+          && petDuringFocus.tone == .petRose && petDuringFocus.sectorColor == SnoopyWatchDialTheme.emerald && petDuringFocus.badgeStrokeColor == SnoopyWatchDialTheme.petRose)
+
+    // 9. Strict fixed-dimension panel geometry (watch dial + 6-o'clock badge + FX margins never clip or resize NSWindow on frames)
     let compactSize = SnoopyPetPanelLayout.panelSize(hasBubble: false, hasSnooze: false, hasHandoff: false, hasSceneNudge: false)
     let nudgeSize = SnoopyPetPanelLayout.panelSize(hasBubble: false, hasSnooze: false, hasHandoff: false, hasSceneNudge: true)
     let tallSize = SnoopyPetPanelLayout.panelSize(hasBubble: true, hasSnooze: true, hasHandoff: false, hasSceneNudge: false)
@@ -127,15 +170,19 @@ func runSnoopyPetTests() {
         panelWidth: CGFloat(compactSize.width),
         panelHeight: CGFloat(compactSize.height)
     )
-    check("Snoopy panel layout uses strict fixed compact/expanded sizes and non-overlapping upper card threshold",
+    let dialTopY = SnoopyPetPanelLayout.watchDialCenterY - SnoopyPetPanelLayout.watchDialDiameter / 2.0
+    let badgeBottomY = SnoopyPetPanelLayout.timerBadgeCenterY + SnoopyPetPanelLayout.timerBadgeHeight / 2.0
+    check("Snoopy watch dial panel layout uses strict fixed compact/expanded sizes with non-clipping margins and non-overlapping upper card threshold",
           compactSize.width == SnoopyPetPanelLayout.compactPanelWidth
           && compactSize.height == SnoopyPetPanelLayout.compactPanelHeight
           && nudgeSize.width == SnoopyPetPanelLayout.expandedPanelWidth
           && tallSize.height == SnoopyPetPanelLayout.expandedTallHeight
+          && dialTopY >= 10
+          && badgeBottomY <= SnoopyPetPanelLayout.stageHeight
           && stageRectCompact.minX >= 0 && stageRectCompact.maxX <= CGFloat(compactSize.width)
           && SnoopyPetPanelLayout.upperCardMinY >= stageRectCompact.maxY)
 
-    // 7. Coexistence of single-tap petting, zero-delay double-click task board toggle, drag threshold, and upper card clicks
+    // 10. Coexistence of single-tap petting, zero-delay double-click task board toggle, drag threshold, and upper card clicks
     let classifier = PetHUDClickGestureClassifier()
     // Single tap (delta < 2pt) -> triggers tap (pet) and immediately allows subsequent clickCount==2 double-click
     let firstClick = classifier.classifyMouseDown(

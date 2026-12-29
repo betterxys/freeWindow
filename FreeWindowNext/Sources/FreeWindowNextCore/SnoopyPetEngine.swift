@@ -294,28 +294,239 @@ public enum SnoopyPetStateResolver {
     }
 }
 
-/// Fixed-dimension geometry constants for the transparent frameless Snoopy PetHUD panel.
+/// Pure RGB color token for Core-layer theme testing without pulling SwiftUI into `FreeWindowNextCore`.
+public struct SnoopyWatchDialRGB: Equatable, Sendable {
+    public let red: Double
+    public let green: Double
+    public let blue: Double
+
+    public init(red: Double, green: Double, blue: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+}
+
+/// Semantic visual tone for the Snoopy comic watch dial sector & 6-o'clock countdown badge border.
+public enum SnoopyWatchDialTone: String, CaseIterable, Equatable, Sendable {
+    case focusEmerald
+    case warningAmber
+    case flowSkyBlue
+    case postureCoral
+    case neutralBuffer
+    case pausedSlate
+    case driftGold
+    case petRose
+    case dragGold
+}
+
+/// Resolved color scheme for the Scheme-A comic watch dial (cream dial face + ink strokes + pie sector + 6-o'clock badge border).
+public struct SnoopyWatchDialPalette: Equatable, Sendable {
+    public let tone: SnoopyWatchDialTone
+    public let sectorColor: SnoopyWatchDialRGB
+    public let badgeStrokeColor: SnoopyWatchDialRGB
+
+    public init(
+        tone: SnoopyWatchDialTone,
+        sectorColor: SnoopyWatchDialRGB,
+        badgeStrokeColor: SnoopyWatchDialRGB
+    ) {
+        self.tone = tone
+        self.sectorColor = sectorColor
+        self.badgeStrokeColor = badgeStrokeColor
+    }
+}
+
+/// Deterministic palette resolver matching Scheme A ("史努比漫画表盘") status color semantics.
+public enum SnoopyWatchDialTheme {
+    // Classic Peanuts comic watch dial base colors
+    public static let dialCreamFace = SnoopyWatchDialRGB(red: 0.988, green: 0.976, blue: 0.945)
+    public static let dialPieTrack = SnoopyWatchDialRGB(red: 0.910, green: 0.898, blue: 0.863)
+    public static let dialInkBlack = SnoopyWatchDialRGB(red: 0.102, green: 0.110, blue: 0.133)
+    public static let badgeBackground = SnoopyWatchDialRGB(red: 0.082, green: 0.094, blue: 0.125)
+
+    // Status accent colors
+    public static let emerald = SnoopyWatchDialRGB(red: 0.180, green: 0.804, blue: 0.525)
+    public static let amber = SnoopyWatchDialRGB(red: 0.961, green: 0.537, blue: 0.157)
+    public static let skyBlue = SnoopyWatchDialRGB(red: 0.275, green: 0.651, blue: 0.933)
+    public static let coral = SnoopyWatchDialRGB(red: 0.949, green: 0.361, blue: 0.373)
+    public static let neutralBufferBlue = SnoopyWatchDialRGB(red: 0.435, green: 0.714, blue: 0.839)
+    public static let pausedSlateBlue = SnoopyWatchDialRGB(red: 0.549, green: 0.624, blue: 0.725)
+    public static let driftGold = SnoopyWatchDialRGB(red: 0.953, green: 0.714, blue: 0.251)
+    public static let petRose = SnoopyWatchDialRGB(red: 0.965, green: 0.435, blue: 0.557)
+    public static let dragGold = SnoopyWatchDialRGB(red: 0.957, green: 0.729, blue: 0.298)
+
+    public static func resolve(
+        mood: SnoopyPetMoodKind,
+        isInFlowGrace: Bool,
+        spriteState: SnoopySpriteState,
+        isSubtleDriftHint: Bool
+    ) -> SnoopyWatchDialPalette {
+        // Compute underlying work-state pie sector color first so transient interactions (pet / drag)
+        // never cause jarring sector color flashes while still highlighting the 6-o'clock badge border.
+        let basePalette: SnoopyWatchDialPalette
+        switch mood {
+        case .warning15s:
+            basePalette = SnoopyWatchDialPalette(tone: .warningAmber, sectorColor: amber, badgeStrokeColor: amber)
+        case .postureAlert:
+            basePalette = SnoopyWatchDialPalette(tone: .postureCoral, sectorColor: coral, badgeStrokeColor: coral)
+        case .breaking:
+            basePalette = SnoopyWatchDialPalette(tone: .flowSkyBlue, sectorColor: skyBlue, badgeStrokeColor: skyBlue)
+        case .awayPaused, .meetingPaused:
+            basePalette = SnoopyWatchDialPalette(tone: .pausedSlate, sectorColor: pausedSlateBlue, badgeStrokeColor: pausedSlateBlue)
+        case .commsMode, .postBreakBuffer:
+            basePalette = SnoopyWatchDialPalette(tone: .neutralBuffer, sectorColor: neutralBufferBlue, badgeStrokeColor: neutralBufferBlue)
+        case .focused:
+            if isInFlowGrace && spriteState == .flow {
+                basePalette = SnoopyWatchDialPalette(tone: .flowSkyBlue, sectorColor: skyBlue, badgeStrokeColor: skyBlue)
+            } else if isSubtleDriftHint {
+                basePalette = SnoopyWatchDialPalette(tone: .driftGold, sectorColor: emerald, badgeStrokeColor: driftGold)
+            } else {
+                basePalette = SnoopyWatchDialPalette(tone: .focusEmerald, sectorColor: emerald, badgeStrokeColor: emerald)
+            }
+        }
+
+        switch spriteState {
+        case .warning:
+            return SnoopyWatchDialPalette(tone: .warningAmber, sectorColor: amber, badgeStrokeColor: amber)
+        case .posture:
+            return SnoopyWatchDialPalette(tone: .postureCoral, sectorColor: coral, badgeStrokeColor: coral)
+        case .pet:
+            return SnoopyWatchDialPalette(tone: .petRose, sectorColor: basePalette.sectorColor, badgeStrokeColor: petRose)
+        case .drag:
+            return SnoopyWatchDialPalette(tone: .dragGold, sectorColor: basePalette.sectorColor, badgeStrokeColor: dragGold)
+        case .focused, .flow, .scattered, .restored, .breaking:
+            return basePalette
+        }
+    }
+}
+
+/// Pure deterministic pie-sector and 12-hour tick geometry for the Scheme-A comic watch dial.
+public struct SnoopyWatchDialTickMark: Equatable, Sendable {
+    public let index: Int
+    public let x: Double
+    public let y: Double
+    public let isMajor: Bool
+    public let radius: Double
+
+    public init(index: Int, x: Double, y: Double, isMajor: Bool, radius: Double) {
+        self.index = index
+        self.x = x
+        self.y = y
+        self.isMajor = isMajor
+        self.radius = radius
+    }
+}
+
+public enum SnoopyWatchDialGeometry {
+    public static let startAngleDegrees: Double = -90.0 // 12 o'clock
+    public static let fullCircleThreshold: Double = 0.999
+    public static let visibleSectorThreshold: Double = 0.002
+
+    /// Clamps raw remaining fraction safely to `[0.0, 1.0]` (guarding NaN / Inf / out-of-range inputs).
+    public static func clampedFraction(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, raw))
+    }
+
+    /// Clockwise sweep angle in degrees starting from 12 o'clock (`0° ... 360°`).
+    public static func sectorSweepDegrees(remainingFraction: Double) -> Double {
+        clampedFraction(remainingFraction) * 360.0
+    }
+
+    /// End angle in degrees (`-90° ... +270°`) for clockwise pie rendering from 12 o'clock.
+    public static func sectorEndAngleDegrees(remainingFraction: Double) -> Double {
+        startAngleDegrees + sectorSweepDegrees(remainingFraction: remainingFraction)
+    }
+
+    public static func isFullCircle(remainingFraction: Double) -> Bool {
+        clampedFraction(remainingFraction) >= fullCircleThreshold
+    }
+
+    public static func hasVisibleSector(remainingFraction: Double) -> Bool {
+        clampedFraction(remainingFraction) > visibleSectorThreshold
+    }
+
+    /// Generates all 12 crisp hour tick dots around `(centerX, centerY)` starting at 12 o'clock clockwise.
+    public static func twelveHourTicks(
+        centerX: Double,
+        centerY: Double,
+        ringRadius: Double,
+        majorDotRadius: Double = 2.5,
+        minorDotRadius: Double = 1.65
+    ) -> [SnoopyWatchDialTickMark] {
+        (0..<12).map { idx in
+            let angle = -Double.pi / 2.0 + Double(idx) * (Double.pi / 6.0)
+            let isMajor = (idx % 3 == 0)
+            return SnoopyWatchDialTickMark(
+                index: idx,
+                x: centerX + ringRadius * cos(angle),
+                y: centerY + ringRadius * sin(angle),
+                isMajor: isMajor,
+                radius: isMajor ? majorDotRadius : minorDotRadius
+            )
+        }
+    }
+}
+
+/// Fixed-dimension geometry constants for the Scheme-A ("史努比漫画表盘") transparent frameless PetHUD panel.
 /// Animation frame playback NEVER resizes `NSWindow`.
 public enum SnoopyPetPanelLayout {
-    /// Core Retina character render size (94x94pt from 256x256px PNGs).
-    public static let spriteRenderSize: CGFloat = 94
-    /// Stage container around the sprite (room for floating mini-windows, heart FX, ♪♫ notes, Zzz, and ground shadow).
-    public static let stageWidth: CGFloat = 140
-    public static let stageHeight: CGFloat = 104
-    /// Ultra-light translucent timer pill tucked neatly beneath Snoopy's paws.
-    public static let timerPillHeight: CGFloat = 22
-    public static let stageToPillSpacing: CGFloat = 4
-    public static let horizontalInset: CGFloat = 6
-    public static let verticalInset: CGFloat = 6
+    /// Outer comic watch dial diameter (cream bezel + bold ink outline).
+    public static let watchDialDiameter: CGFloat = 116
+    /// Inner classic remaining-time pie chart diameter.
+    public static let watchPieDiameter: CGFloat = 90
+    /// 12-hour dot ring radius centered cleanly in the cream bezel between inner pie (45pt) and outer rim (58pt).
+    public static let watchTickRingRadius: CGFloat = 51.5
+    /// Outer & inner comic ink outline widths.
+    public static let watchOuterStrokeWidth: CGFloat = 2.6
+    public static let watchInnerStrokeWidth: CGFloat = 1.8
+
+    /// Core Retina Snoopy character render size seated naturally inside the lower-middle watch dial
+    /// with slight top-ear breakout depth while keeping the 12-o'clock pie arc clearly readable.
+    public static let spriteRenderSize: CGFloat = 86
+
+    /// Compact high-contrast 6-o'clock embedded countdown badge.
+    public static let timerBadgeWidth: CGFloat = 98
+    public static let timerBadgeAwaitingWidth: CGFloat = 104
+    public static let timerBadgeHeight: CGFloat = 28
+    public static let timerBadgeStrokeWidth: CGFloat = 2.0
+
+    /// Stage container around the watch dial + 6-o'clock badge with generous transparent margins so shadows,
+    /// floating scattered mini-windows, pet hearts, ♪♫ notes, and Zzz NEVER clip against `NSPanel` edges.
+    public static let stageWidth: CGFloat = 160
+    public static let stageHeight: CGFloat = 148
+    /// Dial center inside the stage (top margin 12pt, dial spans y: 12...128).
+    public static let watchDialCenterX: CGFloat = 80
+    public static let watchDialCenterY: CGFloat = 70
+    /// 6-o'clock badge center embedded cleanly into the bottom rim of the dial (spans y: 118...146).
+    public static let timerBadgeCenterY: CGFloat = 132
+
+    public static let horizontalInset: CGFloat = 8
+    public static let verticalInset: CGFloat = 8
 
     /// Strict fixed compact panel size when idle (no upper bubble/warning/handoff/nudge overlay).
-    public static let compactPanelWidth: Int = 152
-    public static let compactPanelHeight: Int = 144
+    public static let compactPanelWidth: Int = 176
+    public static let compactPanelHeight: Int = 164
 
     /// Fixed expanded panel widths/heights only when transient interactive overlays or bubbles are active.
-    public static let expandedPanelWidth: Int = 276
-    public static let expandedStandardHeight: Int = 246
-    public static let expandedTallHeight: Int = 278
+    public static let expandedPanelWidth: Int = 280
+    public static let expandedStandardHeight: Int = 268
+    public static let expandedTallHeight: Int = 300
+
+    /// Per-state vertical center Y for Snoopy inside the stage so each sprite pose sits naturally
+    /// in the lower-middle dial without colliding with the 6-o'clock countdown badge.
+    public static func spriteCenterY(for state: SnoopySpriteState) -> CGFloat {
+        switch state {
+        case .focused:
+            // Slight top-ear breakout above the inner pie rim (y=25), typewriter + Woodstock seated cleanly inside.
+            return 61
+        case .scattered, .restored:
+            return 72
+        case .flow, .warning, .posture, .breaking, .pet, .drag:
+            return 70
+        }
+    }
 
     /// Computes fixed panel size for the current overlay presence (independent of sprite animation frame or task text length).
     public static func panelSize(
@@ -342,17 +553,17 @@ public enum SnoopyPetPanelLayout {
         return (compactPanelWidth, compactPanelHeight)
     }
 
-    /// Local AppKit (bottom-left origin) hit-test & hover anchor rect covering Snoopy's stage + footer timer pill.
+    /// Local AppKit (bottom-left origin) hit-test & hover anchor rect covering the watch dial + 6-o'clock badge.
     public static func petStageLocalRect(panelWidth: CGFloat, panelHeight: CGFloat) -> CGRect {
         let w = min(stageWidth, max(0, panelWidth - horizontalInset * 2))
-        let h = min(stageHeight + stageToPillSpacing + timerPillHeight, max(0, panelHeight - verticalInset * 2))
+        let h = min(stageHeight, max(0, panelHeight - verticalInset * 2))
         let x = max(horizontalInset, panelWidth - horizontalInset - w)
         return CGRect(x: x, y: verticalInset, width: w, height: h)
     }
 
     /// Threshold local Y (AppKit bottom-left origin) above which transient interactive cards reside.
     public static var upperCardMinY: CGFloat {
-        verticalInset + timerPillHeight + stageToPillSpacing + stageHeight + 2
+        verticalInset + stageHeight + 2
     }
 }
 
